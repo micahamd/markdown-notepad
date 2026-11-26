@@ -25,9 +25,10 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Callable, Iterator
+from typing import List, Dict, Any, Optional, Callable, Iterator, Tuple
 from dataclasses import dataclass, field, asdict
 from abc import ABC, abstractmethod
+import uuid
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, filedialog, font, simpledialog
 
@@ -35,7 +36,18 @@ from tkinter import ttk, messagebox, scrolledtext, filedialog, font, simpledialo
 try:
     from PIL import Image
     PIL_AVAILABLE = True
+    try:
+        from PIL import ImageTk
+    except ImportError:
+        ImageTk = None
+    try:
+        from PIL import ImageGrab
+    except ImportError:
+        ImageGrab = None
 except ImportError:
+    Image = None
+    ImageTk = None
+    ImageGrab = None
     PIL_AVAILABLE = False
 
 # Try to import Anthropic
@@ -942,15 +954,15 @@ class AISettings:
 # =============================================================================
 
 class ChatHistoryManager:
-    """Manages per-document chat history with persistence"""
-    
+    """Manages per-document chat history with branching and atomic persistence."""
+
     HISTORY_DIR = Path.home() / '.markitdown_chat_history'
-    
+
     def __init__(self):
         # Ensure history directory exists with restricted permissions
         self.HISTORY_DIR.mkdir(parents=True, exist_ok=True)
         _restrict_file_permissions(self.HISTORY_DIR, is_dir=True)
-    
+
     def _get_document_hash(self, document_path: Optional[str], content: str = "") -> str:
         """Generate unique hash for a document"""
         if document_path:
@@ -958,59 +970,356 @@ class ChatHistoryManager:
         elif content:
             return hashlib.md5(content.encode()).hexdigest()[:16]
         return "unsaved_default"
-    
+
     def _get_history_file(self, doc_hash: str) -> Path:
         """Get the history file path for a document"""
         return self.HISTORY_DIR / f"{doc_hash}.json"
-    
-    def get_history(self, document_path: Optional[str] = None, content: str = "") -> List[ChatMessage]:
-        """Get chat history for a document"""
+
+    @staticmethod
+    def _empty_doc_data(document_path: Optional[str]) -> Dict[str, Any]:
+        now = datetime.now().isoformat()
+        return {
+            'schema_version': 2,
+            'document_path': document_path,
+            'last_updated': now,
+            'active_branch': 'b_main',
+            'branches': {
+                'b_main': {
+                    'id': 'b_main',
+                    'name': 'Main',
+                    'parent_branch_id': None,
+                    'fork_index': None,
+                    'created_at': now,
+                    'last_updated': now,
+                    'messages': [],
+                }
+            },
+        }
+
+    def _load_doc_data(self, document_path: Optional[str] = None, content: str = "") -> Tuple[Path, Dict[str, Any]]:
+        """Load per-document history JSON, auto-migrating v1 format in memory to v2."""
         doc_hash = self._get_document_hash(document_path, content)
         history_file = self._get_history_file(doc_hash)
-        
+        if not history_file.exists():
+            return history_file, self._empty_doc_data(document_path)
         try:
-            if history_file.exists():
-                with open(history_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    return [ChatMessage.from_dict(m) for m in data.get('messages', [])]
+            with open(history_file, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return history_file, self._empty_doc_data(document_path)
+            if isinstance(raw.get('branches'), dict) and raw['branches']:
+                branches: Dict[str, Dict[str, Any]] = {}
+                now = datetime.now().isoformat()
+                for bid, bdata in raw['branches'].items():
+                    if not isinstance(bdata, dict):
+                        continue
+                    branches[bid] = {
+                        'id': bdata.get('id', bid),
+                        'name': bdata.get('name', 'Main' if bid == 'b_main' else bid),
+                        'parent_branch_id': bdata.get('parent_branch_id'),
+                        'fork_index': bdata.get('fork_index'),
+                        'created_at': bdata.get('created_at', now),
+                        'last_updated': bdata.get('last_updated', now),
+                        'messages': list(bdata.get('messages', []) or []),
+                    }
+                if not branches:
+                    return history_file, self._empty_doc_data(document_path)
+                active = raw.get('active_branch')
+                if active not in branches:
+                    active = 'b_main' if 'b_main' in branches else next(iter(branches))
+                data = {
+                    'schema_version': 2,
+                    'document_path': raw.get('document_path', document_path),
+                    'last_updated': raw.get('last_updated', now),
+                    'active_branch': active,
+                    'branches': branches,
+                }
+                return history_file, data
+
+            # Migrate v1 schema ('messages' list at top level) in memory
+            now = raw.get('last_updated') or datetime.now().isoformat()
+            migrated = {
+                'schema_version': 2,
+                'document_path': raw.get('document_path', document_path),
+                'last_updated': now,
+                'active_branch': 'b_main',
+                'branches': {
+                    'b_main': {
+                        'id': 'b_main',
+                        'name': 'Main',
+                        'parent_branch_id': None,
+                        'fork_index': None,
+                        'created_at': now,
+                        'last_updated': now,
+                        'messages': list(raw.get('messages', []) or []),
+                    }
+                },
+            }
+            return history_file, migrated
         except Exception as e:
             print(f"Error loading chat history: {e}")
-        
-        return []
-    
-    def save_history(self, messages: List[ChatMessage], document_path: Optional[str] = None, content: str = ""):
-        """Save chat history for a document"""
-        doc_hash = self._get_document_hash(document_path, content)
-        history_file = self._get_history_file(doc_hash)
-        
+            return history_file, self._empty_doc_data(document_path)
+
+    def _write_doc_data(self, history_file: Path, data: Dict[str, Any]) -> None:
+        """Atomically persist document history using temp file + os.replace."""
+        tmp_file = history_file.parent / f"{history_file.name}.{uuid.uuid4().hex[:6]}.tmp"
         try:
-            data = {
-                'document_path': document_path,
-                'last_updated': datetime.now().isoformat(),
-                'messages': [m.to_dict() for m in messages]
-            }
-            with open(history_file, 'w', encoding='utf-8') as f:
+            history_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
+            os.replace(tmp_file, history_file)
             _restrict_file_permissions(history_file, is_dir=False)
         except Exception as e:
             print(f"Error saving chat history: {e}")
-    
-    def add_message(self, message: ChatMessage, document_path: Optional[str] = None, content: str = ""):
-        """Add a message to history"""
-        messages = self.get_history(document_path, content)
-        messages.append(message)
-        self.save_history(messages, document_path, content)
-    
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ordered_branch_ids(branches: Dict[str, Dict[str, Any]]) -> List[str]:
+        others = sorted(
+            (bid for bid in branches if bid != 'b_main'),
+            key=lambda bid: (branches[bid].get('created_at', ''), bid),
+        )
+        return (['b_main'] if 'b_main' in branches else []) + others
+
+    def get_history(self, document_path: Optional[str] = None, content: str = "",
+                    branch_id: Optional[str] = None) -> List[ChatMessage]:
+        """Get chat history for a document (active branch by default)."""
+        _, data = self._load_doc_data(document_path, content)
+        bid = branch_id or data['active_branch']
+        branch = data['branches'].get(bid)
+        if not branch:
+            return []
+        return [ChatMessage.from_dict(m) for m in branch.get('messages', [])]
+
+    def save_history(self, messages: List[ChatMessage], document_path: Optional[str] = None,
+                     content: str = "", branch_id: Optional[str] = None):
+        """Save chat history for a document branch while preserving sibling branches."""
+        history_file, data = self._load_doc_data(document_path, content)
+        bid = branch_id or data['active_branch']
+        now = datetime.now().isoformat()
+        if bid not in data['branches']:
+            data['branches'][bid] = {
+                'id': bid,
+                'name': 'Main' if bid == 'b_main' else bid,
+                'parent_branch_id': None,
+                'fork_index': None,
+                'created_at': now,
+                'last_updated': now,
+                'messages': [],
+            }
+        data['branches'][bid]['messages'] = [m.to_dict() for m in messages]
+        data['branches'][bid]['last_updated'] = now
+        data['last_updated'] = now
+        if document_path is not None:
+            data['document_path'] = document_path
+        self._write_doc_data(history_file, data)
+
+    def add_message(self, message: ChatMessage, document_path: Optional[str] = None,
+                    content: str = "", branch_id: Optional[str] = None):
+        """Add a message to a document branch's history."""
+        history_file, data = self._load_doc_data(document_path, content)
+        bid = branch_id or data['active_branch']
+        now = datetime.now().isoformat()
+        if bid not in data['branches']:
+            data['branches'][bid] = {
+                'id': bid,
+                'name': 'Main' if bid == 'b_main' else bid,
+                'parent_branch_id': None,
+                'fork_index': None,
+                'created_at': now,
+                'last_updated': now,
+                'messages': [],
+            }
+        data['branches'][bid]['messages'].append(message.to_dict())
+        data['branches'][bid]['last_updated'] = now
+        data['last_updated'] = now
+        if document_path is not None:
+            data['document_path'] = document_path
+        self._write_doc_data(history_file, data)
+
     def clear_history(self, document_path: Optional[str] = None, content: str = ""):
         """Clear history for a document"""
         doc_hash = self._get_document_hash(document_path, content)
         history_file = self._get_history_file(doc_hash)
-        
+
         try:
             if history_file.exists():
                 history_file.unlink()
         except Exception as e:
             print(f"Error clearing chat history: {e}")
+
+    def list_branches(self, document_path: Optional[str] = None,
+                      content: str = "") -> Tuple[str, List[Dict[str, Any]]]:
+        """Return (active_branch_id, ordered list of branch metadata dicts)."""
+        _, data = self._load_doc_data(document_path, content)
+        branches = data['branches']
+        ordered = []
+        for bid in self._ordered_branch_ids(branches):
+            b = branches[bid]
+            ordered.append({
+                'id': b['id'],
+                'name': b['name'],
+                'parent_branch_id': b.get('parent_branch_id'),
+                'fork_index': b.get('fork_index'),
+                'created_at': b.get('created_at'),
+                'last_updated': b.get('last_updated'),
+                'message_count': len(b.get('messages', [])),
+            })
+        return data['active_branch'], ordered
+
+    def get_active_branch_id(self, document_path: Optional[str] = None, content: str = "") -> str:
+        """Return the active branch ID for a document."""
+        _, data = self._load_doc_data(document_path, content)
+        return data['active_branch']
+
+    def switch_branch(self, branch_id: str, document_path: Optional[str] = None,
+                      content: str = "") -> List[ChatMessage]:
+        """Set active_branch to branch_id and return its messages."""
+        history_file, data = self._load_doc_data(document_path, content)
+        if branch_id in data['branches']:
+            data['active_branch'] = branch_id
+            data['last_updated'] = datetime.now().isoformat()
+            if history_file.exists() or len(data['branches']) > 1 or branch_id != 'b_main':
+                self._write_doc_data(history_file, data)
+            target = data['branches'][branch_id]
+        else:
+            target = data['branches'][data['active_branch']]
+        return [ChatMessage.from_dict(m) for m in target.get('messages', [])]
+
+    def rename_branch(self, branch_id: str, new_name: str, document_path: Optional[str] = None,
+                      content: str = "") -> bool:
+        """Rename a branch and persist atomically."""
+        clean = (new_name or "").strip()
+        if not clean:
+            return False
+        history_file, data = self._load_doc_data(document_path, content)
+        if branch_id not in data['branches']:
+            return False
+        now = datetime.now().isoformat()
+        data['branches'][branch_id]['name'] = clean
+        data['branches'][branch_id]['last_updated'] = now
+        data['last_updated'] = now
+        self._write_doc_data(history_file, data)
+        return True
+
+    def delete_branch(self, branch_id: str, document_path: Optional[str] = None,
+                      content: str = "") -> Optional[str]:
+        """Delete a branch unless it is the last remaining branch; return new active branch ID."""
+        history_file, data = self._load_doc_data(document_path, content)
+        if branch_id not in data['branches'] or len(data['branches']) <= 1:
+            return None
+        del data['branches'][branch_id]
+        if data['active_branch'] == branch_id:
+            data['active_branch'] = self._ordered_branch_ids(data['branches'])[0]
+        data['last_updated'] = datetime.now().isoformat()
+        self._write_doc_data(history_file, data)
+        return data['active_branch']
+
+    def create_fork(
+        self,
+        fork_index: int,
+        branch_name: Optional[str] = None,
+        source_branch_id: Optional[str] = None,
+        source_messages: Optional[List[ChatMessage]] = None,
+        document_path: Optional[str] = None,
+        content: str = "",
+    ) -> str:
+        """Fork a new branch copying prefix [:fork_index], make it active, and persist atomically."""
+        history_file, data = self._load_doc_data(document_path, content)
+        branches = data['branches']
+        src_id = source_branch_id if (source_branch_id and source_branch_id in branches) else data['active_branch']
+        idx = max(0, int(fork_index))
+        if source_messages is not None:
+            if not branches[src_id]['messages'] and source_messages:
+                branches[src_id]['messages'] = [m.to_dict() for m in source_messages]
+            base_msgs = [m.to_dict() for m in source_messages[:idx]]
+        else:
+            base_msgs = list(branches[src_id].get('messages', [])[:idx])
+
+        new_id = f"b_{uuid.uuid4().hex[:8]}"
+        while new_id in branches:
+            new_id = f"b_{uuid.uuid4().hex[:8]}"
+
+        now = datetime.now().isoformat()
+        clean_name = (branch_name or "").strip() or f"Branch {len(branches) + 1}"
+        branches[new_id] = {
+            'id': new_id,
+            'name': clean_name,
+            'parent_branch_id': src_id,
+            'fork_index': idx,
+            'created_at': now,
+            'last_updated': now,
+            'messages': base_msgs,
+        }
+        data['active_branch'] = new_id
+        data['last_updated'] = now
+        if document_path is not None:
+            data['document_path'] = document_path
+        self._write_doc_data(history_file, data)
+        return new_id
+
+    def get_turn_siblings(
+        self,
+        idx: int,
+        active_messages: Optional[List[ChatMessage]] = None,
+        branch_id: Optional[str] = None,
+        document_path: Optional[str] = None,
+        content: str = "",
+    ) -> List[str]:
+        """Return ordered branch IDs sharing exact prefix [:idx] when branches diverge at idx."""
+        if idx is None or idx < 0:
+            return []
+        _, data = self._load_doc_data(document_path, content)
+        branches = data['branches']
+        if len(branches) <= 1:
+            return []
+
+        cur_bid = branch_id if (branch_id and branch_id in branches) else data['active_branch']
+        if active_messages is not None:
+            cur_pairs = [(m.role, m.content) for m in active_messages]
+        else:
+            cur_pairs = [
+                (m.get('role', 'user'), m.get('content', ''))
+                for m in branches[cur_bid].get('messages', [])
+            ]
+        if len(cur_pairs) < idx:
+            return []
+        target_prefix = cur_pairs[:idx]
+
+        matching: List[str] = []
+        for bid in self._ordered_branch_ids(branches):
+            if bid == cur_bid and active_messages is not None:
+                b_pairs = cur_pairs
+            else:
+                b_pairs = [
+                    (m.get('role', 'user'), m.get('content', ''))
+                    for m in branches[bid].get('messages', [])
+                ]
+            if len(b_pairs) > idx and b_pairs[:idx] == target_prefix:
+                matching.append(bid)
+
+        if len(matching) <= 1:
+            return []
+
+        distinct_at_idx = set()
+        has_fork_at_idx = False
+        for bid in matching:
+            b = branches[bid]
+            if b.get('fork_index') == idx:
+                has_fork_at_idx = True
+            if bid == cur_bid and active_messages is not None:
+                distinct_at_idx.add(cur_pairs[idx])
+            else:
+                m = b['messages'][idx]
+                distinct_at_idx.add((m.get('role', 'user'), m.get('content', '')))
+
+        if len(distinct_at_idx) > 1 or has_fork_at_idx:
+            return matching
+        return []
 
 
 # =============================================================================
@@ -4499,13 +4808,15 @@ class ChatSidebar(tk.Frame):
 
     def __init__(self, parent, get_document_content_callback: Optional[Callable] = None,
                  get_document_images_callback: Optional[Callable] = None,
-                 apply_edit_callback: Optional[Callable] = None):
+                 apply_edit_callback: Optional[Callable] = None,
+                 insert_at_cursor_callback: Optional[Callable[[str], Any]] = None):
         self._pal = make_chat_palette(None)
         super().__init__(parent, bg=self._pal['panel'])
 
         self.get_document_content = get_document_content_callback
         self.get_document_images = get_document_images_callback
         self.apply_edit_callback = apply_edit_callback  # Callable(original, replacement, start_idx, end_idx)
+        self.insert_at_cursor_callback = insert_at_cursor_callback
 
         # Settings and state
         self.settings = get_ai_settings()
@@ -4518,12 +4829,21 @@ class ChatSidebar(tk.Frame):
         # Pending selection for "Transfer to Chat" (keys: text, start_index, end_index)
         self.pending_selection: Optional[Dict[str, str]] = None
 
-        # Attached files storage: list of dicts with 'path', 'name', 'type', 'content'
+        # Attached files storage: normalized attachment dicts + PhotoImage GC retention
         self.attached_files: List[Dict[str, Any]] = []
+        self._attachment_thumbs: List[Any] = []
 
         # Message model (source of truth for display / edit mode / copy buttons)
         self._messages: List[ChatMessage] = []
         self._link_counter = 0
+
+        # Branching state
+        self._active_branch_id: str = 'b_main'
+        self._gen_branch_id: Optional[str] = None
+        self._branch_id_map: Dict[str, str] = {}
+
+        # Context meter refresh debounce
+        self._context_refresh_id = None
 
         # Generation state
         self._gen_id = 0
@@ -4563,6 +4883,8 @@ class ChatSidebar(tk.Frame):
         self._setup_bindings()
         self._configure_tags()
         self._render_all()
+        self._refresh_branch_bar()
+        self.refresh_context_summary()
 
         # Start response queue processor
         self._process_queue()
@@ -4589,6 +4911,12 @@ class ChatSidebar(tk.Frame):
             self.commit_edit_mode()
         except Exception:
             pass
+        if self._context_refresh_id:
+            try:
+                self.after_cancel(self._context_refresh_id)
+            except Exception:
+                pass
+            self._context_refresh_id = None
         self._cancel.set()
         if isinstance(self.llm_client, CliClient):
             self.llm_client.close_session()
@@ -4615,6 +4943,8 @@ class ChatSidebar(tk.Frame):
             except tk.TclError:
                 pass
         self._themed = alive
+        if hasattr(self, 'token_meter_label'):
+            self.refresh_context_summary()
 
     def _flat_button(self, parent, text, command, width=None, accent=False, font_size=9):
         kw = dict(text=text, command=command, relief=tk.FLAT, bd=0, cursor='hand2',
@@ -4672,6 +5002,28 @@ class ChatSidebar(tk.Frame):
         self.clear_btn.pack(side=tk.RIGHT, padx=(0, 4))
         ToolTip(self.clear_btn, "Clear conversation history for this document tab to begin a fresh conversation.")
 
+        # --- Branch bar (shown only when > 1 branch exists) -------------------
+        self.branch_bar = self._reg(tk.Frame(self), bg='panel')
+        self._reg(tk.Label(self.branch_bar, text="Branch:", font=(SANS_FONT, 8)),
+                  bg='panel', fg='muted').pack(side=tk.LEFT, padx=(0, 4))
+        self.branch_var = tk.StringVar(value="Main")
+        self.branch_combo = ttk.Combobox(
+            self.branch_bar, textvariable=self.branch_var, width=18, state='readonly'
+        )
+        self.branch_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.branch_combo.bind('<<ComboboxSelected>>', self._on_branch_combo_select)
+        ToolTip(self.branch_combo, "Switch between conversation branches for the active document.")
+        self.branch_rename_btn = self._flat_button(
+            self.branch_bar, "Rename", self._rename_active_branch, font_size=8
+        )
+        self.branch_rename_btn.pack(side=tk.LEFT, padx=(4, 2))
+        ToolTip(self.branch_rename_btn, "Rename the current conversation branch.")
+        self.branch_del_btn = self._flat_button(
+            self.branch_bar, "Del", self._delete_active_branch, font_size=8
+        )
+        self.branch_del_btn.pack(side=tk.LEFT)
+        ToolTip(self.branch_del_btn, "Delete the current conversation branch.")
+
         # --- Display container: chat view <-> raw edit view -------------------
         self.display_container = self._reg(tk.Frame(self), bg='panel')
         self.display_container.pack(fill=tk.BOTH, expand=True, padx=8, pady=0)
@@ -4715,10 +5067,12 @@ class ChatSidebar(tk.Frame):
             return cb
 
         self.include_doc_var = tk.BooleanVar(value=False)
+        self.include_doc_var.trace_add('write', lambda *_: self._schedule_context_refresh(10))
         self.include_doc_cb = check("Include Document", self.include_doc_var,
                                     "Include current document content with your message as contextual grounding for the AI assistant.")
         self.include_doc_cb.pack(side=tk.LEFT, padx=(0, 8))
         self.include_history_var = tk.BooleanVar(value=True)
+        self.include_history_var.trace_add('write', lambda *_: self._schedule_context_refresh(10))
         self.include_history_cb = check("Include Chat History", self.include_history_var,
                                         "Include prior messages from this chat session so the AI maintains multi-turn conversation context.")
         self.include_history_cb.pack(side=tk.LEFT)
@@ -4756,13 +5110,28 @@ class ChatSidebar(tk.Frame):
                   bg='panel', fg='muted').pack(side=tk.LEFT, padx=4)
         ToolTip(self.history_limit_cb, "Select how many recent conversational turns are included in the prompt context sent to the AI.")
 
-        # --- Attachments ------------------------------------------------------
+        # --- Context & Token Summary Bar -------------------------------------
+        self.context_bar = self._reg(tk.Frame(self), bg='panel')
+        self.context_bar.pack(fill=tk.X, padx=8, pady=(0, 2))
+        self.context_summary_label = self._reg(
+            tk.Label(self.context_bar, text="Context: Prompt only", font=(SANS_FONT, 8), anchor=tk.W),
+            bg='panel', fg='muted')
+        self.context_summary_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 4))
+        self.token_meter_label = self._reg(
+            tk.Label(self.context_bar, text="~0 tok", font=(SANS_FONT, 8), anchor=tk.E),
+            bg='panel', fg='muted')
+        self.token_meter_label.pack(side=tk.RIGHT, padx=(4, 2))
+        self.context_tooltip = ToolTip(self.context_bar, "")
+        self.context_summary_tooltip = ToolTip(self.context_summary_label, "")
+        self.token_meter_tooltip = ToolTip(self.token_meter_label, "")
+
+        # --- Attachments (collapsed when empty) -------------------------------
         self.attachments_frame = self._reg(tk.Frame(self), bg='panel')
-        self.attachments_frame.pack(fill=tk.X, padx=8, pady=(0, 2))
         self.attachments_label = self._reg(
             tk.Label(self.attachments_frame, text="", font=(SANS_FONT, 9), anchor=tk.W),
             bg='panel', fg='muted')
-        self.attachments_label.pack(fill=tk.X)
+        self.attachments_pill_container = self._reg(tk.Frame(self.attachments_frame), bg='panel')
+        self.attachments_pill_container.pack(fill=tk.X)
 
         # --- Drag-to-resize grip above input --------------------------------
         self.input_resize_grip = self._reg(
@@ -4818,7 +5187,7 @@ class ChatSidebar(tk.Frame):
             "Expand prompt input box for longer messages (or drag handle above).")
         self.attach_btn = self._flat_button(btn_frame, "Attach", self._attach_file, width=6)
         self.attach_btn.pack(side=tk.TOP, padx=(6, 0), pady=(0, 3))
-        ToolTip(self.attach_btn, "Attach an image or text file from your computer for multimodal vision analysis or document comprehension.")
+        ToolTip(self.attach_btn, "Attach images, documents (PDF/DOCX/XLSX/PPTX), or text/code files (or paste images directly with Ctrl+V).")
         self.send_btn = self._flat_button(btn_frame, "Send", self._send_message, width=6, accent=True)
         self.send_btn.pack(side=tk.TOP, padx=(6, 0))
         self.send_btn_tip = ToolTip(self.send_btn, "Submit your prompt message to the AI assistant (Shift+Enter or Ctrl+Enter). Click while generating to stop.")
@@ -4852,7 +5221,10 @@ class ChatSidebar(tk.Frame):
         for seq in ('<KeyRelease>', '<FocusIn>', '<FocusOut>'):
             self.input_text.bind(seq, lambda e: self._update_hint(), add='+')
         self.input_text.bind('<KeyRelease>', self._auto_resize_input, add='+')
-        self.input_text.bind('<<Paste>>', lambda e: self.after_idle(self._auto_resize_input), add='+')
+        self.input_text.bind('<KeyRelease>', lambda e: self._schedule_context_refresh(), add='+')
+        self.input_text.bind('<Control-v>', self._on_input_paste)
+        self.input_text.bind('<Control-V>', self._on_input_paste)
+        self.input_text.bind('<<Paste>>', lambda e: (self.after_idle(self._auto_resize_input), self._schedule_context_refresh()), add='+')
         self.input_text.bind('<Configure>', self._auto_resize_input, add='+')
         for widget in (self.chat_display, self.edit_text, self.input_text):
             widget.bind('<Control-MouseWheel>', self._on_ctrl_wheel)
@@ -5129,6 +5501,7 @@ class ChatSidebar(tk.Frame):
         self.settings.save()
         if self._editing:
             self._update_edit_banner()
+        self.refresh_context_summary()
 
     def _history_for_api(self) -> List[Dict[str, str]]:
         """Trailing history (user/assistant only) honouring the configured limit."""
@@ -5303,8 +5676,25 @@ class ChatSidebar(tk.Frame):
             state=tk.NORMAL if msg_idx is not None else tk.DISABLED,
             command=lambda i=msg_idx: self._copy_message(i) if i is not None else None
         )
+        if self.insert_at_cursor_callback and (has_sel or (msg_idx is not None and self._messages[msg_idx].role != 'system')):
+            menu.add_separator()
+            if has_sel:
+                menu.add_command(
+                    label="\u21b3 Insert Selection at Cursor",
+                    command=self._insert_selection_at_cursor,
+                )
+            if msg_idx is not None and self._messages[msg_idx].role != 'system':
+                menu.add_command(
+                    label="\u21b3 Insert Message at Cursor",
+                    command=lambda i=msg_idx: self._insert_message_at_cursor(i),
+                )
         menu.add_separator()
         can_mutate = (msg_idx is not None) and (not self.is_generating) and (self._messages[msg_idx].role != 'system')
+        menu.add_command(
+            label="\u270e Edit & Fork From Here...",
+            state=tk.NORMAL if can_mutate else tk.DISABLED,
+            command=lambda i=msg_idx: self._open_fork_dialog(i) if i is not None else None
+        )
         menu.add_command(
             label="Redo / Regenerate From Here",
             state=tk.NORMAL if can_mutate else tk.DISABLED,
@@ -5355,6 +5745,8 @@ class ChatSidebar(tk.Frame):
                 widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
                 if widget is self.input_text:
                     self._update_hint()
+                    self._auto_resize_input()
+                    self._schedule_context_refresh(10)
 
         def _copy():
             if has_sel:
@@ -5374,6 +5766,8 @@ class ChatSidebar(tk.Frame):
             widget.insert(tk.INSERT, clip)
             if widget is self.input_text:
                 self._update_hint()
+                self._auto_resize_input()
+                self._schedule_context_refresh(10)
 
         def _select_all():
             widget.tag_add(tk.SEL, '1.0', 'end-1c')
@@ -5401,7 +5795,9 @@ class ChatSidebar(tk.Frame):
             self._exit_edit_mode(save=False)
         removed = self._messages.pop(idx)
         if self.current_document_id:
-            self.history_manager.save_history(self._messages, self.current_document_id)
+            self.history_manager.save_history(
+                self._messages, self.current_document_id, branch_id=self._active_branch_id
+            )
         self._render_all()
         self._flash_status(f"Deleted {self.ROLE_LABELS.get(removed.role, removed.role)} message")
 
@@ -5429,7 +5825,9 @@ class ChatSidebar(tk.Frame):
             # No preceding user turn to replay; truncate from idx onward
             self._messages = self._messages[:idx]
             if self.current_document_id:
-                self.history_manager.save_history(self._messages, self.current_document_id)
+                self.history_manager.save_history(
+                    self._messages, self.current_document_id, branch_id=self._active_branch_id
+                )
             self._render_all()
             self._flash_status("Removed message(s) from chat history")
             return
@@ -5443,13 +5841,17 @@ class ChatSidebar(tk.Frame):
                 return
             self._messages = self._messages[:user_idx]
             if self.current_document_id:
-                self.history_manager.save_history(self._messages, self.current_document_id)
+                self.history_manager.save_history(
+                    self._messages, self.current_document_id, branch_id=self._active_branch_id
+                )
             self._render_all()
             self._dispatch_message(prompt_to_rerun or "", images=orig_images)
         else:
             self._messages = self._messages[:user_idx]
             if self.current_document_id:
-                self.history_manager.save_history(self._messages, self.current_document_id)
+                self.history_manager.save_history(
+                    self._messages, self.current_document_id, branch_id=self._active_branch_id
+                )
             self._render_all()
             self._flash_status("Rolled back to selected turn")
 
@@ -5510,6 +5912,7 @@ class ChatSidebar(tk.Frame):
             self._draw_message(msg.role, msg.content, msg.timestamp, idx)
         self.chat_display.update_idletasks()
         self.chat_display.yview_moveto(1.0 if y > 0.98 or y == 0.0 else y)
+        self.refresh_context_summary()
 
     def _draw_empty_state(self):
         with self._writable() as w:
@@ -5574,6 +5977,28 @@ class ChatSidebar(tk.Frame):
                         command=lambda i=idx: self._review_and_apply_message(i)
                     )
                     w.window_create(tk.END, window=rev_btn)
+                if role == 'assistant' and self.insert_at_cursor_callback:
+                    w.insert(tk.END, " ")
+                    ins_btn = tk.Button(
+                        w, text="\u21b3 Insert", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
+                        font=(SANS_FONT, max(7, self._fs - 2)), padx=4, pady=0,
+                        bg=P[bg_key], fg=P['accent'], activebackground=P[bg_key],
+                        activeforeground=P['text'],
+                        command=lambda i=idx: self._insert_message_at_cursor(i)
+                    )
+                    w.window_create(tk.END, window=ins_btn)
+                    ToolTip(ins_btn, "Insert this AI reply into the active document at the cursor (or active cell)")
+                if role == 'user':
+                    w.insert(tk.END, " ")
+                    fork_btn = tk.Button(
+                        w, text="\u270e Fork", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
+                        font=(SANS_FONT, max(7, self._fs - 2)), padx=4, pady=0,
+                        bg=P[bg_key], fg=P['muted'], activebackground=P[bg_key],
+                        activeforeground=P['accent'],
+                        command=lambda i=idx: self._open_fork_dialog(i)
+                    )
+                    w.window_create(tk.END, window=fork_btn)
+                    ToolTip(fork_btn, "Edit & fork a new conversation branch from this message without losing history")
                 w.insert(tk.END, " ")
                 redo_btn = tk.Button(
                     w, text="\u21bb Redo", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
@@ -5594,6 +6019,35 @@ class ChatSidebar(tk.Frame):
                 )
                 w.window_create(tk.END, window=del_btn)
                 ToolTip(del_btn, "Delete this message from chat history")
+                if self.current_document_id:
+                    siblings = self.history_manager.get_turn_siblings(
+                        idx, self._messages, self._active_branch_id, self.current_document_id
+                    )
+                    if len(siblings) > 1 and self._active_branch_id in siblings:
+                        pos = siblings.index(self._active_branch_id) + 1
+                        total = len(siblings)
+                        prev_id = siblings[(pos - 2) % total]
+                        next_id = siblings[pos % total]
+                        w.insert(tk.END, " ")
+                        prev_btn = tk.Button(
+                            w, text="\u25c0", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
+                            font=(SANS_FONT, max(7, self._fs - 2)), padx=2, pady=0,
+                            bg=P[bg_key], fg=P['muted'], activebackground=P[bg_key],
+                            activeforeground=P['accent'],
+                            command=lambda bid=prev_id: self._switch_branch(bid)
+                        )
+                        w.window_create(tk.END, window=prev_btn)
+                        ToolTip(prev_btn, "Switch to previous branch at this turn")
+                        w.insert(tk.END, f" {pos}/{total} ")
+                        next_btn = tk.Button(
+                            w, text="\u25b6", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
+                            font=(SANS_FONT, max(7, self._fs - 2)), padx=2, pady=0,
+                            bg=P[bg_key], fg=P['muted'], activebackground=P[bg_key],
+                            activeforeground=P['accent'],
+                            command=lambda bid=next_id: self._switch_branch(bid)
+                        )
+                        w.window_create(tk.END, window=next_btn)
+                        ToolTip(next_btn, "Switch to next branch at this turn")
             w.insert(tk.END, '\n')
             end = w.index('end-1c')
             w.tag_add(f'hdr_{role}', start, end)
@@ -5841,6 +6295,7 @@ class ChatSidebar(tk.Frame):
         self._auto_resize_input()
         self.attached_files.clear()
         self._update_attachments_display()
+        self.refresh_context_summary()
 
         self._dispatch_message(message, attachments=attachments)
 
@@ -5861,6 +6316,7 @@ class ChatSidebar(tk.Frame):
         self._cancel = threading.Event()
         cancel = self._cancel
         self._gen_doc_id = self.current_document_id
+        self._gen_branch_id = self._active_branch_id
         self._gen_visible = True
         self._gen_t0 = time.time()
         self._spin = 0
@@ -5909,7 +6365,9 @@ class ChatSidebar(tk.Frame):
             self._messages.append(user_msg)
             self._draw_message("user", display_msg, user_msg.timestamp, len(self._messages) - 1)
             if self._gen_doc_id:
-                self.history_manager.add_message(user_msg, self._gen_doc_id)
+                self.history_manager.add_message(
+                    user_msg, self._gen_doc_id, branch_id=self._gen_branch_id
+                )
 
             content_parts.append(message)
             messages.append({"role": "user", "content": "".join(content_parts)})
@@ -6050,7 +6508,7 @@ class ChatSidebar(tk.Frame):
         frame = _SPINNER_FRAMES[self._spin % len(_SPINNER_FRAMES)]
         self._spin += 1
         self.status_label.config(text=f"{frame} Generating\u2026 {elapsed}s")
-        if self._pending_active and self._gen_visible:
+        if self._pending_active and self._gen_visible and self._active_branch_id == self._gen_branch_id:
             w = self.chat_display
             try:
                 with self._writable():
@@ -6090,12 +6548,51 @@ class ChatSidebar(tk.Frame):
             with self._writable() as w:
                 w.delete('pending_start', 'end-1c')
 
+    def _reattach_stream_card_if_needed(self):
+        """Re-render the active streaming card when switching back to its doc/branch mid-generation."""
+        if not (self.is_generating and self._gen_visible and self._stream_msg is not None):
+            return
+        self._remove_empty_state()
+        if self._stream_msg not in self._messages:
+            self._messages.append(self._stream_msg)
+        idx = self._messages.index(self._stream_msg)
+        w = self.chat_display
+        with self._writable():
+            w.mark_set('msg_start', 'end-1c')
+            w.mark_gravity('msg_start', tk.LEFT)
+        self._draw_header("assistant", self._stream_msg.timestamp, idx)
+        with self._writable():
+            w.mark_set('body_start', 'end-1c')
+            w.mark_gravity('body_start', tk.LEFT)
+            w.mark_set('pending_start', 'end-1c')
+            w.mark_gravity('pending_start', tk.LEFT)
+            w.mark_set('tail_start', 'end-1c')
+            w.mark_gravity('tail_start', tk.LEFT)
+        if self._stream_text:
+            self._pending_active = False
+            parts = self._stream_text.split('\n')
+            self._stream_buf = parts[-1]
+            self._stream_state = {'in_code': False, 'table': []}
+            with self._writable():
+                for ln in parts[:-1]:
+                    self._render_line(ln, self._stream_state, buffer_tables=False)
+                w.mark_set('tail_start', 'end-1c')
+                if self._stream_buf:
+                    w.insert(tk.END, self._stream_buf, ('body', 'md_tail'))
+        else:
+            self._pending_active = True
+            elapsed = int(time.time() - self._gen_t0)
+            frame = _SPINNER_FRAMES[self._spin % len(_SPINNER_FRAMES)]
+            with self._writable():
+                w.insert(tk.END, self._pending_text(frame, elapsed), ('body', 'pending'))
+        w.see(tk.END)
+
     def _on_chunk(self, text: str):
         """Render newly received text: complete lines as markdown, unfinished tail raw."""
         self._stream_text += text
         if self._stream_msg is not None:
             self._stream_msg.content = self._stream_text
-        if not self._gen_visible:
+        if not (self._gen_visible and self._active_branch_id == self._gen_branch_id):
             return
         w = self.chat_display
         at_bottom = w.yview()[1] >= 0.98
@@ -6119,7 +6616,8 @@ class ChatSidebar(tk.Frame):
         msg = self._stream_msg
         text = self._stream_text
         w = self.chat_display
-        if self._gen_visible:
+        visible_here = self._gen_visible and self._active_branch_id == self._gen_branch_id
+        if visible_here:
             self._clear_pending()
             has_table = bool(re.search(r'^\s*\|.*\|\s*$\n\s*\|?\s*:?-{2,}', text, re.MULTILINE))
             if not text.strip():
@@ -6140,24 +6638,35 @@ class ChatSidebar(tk.Frame):
                     self._flush_table(self._stream_state)
         if msg is not None and text.strip():
             msg.content = text
-            if self._gen_visible and msg in self._messages:
+            if visible_here and msg in self._messages:
                 msg_idx = self._messages.index(msg)
                 with self._writable():
                     w.tag_add(f'msg_card_{msg_idx}', 'msg_start', 'end-1c')
             if self._gen_doc_id:
-                self.history_manager.add_message(msg, self._gen_doc_id)
+                self.history_manager.add_message(
+                    msg, self._gen_doc_id, branch_id=self._gen_branch_id
+                )
         self._stream_msg = None
         self._stream_buf = ''
 
     def _after_generation(self, status: str):
         was_visible = self._gen_visible
+        gen_doc_id = self._gen_doc_id
+        gen_branch_id = self._gen_branch_id
         self._reset_generating_state()
         self.status_label.config(text=status)
-        if not was_visible and self.current_document_id and self.current_document_id == self._gen_doc_id:
+        if (
+            not was_visible
+            and self.current_document_id
+            and self.current_document_id == gen_doc_id
+            and self._active_branch_id == gen_branch_id
+        ):
             # User switched away and back mid-generation: reload to show the reply
-            self._messages = list(self.history_manager.get_history(self.current_document_id))
+            self._messages = list(
+                self.history_manager.get_history(self.current_document_id, branch_id=self._active_branch_id)
+            )
             self._render_all()
-        elif was_visible:
+        elif was_visible and self.current_document_id == gen_doc_id and self._active_branch_id == gen_branch_id:
             self.chat_display.see(tk.END)
             if status == "Ready":
                 self._show_apply_button()
@@ -6171,6 +6680,7 @@ class ChatSidebar(tk.Frame):
                         if last_ai is not None:
                             real_idx = len(self._messages) - 1 - last_ai[0]
                             mgr.speak(last_ai[1].content, clean_markdown=True, tag=f"chat_msg_{real_idx}")
+        self.refresh_context_summary()
         self._gen_visible = False
 
     def _on_done(self):
@@ -6195,117 +6705,854 @@ class ChatSidebar(tk.Frame):
         self._finalize_stream(stopped=True)
         self._after_generation("Stopped")
 
-    def _attach_file(self):
-        """Open file dialog to attach a file"""
-        filetypes = [
-            ("All supported", "*.png *.jpg *.jpeg *.gif *.bmp *.webp *.txt *.md *.py *.json *.xml *.csv *.html *.css *.js"),
-            ("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
-            ("Text files", "*.txt *.md *.py *.json *.xml *.csv *.html *.css *.js"),
-            ("All files", "*.*")
-        ]
-        
-        file_path = filedialog.askopenfilename(
-            title="Attach File",
-            filetypes=filetypes,
-            parent=self.winfo_toplevel()
-        )
-        
-        if not file_path:
-            return
-        
+    # ------------------------------------------------------- insert at cursor
+
+    def _insert_text_at_cursor(self, text: str) -> bool:
+        """Insert text into the active editor or spreadsheet cell via callback."""
+        if not self.insert_at_cursor_callback or not text or not text.strip():
+            return False
         try:
-            file_name = Path(file_path).name
-            file_ext = Path(file_path).suffix.lower()
-            
-            # Determine file type and read content
-            image_extensions = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}
-            
-            if file_ext in image_extensions:
-                # Handle image file
-                if not PIL_AVAILABLE:
-                    messagebox.showwarning("Warning", "PIL not available. Cannot attach images.", parent=self)
-                    return
-                
-                with Image.open(file_path) as img:
-                    # Convert and resize
-                    if img.mode in ('RGBA', 'P'):
-                        img = img.convert('RGB')
-                    
-                    max_size = self.settings.image_max_size
-                    if img.size[0] > max_size[0] or img.size[1] > max_size[1]:
-                        img.thumbnail(max_size, Image.Resampling.LANCZOS)
-                    
-                    # Encode to base64
-                    from io import BytesIO
-                    buffer = BytesIO()
-                    img.save(buffer, format='JPEG', quality=85)
-                    encoded = base64.b64encode(buffer.getvalue()).decode('utf-8')
-                    
-                    self.attached_files.append({
-                        'path': file_path,
-                        'name': file_name,
-                        'type': 'image',
-                        'content': encoded
-                    })
-            else:
-                # Handle text file
-                try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        content = f.read()
-                    
-                    # Limit text content size (max 50KB)
-                    if len(content) > 50000:
-                        content = content[:50000] + "\n... [truncated]"
-                    
-                    self.attached_files.append({
-                        'path': file_path,
-                        'name': file_name,
-                        'type': 'text',
-                        'content': content
-                    })
-                except UnicodeDecodeError:
-                    messagebox.showwarning("Warning", "Cannot read file. It may be binary or use an unsupported encoding.", parent=self)
-                    return
-            
-            # Update attachments display
-            self._update_attachments_display()
-            self.status_label.config(text=f"Attached: {file_name}")
-            
+            res = self.insert_at_cursor_callback(text)
+            if res is False:
+                return False
+            self._flash_status("Inserted at cursor")
+            return True
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to attach file: {str(e)}", parent=self)
-    
-    def _update_attachments_display(self):
-        """Update the attachments label to show attached files"""
-        if not self.attached_files:
-            self.attachments_label.config(text="")
+            self._flash_status(f"Insert failed: {e}")
+            return False
+
+    def _insert_message_at_cursor(self, idx: int):
+        """Insert the full content of message idx at the active document cursor."""
+        if idx is None or idx < 0 or idx >= len(self._messages):
             return
-        
-        # Build display text
-        names = [f['name'] for f in self.attached_files]
-        if len(names) == 1:
-            display_text = f"📎 {names[0]}"
+        self._insert_text_at_cursor(self._messages[idx].content)
+
+    def _insert_selection_at_cursor(self):
+        """Insert currently selected text in chat_display at the active document cursor."""
+        w = self.chat_display
+        if w.tag_ranges(tk.SEL):
+            sel = w.get(tk.SEL_FIRST, tk.SEL_LAST)
+            self._insert_text_at_cursor(sel)
+
+    # ---------------------------------------------------- context & tokens
+
+    def _schedule_context_refresh(self, delay_ms: int = 120):
+        """Debounced refresh of the live context summary and token meter."""
+        if self._context_refresh_id:
+            try:
+                self.after_cancel(self._context_refresh_id)
+            except Exception:
+                pass
+            self._context_refresh_id = None
+        try:
+            self._context_refresh_id = self.after(delay_ms, self.refresh_context_summary)
+        except Exception:
+            pass
+
+    def estimate_context_tokens(self) -> Dict[str, Any]:
+        """Estimate token usage across system prompt, doc, history, selection, attachments, images, and draft."""
+        def _tok(s: Optional[str]) -> int:
+            return (len(s) + 3) // 4 if s else 0
+
+        system_tokens = _tok(getattr(self.settings, 'system_prompt', '') or '')
+
+        include_doc = bool(self.include_doc_var.get()) if hasattr(self, 'include_doc_var') else False
+        doc_tokens = 0
+        doc_images_count = 0
+        if include_doc:
+            if self.get_document_content:
+                try:
+                    doc_tokens = _tok(self.get_document_content() or '')
+                except Exception:
+                    doc_tokens = 0
+            if self.get_document_images:
+                try:
+                    doc_imgs = self.get_document_images() or []
+                    doc_images_count = min(3, len(doc_imgs))
+                except Exception:
+                    doc_images_count = 0
+
+        include_hist = bool(self.include_history_var.get()) if hasattr(self, 'include_history_var') else False
+        history_used = 0
+        history_tokens = 0
+        if include_hist:
+            hist_msgs = self._history_for_api()
+            history_used = len(hist_msgs)
+            history_tokens = sum(_tok(m.get('content', '')) for m in hist_msgs)
+
+        sel_text = (self.pending_selection or {}).get('text', '') if self.pending_selection else ''
+        selection_tokens = _tok(sel_text)
+
+        attachment_tokens = 0
+        attachment_files = 0
+        attachment_images = 0
+        for att in self.attached_files:
+            if att.get('type') == 'image':
+                attachment_images += 1
+            else:
+                attachment_files += 1
+                attachment_tokens += _tok(att.get('content', ''))
+
+        total_images = doc_images_count + attachment_images
+        image_tokens = total_images * 258
+
+        draft_text = ''
+        if hasattr(self, 'input_text'):
+            try:
+                draft_text = self.input_text.get('1.0', 'end-1c')
+            except Exception:
+                draft_text = ''
+        draft_tokens = _tok(draft_text)
+
+        total_tokens = (
+            system_tokens
+            + doc_tokens
+            + history_tokens
+            + selection_tokens
+            + attachment_tokens
+            + image_tokens
+            + draft_tokens
+        )
+        return {
+            'system_tokens': system_tokens,
+            'doc_tokens': doc_tokens,
+            'doc_images': doc_images_count,
+            'history_tokens': history_tokens,
+            'history_used': history_used,
+            'history_limit': getattr(self.settings, 'history_limit', 0),
+            'selection_tokens': selection_tokens,
+            'attachment_tokens': attachment_tokens,
+            'attachment_files': attachment_files,
+            'attachment_images': attachment_images,
+            'total_images': total_images,
+            'image_tokens': image_tokens,
+            'draft_tokens': draft_tokens,
+            'total_tokens': total_tokens,
+            'include_doc': include_doc,
+            'include_history': include_hist,
+        }
+
+    def refresh_context_summary(self):
+        """Update the 1-line context summary, token meter color, and breakdown tooltip."""
+        self._context_refresh_id = None
+        if not hasattr(self, 'context_summary_label') or not hasattr(self, 'token_meter_label'):
+            return
+        est = self.estimate_context_tokens()
+
+        parts: List[str] = []
+        if est['include_doc']:
+            parts.append('Doc')
+        if est['include_history'] and est['history_used'] > 0:
+            n_msg = est['history_used']
+            parts.append(f"{n_msg} msg" + ("s" if n_msg != 1 else ""))
+        n_att = est['attachment_files'] + est['attachment_images']
+        if n_att > 0:
+            parts.append(f"{n_att} file" + ("s" if n_att != 1 else ""))
+        if est['selection_tokens'] > 0:
+            parts.append('Sel')
+        summary_text = f"Context: {' + '.join(parts)}" if parts else "Context: Prompt only"
+
+        tok = est['total_tokens']
+        tok_str = f"~{tok} tok" if tok < 1000 else f"~{tok / 1000:.1f}k tok"
+        if tok >= 100000:
+            color = self._pal['err']
+            prefix = "\u26a0 "
+        elif tok >= 32000:
+            color = '#f59e0b' if self._pal.get('dark') else '#d97706'
+            prefix = "\u26a0 "
         else:
-            display_text = f"📎 {len(names)} files: {', '.join(names[:3])}"
-            if len(names) > 3:
-                display_text += f" (+{len(names) - 3} more)"
-        
-        # Add clear link
-        display_text += " [Clear]"
-        self.attachments_label.config(text=display_text)
-        
-        # Bind click to clear attachments
-        self.attachments_label.bind('<Button-1>', self._on_attachments_click)
-        self.attachments_label.config(cursor="hand2")
-    
-    def _on_attachments_click(self, event):
-        """Handle click on attachments label to clear"""
+            color = self._pal['muted']
+            prefix = ""
+
+        try:
+            self.context_summary_label.config(text=summary_text)
+            self.token_meter_label.config(text=f"{prefix}{tok_str}", fg=color)
+        except tk.TclError:
+            return
+
+        limit_val = est['history_limit']
+        limit_lbl = 'All' if limit_val <= 0 else str(limit_val)
+        lines = [
+            f"System prompt/harness: ~{est['system_tokens']:,} tok",
+            f"Document/Sheet: ~{est['doc_tokens']:,} tok" + ("" if est['include_doc'] else " (off)"),
+            f"History ({est['history_used']}/{limit_lbl} msgs): ~{est['history_tokens']:,} tok"
+            + ("" if est['include_history'] else " (off)"),
+            f"Selection: ~{est['selection_tokens']:,} tok",
+            f"Attachments ({est['attachment_files']} text): ~{est['attachment_tokens']:,} tok",
+            f"Images ({est['total_images']} total): ~{est['image_tokens']:,} tok",
+            f"Draft prompt: ~{est['draft_tokens']:,} tok",
+            f"Estimated Total: ~{tok:,} tok",
+        ]
+        tip_text = "\n".join(lines)
+        for tip_attr in ('context_tooltip', 'context_summary_tooltip', 'token_meter_tooltip'):
+            tip = getattr(self, tip_attr, None)
+            if tip:
+                tip.set_text(tip_text)
+
+    # ---------------------------------------------------------- attachments
+
+    @staticmethod
+    def _format_bytes(num_bytes: int) -> str:
+        if num_bytes < 1024:
+            return f"{max(0, int(num_bytes))} B"
+        if num_bytes < 1024 * 1024:
+            return f"{max(1, round(num_bytes / 1024))} KB"
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+    def _build_pil_thumbnail(self, pil_img) -> Optional[Any]:
+        """Build a 20x20 ImageTk.PhotoImage thumbnail safely (returns None in headless Tk)."""
+        if not PIL_AVAILABLE or ImageTk is None or pil_img is None:
+            return None
+        try:
+            thumb = pil_img.copy()
+            if thumb.mode not in ('RGB', 'RGBA'):
+                thumb = thumb.convert('RGB')
+            thumb.thumbnail((20, 20), Image.Resampling.LANCZOS)
+            return ImageTk.PhotoImage(thumb, master=self)
+        except Exception:
+            return None
+
+    def _attach_pil_image(self, img, name: str = "clipboard.png",
+                          source_path: Optional[str] = None) -> bool:
+        """Encode a PIL Image and stage it as a normalized image attachment."""
+        if not PIL_AVAILABLE or img is None:
+            messagebox.showwarning("Warning", "PIL not available. Cannot attach images.", parent=self)
+            return False
+        try:
+            from io import BytesIO
+            orig_dims = (int(img.size[0]), int(img.size[1]))
+            work = img.copy()
+            thumb_img = self._build_pil_thumbnail(work)
+            if work.mode != 'RGB':
+                work = work.convert('RGB')
+            max_size = self.settings.image_max_size
+            if work.size[0] > max_size[0] or work.size[1] > max_size[1]:
+                work.thumbnail(max_size, Image.Resampling.LANCZOS)
+            buffer = BytesIO()
+            work.save(buffer, format='JPEG', quality=85)
+            raw_jpg = buffer.getvalue()
+            encoded = base64.b64encode(raw_jpg).decode('utf-8')
+            raw_bytes = os.path.getsize(source_path) if (source_path and os.path.isfile(source_path)) else len(raw_jpg)
+            ext = Path(source_path).suffix.lower() if source_path else (Path(name).suffix.lower() or '.png')
+            self.attached_files.append({
+                'id': uuid.uuid4().hex[:10],
+                'path': source_path,
+                'name': name,
+                'type': 'image',
+                'content': encoded,
+                'raw_bytes': raw_bytes,
+                'ext': ext,
+                'dims': orig_dims,
+                'thumb_img': thumb_img,
+            })
+            self._update_attachments_display()
+            self._schedule_context_refresh(10)
+            self.status_label.config(text=f"Attached: {name}")
+            return True
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to attach image: {e}", parent=self)
+            return False
+
+    def _attach_from_path(self, file_path: str) -> bool:
+        """Stage an image, office/PDF document (via MarkItDown), or text/code file from disk."""
+        if not file_path or not os.path.isfile(file_path):
+            return False
+        p = Path(file_path)
+        file_name = p.name
+        file_ext = p.suffix.lower()
+        image_extensions = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}
+        doc_extensions = {'.pdf', '.docx', '.pptx', '.xlsx', '.xls', '.epub'}
+
+        try:
+            if file_ext in image_extensions:
+                if not PIL_AVAILABLE or Image is None:
+                    messagebox.showwarning("Warning", "PIL not available. Cannot attach images.", parent=self)
+                    return False
+                with Image.open(file_path) as img:
+                    img.load()
+                    return self._attach_pil_image(img, name=file_name, source_path=str(file_path))
+
+            raw_bytes = p.stat().st_size
+            if file_ext in doc_extensions:
+                try:
+                    from markitdown import MarkItDown
+                except ImportError:
+                    messagebox.showwarning(
+                        "Warning",
+                        f"MarkItDown is required to extract text from {file_ext} files.",
+                        parent=self,
+                    )
+                    return False
+                try:
+                    md = MarkItDown()
+                    res = md.convert(str(file_path))
+                    content = getattr(res, 'text_content', None)
+                    if content is None:
+                        content = str(res or '')
+                except Exception as e:
+                    messagebox.showwarning(
+                        "Warning",
+                        f"Could not extract text from '{file_name}': {e}",
+                        parent=self,
+                    )
+                    return False
+                if not content.strip():
+                    messagebox.showwarning(
+                        "Warning",
+                        f"No extractable text found in '{file_name}'.",
+                        parent=self,
+                    )
+                    return False
+            else:
+                with open(file_path, 'rb') as f:
+                    raw = f.read()
+                if b'\x00' in raw[:8192]:
+                    messagebox.showwarning(
+                        "Warning",
+                        "Cannot read file. It may be binary or use an unsupported encoding.",
+                        parent=self,
+                    )
+                    return False
+                try:
+                    content = raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    content = raw.decode('latin-1')
+
+            if len(content) > 50000:
+                content = content[:50000] + "\n... [truncated]"
+
+            self.attached_files.append({
+                'id': uuid.uuid4().hex[:10],
+                'path': str(file_path),
+                'name': file_name,
+                'type': 'text',
+                'content': content,
+                'raw_bytes': raw_bytes,
+                'ext': file_ext,
+                'dims': None,
+                'thumb_img': None,
+            })
+            self._update_attachments_display()
+            self._schedule_context_refresh(10)
+            self.status_label.config(text=f"Attached: {file_name}")
+            return True
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to attach file: {e}", parent=self)
+            return False
+
+    def _attach_file(self):
+        """Open multi-select file dialog to attach images, documents, or text/code files."""
+        filetypes = [
+            (
+                "All supported",
+                "*.png *.jpg *.jpeg *.gif *.bmp *.webp "
+                "*.pdf *.docx *.pptx *.xlsx *.xls *.epub "
+                "*.txt *.md *.py *.json *.xml *.csv *.html *.css *.js",
+            ),
+            ("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+            ("Documents", "*.pdf *.docx *.pptx *.xlsx *.xls *.epub"),
+            ("Text & Code files", "*.txt *.md *.py *.json *.xml *.csv *.html *.css *.js"),
+            ("All files", "*.*"),
+        ]
+
+        file_paths = filedialog.askopenfilenames(
+            title="Attach File(s)",
+            filetypes=filetypes,
+            parent=self.winfo_toplevel(),
+        )
+        if not file_paths:
+            return
+        for fp in file_paths:
+            self._attach_from_path(fp)
+
+    def _on_input_paste(self, event=None):
+        """Intercept Ctrl+V to attach clipboard images or file paths when present."""
+        if PIL_AVAILABLE and ImageGrab is not None:
+            try:
+                clip = ImageGrab.grabclipboard()
+            except Exception:
+                clip = None
+            if Image is not None and isinstance(clip, Image.Image):
+                ts = datetime.now().strftime("%H%M%S")
+                self._attach_pil_image(clip, name=f"clipboard_{ts}.png")
+                return 'break'
+            if isinstance(clip, (list, tuple)):
+                attached_any = False
+                for item in clip:
+                    if isinstance(item, str) and os.path.isfile(item):
+                        if self._attach_from_path(item):
+                            attached_any = True
+                if attached_any:
+                    return 'break'
+        self.after_idle(self._auto_resize_input)
+        self.after_idle(self._update_hint)
+        self._schedule_context_refresh(10)
+        return None
+
+    def _update_attachments_display(self):
+        """Render staged attachments as wrapping pill badges, or collapse to 0px when empty."""
+        for child in list(self.attachments_pill_container.winfo_children()):
+            child.destroy()
+        self._attachment_thumbs.clear()
+        self.attachments_label.config(text="")
+        self.attachments_label.pack_forget()
+
+        if not self.attached_files:
+            if self.attachments_frame.winfo_manager():
+                self.attachments_frame.pack_forget()
+            self._schedule_context_refresh(10)
+            return
+
+        if not self.attachments_frame.winfo_manager():
+            self.attachments_frame.pack(fill=tk.X, padx=8, pady=(0, 2), before=self.input_resize_grip)
+
+        avail_w = max(240, self.attachments_frame.winfo_width() or self.winfo_width() or 270)
+        row = self._reg(tk.Frame(self.attachments_pill_container), bg='panel')
+        row.pack(fill=tk.X, pady=1)
+        row_w = 0
+        row_count = 0
+
+        for idx, att in enumerate(self.attached_files):
+            name = att.get('name', 'attachment')
+            short_name = name if len(name) <= 18 else name[:15] + "\u2026"
+            is_img = att.get('type') == 'image'
+            ext = (att.get('ext') or Path(name).suffix or '').lstrip('.').upper()
+            dims = att.get('dims')
+            raw_bytes = att.get('raw_bytes', len(att.get('content', '')))
+            meta = f"{dims[0]}x{dims[1]}" if (is_img and dims) else self._format_bytes(raw_bytes)
+            label_text = f"{short_name} ({meta})"
+
+            est_w = 48 + len(label_text) * 6 + 24
+            if row_count > 0 and (row_w + est_w > avail_w - 16 or (avail_w < 360 and row_count >= 2)):
+                row = self._reg(tk.Frame(self.attachments_pill_container), bg='panel')
+                row.pack(fill=tk.X, pady=1)
+                row_w = 0
+                row_count = 0
+
+            pill = self._reg(
+                tk.Frame(row, highlightthickness=1, bd=0, cursor='hand2'),
+                bg='hdr_user_bg', highlightbackground='border',
+            )
+            pill.pack(side=tk.LEFT, padx=(0, 4), pady=1)
+
+            thumb = att.get('thumb_img')
+            if is_img and thumb is not None:
+                self._attachment_thumbs.append(thumb)
+                icon_lbl = self._reg(
+                    tk.Label(pill, image=thumb, bd=0, cursor='hand2'),
+                    bg='hdr_user_bg',
+                )
+                icon_lbl.pack(side=tk.LEFT, padx=(4, 3), pady=2)
+            else:
+                badge_txt = "[IMG]" if is_img else (f"[{ext[:4]}]" if ext else "\U0001f4c4")
+                icon_lbl = self._reg(
+                    tk.Label(pill, text=badge_txt, font=(SANS_FONT, 7, 'bold'), cursor='hand2'),
+                    bg='hdr_user_bg', fg='accent',
+                )
+                icon_lbl.pack(side=tk.LEFT, padx=(5, 2), pady=2)
+
+            txt_lbl = self._reg(
+                tk.Label(pill, text=label_text, font=(SANS_FONT, 8), cursor='hand2'),
+                bg='hdr_user_bg', fg='text',
+            )
+            txt_lbl.pack(side=tk.LEFT, padx=(0, 3), pady=2)
+
+            rm_btn = self._reg(
+                tk.Button(
+                    pill, text="\u2715", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
+                    font=(SANS_FONT, 8), padx=3, pady=0,
+                    command=lambda i=idx: self._remove_attachment(i),
+                ),
+                bg='hdr_user_bg', fg='muted', activebackground='hdr_user_bg', activeforeground='err',
+            )
+            rm_btn.pack(side=tk.LEFT, padx=(0, 3), pady=1)
+
+            tip_parts = [name, f"Type: {att.get('type', 'file')} {('.' + ext.lower()) if ext else ''}".strip()]
+            tip_parts.append(f"Size: {self._format_bytes(raw_bytes)}")
+            if dims:
+                tip_parts.append(f"Dimensions: {dims[0]}x{dims[1]}")
+            if att.get('path'):
+                tip_parts.append(f"Path: {att['path']}")
+            tip_parts.append("Click to preview")
+            tip_str = "\n".join(tip_parts)
+            for w_part in (pill, icon_lbl, txt_lbl):
+                w_part.bind('<Button-1>', lambda _e, i=idx: self._preview_attachment(i))
+                ToolTip(w_part, tip_str)
+            ToolTip(rm_btn, f"Remove {name}")
+
+            row_w += est_w
+            row_count += 1
+
+        clear_btn = self._reg(
+            tk.Button(
+                row, text="Clear all", relief=tk.FLAT, bd=0, cursor='hand2', takefocus=0,
+                font=(SANS_FONT, 8), padx=5, pady=1, command=self._clear_attachments,
+            ),
+            bg='panel', fg='muted', activebackground='panel', activeforeground='err',
+        )
+        clear_btn.pack(side=tk.LEFT, padx=(2, 0), pady=1)
+        ToolTip(clear_btn, "Remove all staged attachments")
+        self._schedule_context_refresh(10)
+
+    def _remove_attachment(self, idx: int):
+        """Remove a single staged attachment by index."""
+        if 0 <= idx < len(self.attached_files):
+            removed = self.attached_files.pop(idx)
+            self._update_attachments_display()
+            self.refresh_context_summary()
+            self._flash_status(f"Removed attachment: {removed.get('name', '')}")
+
+    def _clear_attachments(self):
+        """Remove all staged attachments."""
+        if self.attached_files:
+            self.attached_files.clear()
+            self._update_attachments_display()
+            self.refresh_context_summary()
+            self.status_label.config(text="Attachments cleared")
+
+    def _on_attachments_click(self, event=None):
+        """Legacy handler preserved for compatibility."""
         if self.attached_files:
             if messagebox.askyesno("Clear Attachments", "Remove all attached files?", parent=self):
-                self.attached_files.clear()
-                self._update_attachments_display()
-                self.attachments_label.unbind('<Button-1>')
-                self.attachments_label.config(cursor="")
-                self.status_label.config(text="Attachments cleared")
+                self._clear_attachments()
+
+    def _preview_attachment(self, idx: int):
+        """Open a clean modal/toplevel preview popup for an attached image or document/text."""
+        if idx < 0 or idx >= len(self.attached_files):
+            return
+        att = self.attached_files[idx]
+        P = self._pal
+        top = tk.Toplevel(self.winfo_toplevel())
+        top.title(f"Attachment Preview \u2014 {att.get('name', 'File')}")
+        top.configure(bg=P['panel'])
+        top.transient(self.winfo_toplevel())
+
+        hdr = tk.Frame(top, bg=P['panel'])
+        hdr.pack(fill=tk.X, padx=10, pady=(10, 6))
+        tk.Label(
+            hdr, text=att.get('name', 'Attachment'),
+            font=(SANS_FONT, 10, 'bold'), bg=P['panel'], fg=P['text'], anchor=tk.W,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        meta_parts = []
+        if att.get('dims'):
+            meta_parts.append(f"{att['dims'][0]}x{att['dims'][1]}")
+        if att.get('raw_bytes') is not None:
+            meta_parts.append(self._format_bytes(att['raw_bytes']))
+        if att.get('path'):
+            meta_parts.append(att['path'])
+        if meta_parts:
+            tk.Label(
+                top, text=" \u2022 ".join(meta_parts),
+                font=(SANS_FONT, 8), bg=P['panel'], fg=P['muted'], anchor=tk.W, wraplength=540,
+            ).pack(fill=tk.X, padx=10, pady=(0, 6))
+
+        if att.get('type') == 'image' and PIL_AVAILABLE and Image is not None and ImageTk is not None:
+            try:
+                from io import BytesIO
+                src_path = att.get('path')
+                if src_path and os.path.isfile(src_path):
+                    pil_img = Image.open(src_path)
+                else:
+                    pil_img = Image.open(BytesIO(base64.b64decode(att['content'])))
+                with pil_img:
+                    disp = pil_img.copy()
+                    if disp.mode not in ('RGB', 'RGBA'):
+                        disp = disp.convert('RGB')
+                    disp.thumbnail((560, 440), Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(disp, master=top)
+                top._preview_photo = photo
+                lbl = tk.Label(top, image=photo, bg=P['display_bg'], bd=1, relief=tk.SOLID)
+                lbl.pack(padx=10, pady=4)
+            except Exception as e:
+                tk.Label(
+                    top, text=f"Unable to render image preview: {e}",
+                    font=(SANS_FONT, 9), bg=P['panel'], fg=P['err'],
+                ).pack(padx=10, pady=12)
+        else:
+            txt = scrolledtext.ScrolledText(
+                top, width=70, height=22, wrap=tk.WORD,
+                bg=P['display_bg'], fg=P['text'], font=(MONO_FONT, 9),
+                relief=tk.FLAT, highlightthickness=1, highlightbackground=P['border'],
+            )
+            txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+            txt.insert('1.0', att.get('content', ''))
+            txt.configure(state=tk.DISABLED)
+
+        btn_row = tk.Frame(top, bg=P['panel'])
+        btn_row.pack(fill=tk.X, padx=10, pady=(6, 10))
+        tk.Button(
+            btn_row, text="Close", command=top.destroy, relief=tk.FLAT, bd=0,
+            cursor='hand2', font=(SANS_FONT, 9), padx=12, pady=4,
+            bg=P['btn_bg'], fg=P['btn_fg'], activebackground=P['btn_hover'],
+        ).pack(side=tk.RIGHT)
+        top.bind('<Escape>', lambda _e: top.destroy())
+
+    # ------------------------------------------------------------ Branching
+
+    def _refresh_branch_bar(self):
+        """Show branch bar only when the active document has more than 1 branch."""
+        if not hasattr(self, 'branch_bar'):
+            return
+        if self.current_document_id:
+            active_id, branches = self.history_manager.list_branches(self.current_document_id)
+            self._active_branch_id = active_id
+        else:
+            branches = []
+
+        if len(branches) > 1:
+            self._branch_id_map = {}
+            seen_names: Dict[str, int] = {}
+            for b in branches:
+                seen_names[b['name']] = seen_names.get(b['name'], 0) + 1
+            values = []
+            active_label = None
+            for b in branches:
+                base = b['name']
+                label = f"{base} ({b['id'][2:6]})" if seen_names[base] > 1 else base
+                self._branch_id_map[label] = b['id']
+                values.append(label)
+                if b['id'] == self._active_branch_id:
+                    active_label = label
+            self.branch_combo['values'] = values
+            if active_label:
+                self.branch_var.set(active_label)
+            if not self.branch_bar.winfo_manager():
+                self.branch_bar.pack(fill=tk.X, padx=8, pady=(0, 4), before=self.display_container)
+        else:
+            self._branch_id_map = {}
+            if self.branch_bar.winfo_manager():
+                self.branch_bar.pack_forget()
+
+    def _on_branch_combo_select(self, event=None):
+        label = self.branch_var.get()
+        target_id = self._branch_id_map.get(label)
+        if target_id and target_id != self._active_branch_id:
+            self._switch_branch(target_id)
+
+    def _switch_branch(self, target_id: str):
+        """Switch the active conversation branch for the current document."""
+        if not target_id:
+            return
+        self.commit_edit_mode()
+        if self.is_generating:
+            self._gen_visible = bool(
+                target_id == self._gen_branch_id and self.current_document_id == self._gen_doc_id
+            )
+        if self.current_document_id:
+            self._messages = list(
+                self.history_manager.switch_branch(target_id, self.current_document_id)
+            )
+            self._active_branch_id = self.history_manager.get_active_branch_id(self.current_document_id)
+        else:
+            self._active_branch_id = target_id
+        self._render_all()
+        if self.is_generating and self._gen_visible:
+            self._reattach_stream_card_if_needed()
+        self._refresh_branch_bar()
+        self.refresh_context_summary()
+
+    def _rename_active_branch(self):
+        """Prompt to rename the active conversation branch."""
+        if not self.current_document_id:
+            return
+        _, branches = self.history_manager.list_branches(self.current_document_id)
+        cur_name = next((b['name'] for b in branches if b['id'] == self._active_branch_id), '')
+        new_name = simpledialog.askstring(
+            "Rename Branch", "Enter branch name:",
+            initialvalue=cur_name, parent=self.winfo_toplevel(),
+        )
+        if new_name and new_name.strip():
+            if self.history_manager.rename_branch(
+                self._active_branch_id, new_name.strip(), self.current_document_id
+            ):
+                self._refresh_branch_bar()
+                self._flash_status(f"Branch renamed to {new_name.strip()}")
+
+    def _delete_active_branch(self):
+        """Delete the active branch (unless it is the last branch) and switch cleanly."""
+        if not self.current_document_id:
+            return
+        if self.is_generating and self._gen_branch_id == self._active_branch_id:
+            self._flash_status("Wait for generation to finish (or press Stop) before deleting active branch")
+            return
+        _, branches = self.history_manager.list_branches(self.current_document_id)
+        if len(branches) <= 1:
+            return
+        if not messagebox.askyesno(
+            "Delete Branch", "Delete the current branch and switch to another?", parent=self
+        ):
+            return
+        new_active = self.history_manager.delete_branch(
+            self._active_branch_id, self.current_document_id
+        )
+        if new_active:
+            self._active_branch_id = new_active
+            self._messages = list(
+                self.history_manager.get_history(self.current_document_id, branch_id=new_active)
+            )
+            if self.is_generating:
+                self._gen_visible = bool(
+                    self._active_branch_id == self._gen_branch_id
+                    and self.current_document_id == self._gen_doc_id
+                )
+            self._render_all()
+            if self.is_generating and self._gen_visible:
+                self._reattach_stream_card_if_needed()
+            self._refresh_branch_bar()
+            self.refresh_context_summary()
+            self._flash_status("Branch deleted")
+
+    def _fork_from_message(
+        self,
+        idx: int,
+        new_prompt: str,
+        branch_name: Optional[str] = None,
+        auto_send: bool = True,
+    ) -> Optional[str]:
+        """Non-destructively fork a new branch at idx (resolving assistant -> preceding user) and optionally send."""
+        if idx is None or idx < 0 or idx >= len(self._messages):
+            return None
+        if self.is_generating:
+            self._flash_status("Wait for generation to finish (or press Stop) before forking")
+            return None
+        if self._editing:
+            self._exit_edit_mode(save=False)
+
+        target_role = self._messages[idx].role
+        user_idx: Optional[int] = None
+        if target_role == 'user':
+            user_idx = idx
+        else:
+            for k in range(idx - 1, -1, -1):
+                if self._messages[k].role == 'user':
+                    user_idx = k
+                    break
+        if user_idx is None:
+            user_idx = idx
+
+        orig_msg = self._messages[user_idx] if 0 <= user_idx < len(self._messages) else None
+        orig_images = (
+            list(getattr(orig_msg, 'images', None) or [])
+            if (orig_msg is not None and orig_msg.role == 'user')
+            else []
+        )
+
+        if self.current_document_id:
+            new_branch_id = self.history_manager.create_fork(
+                user_idx,
+                branch_name=branch_name,
+                source_branch_id=self._active_branch_id,
+                source_messages=self._messages,
+                document_path=self.current_document_id,
+            )
+        else:
+            new_branch_id = f"b_{uuid.uuid4().hex[:8]}"
+
+        self._active_branch_id = new_branch_id
+        self._messages = list(self._messages[:user_idx])
+        self._refresh_branch_bar()
+        self._render_all()
+
+        prompt_clean = (new_prompt or "").strip()
+        if auto_send and prompt_clean:
+            if self._provider_ready():
+                self._dispatch_message(prompt_clean, images=orig_images)
+        elif prompt_clean:
+            self.input_text.delete('1.0', tk.END)
+            self.input_text.insert('1.0', prompt_clean)
+            self._update_hint()
+            self._auto_resize_input()
+            self._schedule_context_refresh(10)
+            self.input_text.focus_set()
+
+        return new_branch_id
+
+    def _open_fork_dialog(self, idx: int):
+        """Open modal dialog to edit prompt & fork a new conversation branch from turn idx."""
+        if idx is None or idx < 0 or idx >= len(self._messages):
+            return
+        if self.is_generating:
+            self._flash_status("Wait for generation to finish (or press Stop) before forking")
+            return
+        if self._editing:
+            self._exit_edit_mode(save=False)
+
+        user_idx: Optional[int] = None
+        if self._messages[idx].role == 'user':
+            user_idx = idx
+        else:
+            for k in range(idx - 1, -1, -1):
+                if self._messages[k].role == 'user':
+                    user_idx = k
+                    break
+        initial_prompt = self._messages[user_idx].content if user_idx is not None else ""
+
+        P = self._pal
+        top = tk.Toplevel(self.winfo_toplevel())
+        top.title("Edit & Fork Conversation Branch")
+        top.configure(bg=P['panel'])
+        top.transient(self.winfo_toplevel())
+        top.grab_set()
+
+        tk.Label(
+            top, text="Branch name (optional):", font=(SANS_FONT, 9),
+            bg=P['panel'], fg=P['text'], anchor=tk.W,
+        ).pack(fill=tk.X, padx=12, pady=(10, 2))
+        name_var = tk.StringVar(value="")
+        name_entry = tk.Entry(
+            top, textvariable=name_var, font=(SANS_FONT, 9),
+            bg=P['input_bg'], fg=P['input_fg'], insertbackground=P['input_fg'],
+            relief=tk.FLAT, highlightthickness=1, highlightbackground=P['border'],
+        )
+        name_entry.pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        tk.Label(
+            top, text="Edited prompt for the new branch:", font=(SANS_FONT, 9),
+            bg=P['panel'], fg=P['text'], anchor=tk.W,
+        ).pack(fill=tk.X, padx=12, pady=(0, 2))
+        prompt_box = scrolledtext.ScrolledText(
+            top, width=56, height=8, wrap=tk.WORD, font=(SANS_FONT, 9),
+            bg=P['input_bg'], fg=P['input_fg'], insertbackground=P['input_fg'],
+            relief=tk.FLAT, highlightthickness=1, highlightbackground=P['border'],
+        )
+        prompt_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+        prompt_box.insert('1.0', initial_prompt)
+        prompt_box.focus_set()
+
+        auto_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            top, text="Send immediately on fork", variable=auto_var,
+            font=(SANS_FONT, 9), bg=P['panel'], fg=P['text'],
+            activebackground=P['panel'], activeforeground=P['text'],
+            selectcolor=P['input_bg'], anchor=tk.W, bd=0, highlightthickness=0,
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        btn_row = tk.Frame(top, bg=P['panel'])
+        btn_row.pack(fill=tk.X, padx=12, pady=(0, 12))
+
+        def _confirm(_event=None):
+            new_prompt = prompt_box.get('1.0', 'end-1c')
+            bname = name_var.get().strip() or None
+            send_now = bool(auto_var.get())
+            top.destroy()
+            self._fork_from_message(idx, new_prompt, branch_name=bname, auto_send=send_now)
+            return 'break'
+
+        tk.Button(
+            btn_row, text="Cancel", command=top.destroy, relief=tk.FLAT, bd=0,
+            cursor='hand2', font=(SANS_FONT, 9), padx=10, pady=4,
+            bg=P['btn_bg'], fg=P['btn_fg'], activebackground=P['btn_hover'],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            btn_row, text="Fork Branch", command=_confirm, relief=tk.FLAT, bd=0,
+            cursor='hand2', font=(SANS_FONT, 9), padx=12, pady=4,
+            bg=P['accent'], fg=P['accent_fg'], activebackground=P['accent_hover'],
+        ).pack(side=tk.RIGHT)
+
+        prompt_box.bind('<Control-Return>', _confirm)
+        prompt_box.bind('<Shift-Return>', _confirm)
+        top.bind('<Escape>', lambda _e: top.destroy())
 
     # ------------------------------------------------------------ Edit Chat
 
@@ -6359,7 +7606,9 @@ class ChatSidebar(tk.Frame):
             if [(m.role, m.content) for m in new_msgs] != old_keys:
                 self._messages = new_msgs
                 if self.current_document_id:
-                    self.history_manager.save_history(new_msgs, self.current_document_id)
+                    self.history_manager.save_history(
+                        new_msgs, self.current_document_id, branch_id=self._active_branch_id
+                    )
                 status = "Chat history updated"
         self._render_all()
         self.status_label.config(text=status)
@@ -6382,11 +7631,15 @@ class ChatSidebar(tk.Frame):
         if self.current_document_id:
             if messagebox.askyesno("Clear History", "Clear chat history for this document?", parent=self):
                 self.history_manager.clear_history(self.current_document_id)
+                self._active_branch_id = 'b_main'
                 self._messages = []
+                self._refresh_branch_bar()
                 self._render_all()
                 self.status_label.config(text="History cleared")
         else:
+            self._active_branch_id = 'b_main'
             self._messages = []
+            self._refresh_branch_bar()
             self._render_all()
 
     def _open_settings(self, initial_tab: int = 0):
@@ -6397,6 +7650,7 @@ class ChatSidebar(tk.Frame):
         """Activate selected reusable instruction harness directly from the chat sidebar."""
         name = self.harness_quick_var.get()
         if self.settings.select_harness(name) is not None:
+            self.refresh_context_summary()
             self._flash_status(f"Harness active: {name}")
 
     def _on_settings_saved(self):
@@ -6409,6 +7663,7 @@ class ChatSidebar(tk.Frame):
         if hasattr(self, 'harness_quick_cb'):
             self.harness_quick_cb['values'] = self.settings.get_harness_names()
             self.harness_quick_var.set(self.settings.active_harness)
+        self.refresh_context_summary()
         self.status_label.config(text="Settings saved")
 
     def set_document_id(self, doc_id: Optional[str]):
@@ -6417,10 +7672,23 @@ class ChatSidebar(tk.Frame):
             return  # Same document, keep current chat display
         self.commit_edit_mode()
         self.current_document_id = doc_id
+        if doc_id:
+            self._active_branch_id = self.history_manager.get_active_branch_id(doc_id)
+            self._messages = list(
+                self.history_manager.get_history(doc_id, branch_id=self._active_branch_id)
+            )
+        else:
+            self._active_branch_id = 'b_main'
+            self._messages = []
         if self.is_generating:
-            self._gen_visible = False   # reply continues in background and is saved to its own document
-        self._messages = list(self.history_manager.get_history(doc_id)) if doc_id else []
+            self._gen_visible = bool(
+                doc_id == self._gen_doc_id and self._active_branch_id == self._gen_branch_id
+            )
+        self._refresh_branch_bar()
         self._render_all()
+        if self.is_generating and self._gen_visible:
+            self._reattach_stream_card_if_needed()
+        self.refresh_context_summary()
 
     def reload_settings(self):
         """Reload settings (e.g., after settings dialog)"""
@@ -6431,6 +7699,7 @@ class ChatSidebar(tk.Frame):
         if hasattr(self, 'harness_quick_cb'):
             self.harness_quick_cb['values'] = self.settings.get_harness_names()
             self.harness_quick_var.set(self.settings.active_harness)
+        self.refresh_context_summary()
 
     # === Transfer to Chat / Selection Methods ===
 
@@ -6474,12 +7743,14 @@ class ChatSidebar(tk.Frame):
         self.input_text.focus_set()
         self._update_hint()
         self._auto_resize_input()
+        self.refresh_context_summary()
 
     def _clear_pending_selection(self):
         """Clear pending selection state"""
         self.pending_selection = None
         self.selection_indicator_frame.pack_forget()
         self._remove_apply_buttons()
+        self.refresh_context_summary()
 
     def _review_and_apply_message(self, idx: int):
         """Open DiffPanel to review and selectively apply any assistant message to the document."""

@@ -401,13 +401,16 @@ def _format_inline_span_style(props: Dict[str, Any]) -> str:
 
 def _atomic_text_replace(editor: tk.Text, start_idx: str, end_idx: str, new_text: str):
     """Replace text in *editor* as a single atomic undoable operation."""
+    resolved_start = editor.index(start_idx)
+    resolved_end = editor.index(end_idx)
     orig_auto = editor.cget('autoseparators')
     editor.config(autoseparators=False)
     try:
         editor.edit_separator()
-        editor.delete(start_idx, end_idx)
+        if editor.compare(resolved_start, '<', resolved_end):
+            editor.delete(resolved_start, resolved_end)
         if new_text:
-            editor.insert(start_idx, new_text)
+            editor.insert(resolved_start, new_text)
         editor.edit_separator()
     finally:
         editor.config(autoseparators=orig_auto)
@@ -7920,7 +7923,8 @@ class MarkdownNotepad(tk.Tk):
             self.ai_sidebar_frame,
             get_document_content_callback=self._get_current_document_content,
             get_document_images_callback=self._get_current_document_images,
-            apply_edit_callback=self._on_apply_edit_from_chat
+            apply_edit_callback=self._on_apply_edit_from_chat,
+            insert_at_cursor_callback=self._insert_ai_text_at_cursor,
         )
         self.ai_sidebar.pack(fill=tk.BOTH, expand=True)
         self.ai_sidebar.apply_theme(self.theme)
@@ -8029,6 +8033,8 @@ class MarkdownNotepad(tk.Tk):
                 doc_id = f"unsaved_{digest}"
         
         self.ai_sidebar.set_document_id(doc_id)
+        if hasattr(self.ai_sidebar, 'refresh_context_summary'):
+            self.ai_sidebar.refresh_context_summary()
     
     def _get_current_document_content(self):
         """Get current document content for AI context"""
@@ -8425,6 +8431,68 @@ class MarkdownNotepad(tk.Tk):
             default_apply_mode=default_mode,
         )
         panel.set_suggestion(replacement_text)
+
+    def _insert_ai_text_at_cursor(self, text: str) -> bool:
+        """Insert AI-generated text directly at the current cursor/selection or active spreadsheet cell."""
+        tab = self.current_tab
+        if not tab or not text or not str(text):
+            self._set_status("No active document or text to insert")
+            return False
+
+        if getattr(tab, 'tab_type', 'document') == 'spreadsheet':
+            grid = getattr(tab, 'grid_widget', None)
+            active = getattr(grid, 'active_cell', None)
+            engine = getattr(tab, 'engine', None)
+            if not active or not engine:
+                return False
+            r, c = active
+            old_raw = engine.get_raw(r, c)
+            new_raw = str(text).strip()
+            grid._save_undo_state({"type": "set_cell", "r": r, "c": c, "old": old_raw, "new": new_raw})
+            engine.set_cell(r, c, new_raw)
+            engine.recalculate_all()
+            if hasattr(grid, 'recompute_bounds'):
+                grid.recompute_bounds()
+            tab.is_modified = True
+            self._update_tab_title(tab)
+            self._update_title()
+            grid.redraw()
+            if hasattr(grid, '_notify_select'):
+                grid._notify_select()
+            try:
+                grid.focus_set()
+            except tk.TclError:
+                pass
+            self._set_status("Inserted AI text into cell")
+            return True
+
+        editor = getattr(tab, 'source_editor', None)
+        if not editor:
+            return False
+
+        if getattr(tab, 'current_mode', None) == "visual" and hasattr(tab, 'clear_embedded_widgets'):
+            tab.clear_embedded_widgets()
+
+        insert_text = str(text)
+        if editor.tag_ranges(tk.SEL):
+            _atomic_text_replace(editor, tk.SEL_FIRST, tk.SEL_LAST, insert_text)
+        else:
+            _atomic_text_replace(editor, tk.INSERT, tk.INSERT, insert_text)
+
+        tab.is_modified = True
+        self._update_tab_title(tab)
+        self._update_title()
+        self._schedule_syntax_highlight()
+        self._schedule_outline_update()
+        if getattr(tab, 'current_mode', None) == "visual" and getattr(tab, 'visual_viewer', None):
+            content = editor.get('1.0', tk.END).rstrip()
+            tab.visual_viewer.set_content(content)
+        try:
+            editor.see(tk.INSERT)
+        except tk.TclError:
+            pass
+        self._set_status("Inserted AI text at cursor")
+        return True
 
     # === Document Snapshots (Checkpoints) Methods ===
 
