@@ -4545,6 +4545,16 @@ class ChatSidebar(tk.Frame):
         self._edit_original = ''
         self._themed: list = []   # (widget, {option: palette_key})
         self._font_save_id = None
+        self._input_min_lines = 3
+        self._input_autogrow_max = 8
+        self._input_expanded_lines = 12
+        self._input_max_lines = 24
+        self._input_height_lines = 3
+        self._input_expanded = False
+        self._input_manual_height: Optional[int] = None
+        self._input_pre_expand_height: Optional[int] = None
+        self._drag_start_y: Optional[int] = None
+        self._drag_start_lines: int = 3
 
         # Initialize LLM client
         self._init_llm_client()
@@ -4754,17 +4764,45 @@ class ChatSidebar(tk.Frame):
             bg='panel', fg='muted')
         self.attachments_label.pack(fill=tk.X)
 
+        # --- Drag-to-resize grip above input --------------------------------
+        self.input_resize_grip = self._reg(
+            tk.Frame(self, height=8, cursor='sb_v_double_arrow'), bg='panel')
+        self.input_resize_grip.pack(fill=tk.X, padx=8, pady=(2, 2))
+        self.input_resize_grip.pack_propagate(False)
+        self._input_grip_bar = self._reg(
+            tk.Frame(self.input_resize_grip, width=44, height=3, cursor='sb_v_double_arrow'),
+            bg='border')
+        self._input_grip_bar.place(relx=0.5, rely=0.5, anchor='center')
+        for _gw in (self.input_resize_grip, self._input_grip_bar):
+            _gw.bind('<Enter>', self._on_grip_enter)
+            _gw.bind('<Leave>', self._on_grip_leave)
+            _gw.bind('<ButtonPress-1>', self._on_grip_press)
+            _gw.bind('<B1-Motion>', self._on_grip_drag)
+            _gw.bind('<ButtonRelease-1>', self._on_grip_release)
+            _gw.bind('<Double-Button-1>', lambda e: self._reset_input_height())
+        ToolTip(self.input_resize_grip,
+                "Drag up or down to resize prompt input box. Double-click to reset to auto-height.")
+
         # --- Input ------------------------------------------------------------
-        input_frame = self._reg(tk.Frame(self), bg='panel')
-        input_frame.pack(fill=tk.X, padx=8, pady=(0, 4))
-        btn_frame = self._reg(tk.Frame(input_frame), bg='panel')
+        self.input_frame = self._reg(tk.Frame(self), bg='panel')
+        self.input_frame.pack(fill=tk.X, padx=8, pady=(0, 4))
+        btn_frame = self._reg(tk.Frame(self.input_frame), bg='panel')
         btn_frame.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.input_text = tk.Text(input_frame, height=3, wrap=tk.WORD, relief=tk.FLAT, bd=0,
-                                  highlightthickness=1, padx=8, pady=6, undo=True)
+        input_box_wrap = self._reg(tk.Frame(self.input_frame), bg='panel')
+        input_box_wrap.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.input_scrollbar = ttk.Scrollbar(input_box_wrap, orient=tk.VERTICAL)
+        self.input_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.input_text = tk.Text(
+            input_box_wrap, height=self._input_min_lines, wrap=tk.WORD, relief=tk.FLAT, bd=0,
+            highlightthickness=1, padx=8, pady=6, undo=True,
+            yscrollcommand=self.input_scrollbar.set)
         self._reg(self.input_text, bg='input_bg', fg='input_fg', highlightbackground='border',
                   highlightcolor='accent', insertbackground='input_fg')
         self.input_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.input_scrollbar.config(command=self.input_text.yview)
 
         self.input_hint = tk.Label(self.input_text, text="Message\u2026   Shift+Enter to send",
                                    anchor=tk.W, cursor='xterm')
@@ -4773,6 +4811,11 @@ class ChatSidebar(tk.Frame):
         self.input_hint.bind('<Button-1>', lambda e: self.input_text.focus_set())
         self.input_hint.bind('<Button-3>', lambda e: self._show_text_widget_context_menu(self.input_text, e))
 
+        self.expand_input_btn = self._flat_button(btn_frame, "\u2922", self._toggle_input_expand, width=6)
+        self.expand_input_btn.pack(side=tk.TOP, padx=(6, 0), pady=(0, 3))
+        self.expand_input_tip = ToolTip(
+            self.expand_input_btn,
+            "Expand prompt input box for longer messages (or drag handle above).")
         self.attach_btn = self._flat_button(btn_frame, "Attach", self._attach_file, width=6)
         self.attach_btn.pack(side=tk.TOP, padx=(6, 0), pady=(0, 3))
         ToolTip(self.attach_btn, "Attach an image or text file from your computer for multimodal vision analysis or document comprehension.")
@@ -4808,6 +4851,9 @@ class ChatSidebar(tk.Frame):
         self.input_text.bind('<Control-Return>', self._on_shift_enter)
         for seq in ('<KeyRelease>', '<FocusIn>', '<FocusOut>'):
             self.input_text.bind(seq, lambda e: self._update_hint(), add='+')
+        self.input_text.bind('<KeyRelease>', self._auto_resize_input, add='+')
+        self.input_text.bind('<<Paste>>', lambda e: self.after_idle(self._auto_resize_input), add='+')
+        self.input_text.bind('<Configure>', self._auto_resize_input, add='+')
         for widget in (self.chat_display, self.edit_text, self.input_text):
             widget.bind('<Control-MouseWheel>', self._on_ctrl_wheel)
 
@@ -4903,6 +4949,7 @@ class ChatSidebar(tk.Frame):
         self.input_hint.configure(font=(SANS_FONT, S))
         self.edit_text.configure(font=(MONO_FONT, max(8, S - 1)))
         self.edit_banner_label.configure(font=(SANS_FONT, max(7, S - 2)))
+        self.after_idle(self._auto_resize_input)
 
     def _update_hint(self):
         empty = not self.input_text.get('1.0', 'end-1c').strip()
@@ -4910,6 +4957,127 @@ class ChatSidebar(tk.Frame):
             self.input_hint.place(x=9, y=6)
         else:
             self.input_hint.place_forget()
+
+    def _input_line_px(self) -> int:
+        try:
+            fobj = font.Font(font=self.input_text.cget('font'))
+            return max(12, int(fobj.metrics('linespace') or 18))
+        except Exception:
+            return 18
+
+    def _max_allowed_input_lines(self) -> int:
+        try:
+            sidebar_h = self.winfo_height()
+            disp_h = self.display_container.winfo_height()
+            inp_h = self.input_text.winfo_height()
+        except Exception:
+            return self._input_max_lines
+        if sidebar_h <= 260 or disp_h <= 1 or inp_h <= 1:
+            return self._input_max_lines
+        line_px = self._input_line_px()
+        avail_px = max(0, (disp_h + inp_h) - 120)
+        max_by_space = int(avail_px // max(12, line_px))
+        return max(self._input_min_lines, min(self._input_max_lines, max_by_space))
+
+    def _clamp_input_lines(self, lines: int) -> int:
+        return max(self._input_min_lines, min(self._max_allowed_input_lines(), int(lines)))
+
+    def _set_input_height(self, lines: int):
+        clamped = self._clamp_input_lines(lines)
+        if clamped != self._input_height_lines:
+            self._input_height_lines = clamped
+            self.input_text.configure(height=clamped)
+
+    def _sync_expand_btn(self):
+        if self._input_expanded:
+            self.expand_input_btn.configure(text="\u2921")
+            if getattr(self, 'expand_input_tip', None):
+                self.expand_input_tip.set_text("Collapse prompt input box back to compact height.")
+        else:
+            self.expand_input_btn.configure(text="\u2922")
+            if getattr(self, 'expand_input_tip', None):
+                self.expand_input_tip.set_text(
+                    "Expand prompt input box for longer messages (or drag handle above).")
+
+    def _toggle_input_expand(self):
+        if not self._input_expanded:
+            self._input_pre_expand_height = self._input_manual_height
+            self._input_expanded = True
+            self._set_input_height(self._input_expanded_lines)
+        else:
+            self._input_expanded = False
+            self._input_manual_height = self._input_pre_expand_height
+            if self._input_manual_height is not None:
+                self._set_input_height(self._input_manual_height)
+            else:
+                self._auto_resize_input(force=True)
+        self._sync_expand_btn()
+        self.input_text.focus_set()
+
+    def _reset_input_height(self):
+        self._input_manual_height = None
+        self._input_pre_expand_height = None
+        self._input_expanded = False
+        self._sync_expand_btn()
+        self._auto_resize_input(force=True)
+
+    def _on_grip_enter(self, event=None):
+        try:
+            self._input_grip_bar.configure(bg=self._pal['accent'])
+        except tk.TclError:
+            pass
+
+    def _on_grip_leave(self, event=None):
+        if self._drag_start_y is None:
+            try:
+                self._input_grip_bar.configure(bg=self._pal['border'])
+            except tk.TclError:
+                pass
+
+    def _on_grip_press(self, event):
+        self._drag_start_y = event.y_root
+        self._drag_start_lines = self._input_height_lines
+        try:
+            self._input_grip_bar.configure(bg=self._pal['accent'])
+        except tk.TclError:
+            pass
+
+    def _on_grip_drag(self, event):
+        if self._drag_start_y is None:
+            return
+        line_px = self._input_line_px()
+        delta_lines = round((self._drag_start_y - event.y_root) / max(12, line_px))
+        target = self._clamp_input_lines(self._drag_start_lines + delta_lines)
+        self._input_manual_height = target
+        self._input_expanded = (target >= self._input_expanded_lines)
+        self._set_input_height(target)
+        self._sync_expand_btn()
+
+    def _on_grip_release(self, event=None):
+        self._drag_start_y = None
+        self._on_grip_leave()
+
+    def _auto_resize_input(self, event=None, force: bool = False):
+        if not force and (self._input_expanded or self._input_manual_height is not None):
+            max_allowed = self._max_allowed_input_lines()
+            if self._input_height_lines > max_allowed:
+                self._set_input_height(max_allowed)
+            return
+        raw_text = self.input_text.get('1.0', 'end-1c')
+        raw_lines = raw_text.count('\n') + 1 if raw_text else 1
+        disp_lines = 1
+        try:
+            cnt = self.input_text.count('1.0', 'end-1c', 'displaylines')
+            if isinstance(cnt, (tuple, list)):
+                disp_lines = int(cnt[0]) if cnt else 1
+            elif cnt is not None:
+                disp_lines = int(cnt)
+        except Exception:
+            disp_lines = 1
+        total_lines = max(raw_lines, disp_lines)
+        max_auto = min(self._input_autogrow_max, self._max_allowed_input_lines())
+        target = max(self._input_min_lines, min(max_auto, total_lines))
+        self._set_input_height(target)
 
     def _update_badge(self):
         names = {'anthropic': 'Claude', 'gemini': 'Gemini', 'ollama': 'Ollama', 'deepseek': 'DeepSeek',
@@ -5670,6 +5838,7 @@ class ChatSidebar(tk.Frame):
         attachments = list(self.attached_files)
         self.input_text.delete(1.0, tk.END)
         self._update_hint()
+        self._auto_resize_input()
         self.attached_files.clear()
         self._update_attachments_display()
 
@@ -6304,6 +6473,7 @@ class ChatSidebar(tk.Frame):
         self.input_text.mark_set(tk.INSERT, tk.END)
         self.input_text.focus_set()
         self._update_hint()
+        self._auto_resize_input()
 
     def _clear_pending_selection(self):
         """Clear pending selection state"""
