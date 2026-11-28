@@ -912,7 +912,7 @@ def _preprocess_anchors_for_html(text: str) -> str:
         placeholders.append(fig_html)
         return f"\x00MDPH{idx}\x00"
 
-    text = re.sub(r'!\[([^\]\n]*\|[^\]\n]*)\]\(([^)\s]+)\)', _sub_ext_image, text)
+    text = re.sub(r'!\[([^\]\n]*\|[^\]\n]*)\]\(([^)\n]+)\)', _sub_ext_image, text)
 
     def sub_anchor(m):
         lbl = m.group(1).strip()
