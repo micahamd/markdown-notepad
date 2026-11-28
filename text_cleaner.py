@@ -337,6 +337,13 @@ class TextCleaner:
                 idx += 1
                 continue
 
+            # Preserve standalone HTML comments (e.g., <!-- doc-layout: ... -->, <!-- pagebreak ... -->)
+            if re.match(r'^\s*<!--.*?-->\s*$', line):
+                flush_paragraph()
+                output_paragraphs.append(line)
+                idx += 1
+                continue
+
             # Markdown table block (accumulated as a single newline-joined block)
             if options.preserve_tables and cls.RE_TABLE_ROW.match(line):
                 flush_paragraph()

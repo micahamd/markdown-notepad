@@ -43,6 +43,7 @@ try:
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
     from docx.enum.table import WD_TABLE_ALIGNMENT
     from docx.enum.style import WD_STYLE_TYPE
+    from docx.enum.section import WD_ORIENT, WD_SECTION
     from docx.oxml.ns import qn
     DOCX_AVAILABLE = True
 except ImportError:
@@ -63,6 +64,210 @@ def get_available_export_formats() -> Dict[str, bool]:
         'docx': DOCX_AVAILABLE,
         'html': MARKDOWN_AVAILABLE,
     }
+
+
+# =============================================================================
+# Document Layout & Page-Break Directive Helpers
+# =============================================================================
+
+_DOC_LAYOUT_RE = re.compile(r'^\s*<!--\s*doc-layout\s*:\s*(.*?)\s*-->\s*$', re.IGNORECASE)
+_PAGEBREAK_RE = re.compile(r'^\s*<!--\s*page-?break(?:\s*[:\s]\s*(.*?))?\s*-->\s*$', re.IGNORECASE)
+
+_PAGE_SIZE_CSS_MAP = {
+    'letter': 'letter',
+    'a4': 'A4',
+    'legal': 'legal',
+    'narrow': '7in 11in',
+    'wide': '10in 11in',
+}
+_PAGE_SIZE_INCHES = {
+    'letter': (8.5, 11.0),
+    'a4': (8.27, 11.69),
+    'legal': (8.5, 14.0),
+    'narrow': (7.0, 11.0),
+    'wide': (10.0, 11.0),
+}
+_MARGIN_INCHES = {
+    'normal': 1.0,
+    'narrow': 0.5,
+    'wide': 1.5,
+}
+_MARGIN_CSS_MAP = {
+    'normal': '1in',
+    'narrow': '0.5in',
+    'wide': '1.5in',
+}
+_PAGE_SIZE_CANONICAL = {
+    'letter': 'Letter',
+    'a4': 'A4',
+    'legal': 'Legal',
+    'narrow': 'Narrow',
+    'wide': 'Wide',
+}
+_MARGIN_CANONICAL = {
+    'normal': 'Normal',
+    'narrow': 'Narrow',
+    'wide': 'Wide',
+}
+
+
+def _parse_doc_layout_header(md_content: str) -> Dict[str, Any]:
+    """Parse <!-- doc-layout: ... --> header directive outside fenced code blocks."""
+    result: Dict[str, Any] = {}
+    if not md_content:
+        return result
+
+    active_fence: Optional[Tuple[str, int]] = None
+    for raw_line in md_content.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        if active_fence is not None:
+            f_char, f_len = active_fence
+            if re.match(rf'^\s*{re.escape(f_char)}{{{f_len},}}\s*$', raw_line):
+                active_fence = None
+            continue
+        m_fence = re.match(r'^\s*(`{3,}|~{3,})', raw_line)
+        if m_fence:
+            fence = m_fence.group(1)
+            active_fence = (fence[0], len(fence))
+            continue
+
+        m = _DOC_LAYOUT_RE.match(raw_line)
+        if not m:
+            continue
+        body = (m.group(1) or '').strip()
+        for km in re.finditer(r'(\w+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,;]+))', body):
+            k = km.group(1).strip().lower()
+            v = (
+                km.group(2) if km.group(2) is not None
+                else (km.group(3) if km.group(3) is not None else (km.group(4) or ''))
+            ).strip()
+            if not v:
+                continue
+            vl = v.lower()
+            if k == 'type':
+                result['type'] = vl
+            elif k == 'page_size':
+                result['page_size'] = _PAGE_SIZE_CANONICAL.get(vl, v)
+            elif k == 'margin':
+                result['margin'] = _MARGIN_CANONICAL.get(vl, v)
+            elif k == 'orientation':
+                if vl in ('portrait', 'landscape'):
+                    result['orientation'] = vl
+            elif k == 'paginated':
+                if vl in ('true', '1', 'yes'):
+                    result['paginated'] = True
+                elif vl in ('false', '0', 'no'):
+                    result['paginated'] = False
+            elif k == 'line_spacing':
+                try:
+                    result['line_spacing'] = max(1.0, min(3.0, float(v)))
+                except ValueError:
+                    pass
+        break
+    return result
+
+
+def _parse_pagebreak_directive(line: str) -> Optional[Dict[str, Any]]:
+    """Parse a standalone <!-- pagebreak ... --> directive line."""
+    if not line:
+        return None
+    m = _PAGEBREAK_RE.match(line)
+    if not m:
+        return None
+    body = (m.group(1) or '').strip()
+    orientation: Optional[str] = None
+    if body:
+        m_kv = re.search(
+            r'\borientation\s*=\s*(?:"(portrait|landscape)"|\'(portrait|landscape)\'|(portrait|landscape))\b',
+            body,
+            re.IGNORECASE,
+        )
+        if m_kv:
+            orientation = (m_kv.group(1) or m_kv.group(2) or m_kv.group(3)).lower()
+        else:
+            m_bare = re.search(r'\b(portrait|landscape)\b', body, re.IGNORECASE)
+            if m_bare:
+                orientation = m_bare.group(1).lower()
+    return {'orientation': orientation}
+
+
+def _split_markdown_pages(
+    md_content: str,
+    default_orientation: str = 'portrait',
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Split Markdown content into logical pages respecting fenced code blocks and pagebreak directives."""
+    norm_default = 'landscape' if (default_orientation or '').strip().lower() == 'landscape' else 'portrait'
+    layout = _parse_doc_layout_header(md_content or '')
+    base_orient = layout.get('orientation') or norm_default
+    cur_orient = base_orient
+
+    pages: List[Dict[str, Any]] = []
+    cur_lines: List[str] = []
+    active_fence: Optional[Tuple[str, int]] = None
+
+    normalized_text = (md_content or '').replace('\r\n', '\n').replace('\r', '\n')
+    for line in normalized_text.split('\n'):
+        if active_fence is not None:
+            cur_lines.append(line)
+            f_char, f_len = active_fence
+            if re.match(rf'^\s*{re.escape(f_char)}{{{f_len},}}\s*$', line):
+                active_fence = None
+            continue
+
+        m_fence = re.match(r'^\s*(`{3,}|~{3,})', line)
+        if m_fence:
+            fence = m_fence.group(1)
+            active_fence = (fence[0], len(fence))
+            cur_lines.append(line)
+            continue
+
+        if _DOC_LAYOUT_RE.match(line):
+            continue
+
+        pb = _parse_pagebreak_directive(line)
+        if pb is not None:
+            pages.append({
+                'page_num': len(pages) + 1,
+                'orientation': cur_orient,
+                'content': '\n'.join(cur_lines),
+            })
+            cur_orient = pb['orientation'] or base_orient
+            cur_lines = []
+            continue
+
+        cur_lines.append(line)
+
+    pages.append({
+        'page_num': len(pages) + 1,
+        'orientation': cur_orient,
+        'content': '\n'.join(cur_lines),
+    })
+    return layout, pages
+
+
+def _resolve_css_page_size(raw_size: Optional[str]) -> str:
+    """Resolve a canonical or CSS page size string into a valid CSS @page size token."""
+    if not raw_size or not isinstance(raw_size, str):
+        return 'A4'
+    s = raw_size.strip()
+    return _PAGE_SIZE_CSS_MAP.get(s.lower(), s)
+
+
+def _resolve_css_margin(raw_margin: Optional[str]) -> str:
+    """Resolve a canonical or CSS margin string into a valid CSS margin token."""
+    if not raw_margin or not isinstance(raw_margin, str):
+        return '2cm'
+    s = raw_margin.strip()
+    return _MARGIN_CSS_MAP.get(s.lower(), s)
+
+
+def _format_css_page_size(page_size_css: str, orientation: str) -> str:
+    """Format CSS @page size with orientation, swapping lengths for explicit W H sizes."""
+    orient = 'landscape' if (orientation or '').strip().lower() == 'landscape' else 'portrait'
+    m_dim = re.fullmatch(r'\s*(\S+)\s+(\S+)\s*', page_size_css or '')
+    if m_dim:
+        w_tok, h_tok = m_dim.group(1), m_dim.group(2)
+        return f"{h_tok} {w_tok}" if orient == 'landscape' else f"{w_tok} {h_tok}"
+    return f"{page_size_css} {orient}"
 
 
 # =============================================================================
@@ -123,7 +328,8 @@ def _build_css(theme: Optional[Dict] = None, page_settings: Optional[Dict] = Non
     bq_space = int((theme.get('blockquote_spacing', 4) if theme else 4) or 4)
     bq_justify = (theme.get('blockquote_justify', 'left') if theme else 'left') or 'left'
     try:
-        line_spacing = max(1.0, min(3.0, float((theme or {}).get('line_spacing', 1.6) or 1.6)))
+        raw_ls = (page_settings or {}).get('line_spacing') if page_settings and page_settings.get('line_spacing') is not None else (theme or {}).get('line_spacing', 1.6)
+        line_spacing = max(1.0, min(3.0, float(raw_ls or 1.6)))
     except (TypeError, ValueError):
         line_spacing = 1.6
 
@@ -159,16 +365,86 @@ def _build_css(theme: Optional[Dict] = None, page_settings: Optional[Dict] = Non
     else:
         tbl_stripe_css = ""
     
-    page_size = 'A4'
-    margin = '2cm'
-    if page_settings:
-        page_size = page_settings.get('page_size', 'A4')
-        margin = page_settings.get('margin', '2cm')
-    
+    raw_ps = (page_settings or {}).get('page_size') or (theme or {}).get('page_size')
+    raw_margin = (page_settings or {}).get('margin') or (theme or {}).get('page_margin')
+    raw_orient = (
+        (page_settings or {}).get('orientation')
+        or (page_settings or {}).get('default_orientation')
+        or (theme or {}).get('page_orientation')
+        or 'portrait'
+    )
+    page_size = _resolve_css_page_size(raw_ps)
+    margin = _resolve_css_margin(raw_margin)
+    default_orient = 'landscape' if str(raw_orient).strip().lower() == 'landscape' else 'portrait'
+
+    css_page_default = _format_css_page_size(page_size, default_orient)
+    css_page_portrait = _format_css_page_size(page_size, 'portrait')
+    css_page_landscape = _format_css_page_size(page_size, 'landscape')
+
+    ps_key = (raw_ps or 'a4').strip().lower()
+    if ps_key in _PAGE_SIZE_INCHES:
+        w_in, h_in = _PAGE_SIZE_INCHES[ps_key]
+    elif ps_key == '7in 11in':
+        w_in, h_in = (7.0, 11.0)
+    elif ps_key == '10in 11in':
+        w_in, h_in = (10.0, 11.0)
+    else:
+        w_in, h_in = (8.5, 11.0)
+    port_screen_w = f"{min(w_in, h_in)}in"
+    land_screen_w = f"{max(w_in, h_in)}in"
+
     return f"""
     @page {{
-        size: {page_size};
+        size: {css_page_default};
         margin: {margin};
+    }}
+    @page page-portrait {{
+        size: {css_page_portrait};
+        margin: {margin};
+    }}
+    @page page-landscape {{
+        size: {css_page_landscape};
+        margin: {margin};
+    }}
+    .doc-page {{
+        box-sizing: border-box;
+    }}
+    .doc-page-portrait {{
+        page: page-portrait;
+    }}
+    .doc-page-landscape {{
+        page: page-landscape;
+    }}
+    .doc-page + .doc-page {{
+        page-break-before: always;
+        break-before: page;
+    }}
+    @media screen {{
+        .doc-page {{
+            margin: 24px auto;
+            padding: {margin};
+            background-color: {bg};
+            border: 1px solid #d1d5db;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+        }}
+        .doc-page-portrait {{
+            max-width: {port_screen_w};
+        }}
+        .doc-page-landscape {{
+            max-width: {land_screen_w};
+        }}
+    }}
+    @media print {{
+        .doc-page {{
+            margin: 0;
+            padding: 0;
+            border: none;
+            box-shadow: none;
+            max-width: none;
+        }}
+        .doc-page-portrait, .doc-page-landscape {{
+            max-width: none;
+        }}
     }}
     body {{
         font-family: '{font_family}', Georgia, 'Times New Roman', serif;
@@ -275,6 +551,29 @@ def _build_css(theme: Optional[Dict] = None, page_settings: Optional[Dict] = Non
     img {{
         max-width: 100%;
         height: auto;
+    }}
+    .md-figure {{
+        margin: 1em 0;
+        display: block;
+    }}
+    .md-fig-left {{
+        text-align: left;
+    }}
+    .md-fig-center {{
+        text-align: center;
+    }}
+    .md-fig-right {{
+        text-align: right;
+    }}
+    .md-figure img {{
+        max-width: 100%;
+        display: inline-block;
+    }}
+    .md-figure figcaption {{
+        font-size: 0.9em;
+        color: #64748b;
+        font-style: italic;
+        margin-top: 0.35em;
     }}
     hr {{
         border: none;
@@ -544,6 +843,24 @@ def _convert_align_divs_for_html(text: str) -> str:
     return ''.join(parts)
 
 
+def _is_safe_html_img_src(src: str) -> bool:
+    """Validate image src URI/path for HTML/PDF figure emission without stripping relative paths."""
+    if not src or not isinstance(src, str):
+        return False
+    s = src.strip()
+    if not s:
+        return False
+    m_scheme = re.match(r'^([a-zA-Z][a-zA-Z0-9+.-]*):', s)
+    if m_scheme:
+        scheme = m_scheme.group(1).lower()
+        if len(scheme) == 1:
+            return True
+        if scheme == 'data':
+            return s.lower().startswith('data:image/')
+        return scheme in ('http', 'https', 'file')
+    return True
+
+
 def _preprocess_anchors_for_html(text: str) -> str:
     """Convert [@anchor: point], [@point], footnotes [^id], highlights, color spans, and math $...$ into HTML."""
     placeholders: List[str] = []
@@ -562,6 +879,40 @@ def _preprocess_anchors_for_html(text: str) -> str:
         return f"\x00MDPH{idx}\x00"
 
     text = re.sub(r'^\[\^([^\]]+)\]:[ \t]*(.*)$', sub_fn_def, text, flags=re.MULTILINE)
+
+    # Extended Markdown image metadata (![alt|width=...,height=...,align=...,caption=...](src))
+    def _sub_ext_image(m: re.Match) -> str:
+        raw_alt_spec = m.group(1)
+        src = m.group(2).strip()
+        params = _parse_docx_image_params(raw_alt_spec)
+        if not _is_safe_html_img_src(src):
+            return _html.escape(params['alt'] or '', quote=True)
+        safe_src = _html.escape(src, quote=True)
+        safe_alt = _html.escape(params['alt'] or '', quote=True)
+        align = params['align'] if params['align'] in ('left', 'center', 'right') else 'center'
+        style_parts: List[str] = []
+        if params.get('width'):
+            w = max(16, min(4000, int(params['width'])))
+            style_parts.append(f"width:{w}px;")
+        if params.get('height'):
+            h = max(16, min(4000, int(params['height'])))
+            style_parts.append(f"height:{h}px;")
+        elif params.get('width'):
+            style_parts.append("height:auto;")
+        style_attr = f' style="{"".join(style_parts)}"' if style_parts else ''
+        cap_html = (
+            f'<figcaption>{_html.escape(params["caption"], quote=True)}</figcaption>'
+            if params.get('caption') else ''
+        )
+        fig_html = (
+            f'<figure class="md-figure md-fig-{align}">'
+            f'<img src="{safe_src}" alt="{safe_alt}"{style_attr}>{cap_html}</figure>'
+        )
+        idx = len(placeholders)
+        placeholders.append(fig_html)
+        return f"\x00MDPH{idx}\x00"
+
+    text = re.sub(r'!\[([^\]\n]*\|[^\]\n]*)\]\(([^)\s]+)\)', _sub_ext_image, text)
 
     def sub_anchor(m):
         lbl = m.group(1).strip()
@@ -691,17 +1042,48 @@ def _markdown_to_html(md_content: str, theme: Optional[Dict] = None,
             'guess_lang': False,
         },
     }
-    
-    processed_md = _preprocess_anchors_for_html(md_content)
-    html_body = markdown.markdown(processed_md, extensions=extensions,
-                                   extension_configs=extension_configs)
+
+    default_orient = (
+        (page_settings or {}).get('orientation')
+        or (page_settings or {}).get('default_orientation')
+        or (theme or {}).get('page_orientation')
+        or 'portrait'
+    )
+    layout, pages = _split_markdown_pages(md_content, default_orientation=str(default_orient))
+
+    eff_page_settings = dict(page_settings) if page_settings else {}
+    if layout.get('page_size'):
+        eff_page_settings['page_size'] = layout['page_size']
+    if layout.get('margin'):
+        eff_page_settings['margin'] = layout['margin']
+    if layout.get('orientation'):
+        eff_page_settings['orientation'] = layout['orientation']
+    if layout.get('line_spacing') is not None:
+        eff_page_settings['line_spacing'] = layout['line_spacing']
+
+    is_paged = (len(pages) > 1) or bool(layout.get('paginated')) or (pages[0]['orientation'] == 'landscape')
+    if is_paged:
+        section_htmls: List[str] = []
+        for pg in pages:
+            proc_page = _preprocess_anchors_for_html(pg['content'])
+            page_html = markdown.markdown(proc_page, extensions=extensions,
+                                          extension_configs=extension_configs)
+            orient = pg['orientation'] if pg['orientation'] in ('portrait', 'landscape') else 'portrait'
+            section_htmls.append(
+                f'<section class="doc-page doc-page-{orient}" data-page="{pg["page_num"]}">\n{page_html}\n</section>'
+            )
+        html_body = '\n'.join(section_htmls)
+    else:
+        processed_md = _preprocess_anchors_for_html(pages[0]['content'])
+        html_body = markdown.markdown(processed_md, extensions=extensions,
+                                       extension_configs=extension_configs)
     
     # Resolve relative image paths to absolute for PDF rendering
     if base_path:
         html_body = _resolve_image_paths(html_body, base_path)
     
     # Handle base64 images (already work as data URIs)
-    css = _build_css(theme, page_settings)
+    css = _build_css(theme, eff_page_settings or None)
     
     html = f"""<!DOCTYPE html>
 <html>
@@ -853,7 +1235,8 @@ def export_to_pdf(md_content: str, output_path: str,
 
 def export_to_html(md_content: str, output_path: str,
                     theme: Optional[Dict] = None,
-                    base_path: Optional[str] = None) -> bool:
+                    base_path: Optional[str] = None,
+                    page_settings: Optional[Dict] = None) -> bool:
     """
     Export markdown content to standalone HTML.
     
@@ -862,6 +1245,7 @@ def export_to_html(md_content: str, output_path: str,
         output_path: Path for the output HTML file
         theme: Theme dict
         base_path: Base directory for resolving relative image paths
+        page_settings: Optional dict with 'page_size', 'margin', 'orientation'
     
     Returns:
         True on success
@@ -869,7 +1253,7 @@ def export_to_html(md_content: str, output_path: str,
     if not MARKDOWN_AVAILABLE:
         raise RuntimeError("Python 'markdown' package is required. Install with: pip install markdown")
     
-    html = _markdown_to_html(md_content, theme, base_path=base_path)
+    html = _markdown_to_html(md_content, theme, page_settings=page_settings, base_path=base_path)
     
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(html)
@@ -923,9 +1307,56 @@ def _parse_html_img_tag(line_stripped: str) -> Optional[Tuple[str, str]]:
     return src, alt_spec
 
 
+def _configure_docx_section(
+    section,
+    page_size_name: str = 'Letter',
+    margin_name: str = 'Normal',
+    orientation: str = 'portrait',
+) -> float:
+    """Configure DOCX section page size, orientation, and margins; return usable width in inches."""
+    ps_key = (page_size_name or 'Letter').strip().lower()
+    if ps_key in _PAGE_SIZE_INCHES:
+        w_in, h_in = _PAGE_SIZE_INCHES[ps_key]
+    elif ps_key == '7in 11in':
+        w_in, h_in = (7.0, 11.0)
+    elif ps_key == '10in 11in':
+        w_in, h_in = (10.0, 11.0)
+    else:
+        w_in, h_in = (8.5, 11.0)
+
+    m_key = (margin_name or 'Normal').strip().lower()
+    if m_key in _MARGIN_INCHES:
+        m_in = _MARGIN_INCHES[m_key]
+    else:
+        m_in_match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*(in|cm)', m_key)
+        if m_in_match:
+            val = float(m_in_match.group(1))
+            m_in = val if m_in_match.group(2) == 'in' else val / 2.54
+        else:
+            m_in = 1.0
+    m_in = max(0.25, min(2.5, m_in))
+
+    orient = 'landscape' if (orientation or '').strip().lower() == 'landscape' else 'portrait'
+    if orient == 'landscape':
+        section.orientation = WD_ORIENT.LANDSCAPE
+        eff_w, eff_h = max(w_in, h_in), min(w_in, h_in)
+    else:
+        section.orientation = WD_ORIENT.PORTRAIT
+        eff_w, eff_h = min(w_in, h_in), max(w_in, h_in)
+
+    section.page_width = Inches(eff_w)
+    section.page_height = Inches(eff_h)
+    section.top_margin = Inches(m_in)
+    section.bottom_margin = Inches(m_in)
+    section.left_margin = Inches(m_in)
+    section.right_margin = Inches(m_in)
+    return max(1.0, eff_w - 2.0 * m_in)
+
+
 def export_to_docx(md_content: str, output_path: str,
                     theme: Optional[Dict] = None,
-                    base_path: Optional[str] = None) -> bool:
+                    base_path: Optional[str] = None,
+                    page_settings: Optional[Dict] = None) -> bool:
     """
     Export markdown content to DOCX (Word document).
     
@@ -937,6 +1368,7 @@ def export_to_docx(md_content: str, output_path: str,
         output_path: Path for the output DOCX file
         theme: Theme dict
         base_path: Base directory for resolving relative image paths
+        page_settings: Optional dict with 'page_size', 'margin', 'orientation'
     
     Returns:
         True on success
@@ -945,6 +1377,30 @@ def export_to_docx(md_content: str, output_path: str,
         raise RuntimeError("python-docx is required for DOCX export. Install with: pip install python-docx")
     
     doc = DocxDocument()
+
+    layout = _parse_doc_layout_header(md_content)
+    eff_ps = (
+        layout.get('page_size')
+        or (page_settings or {}).get('page_size')
+        or (theme or {}).get('page_size')
+        or 'Letter'
+    )
+    eff_margin = (
+        layout.get('margin')
+        or (page_settings or {}).get('margin')
+        or (theme or {}).get('page_margin')
+        or 'Normal'
+    )
+    raw_orient = (
+        layout.get('orientation')
+        or (page_settings or {}).get('orientation')
+        or (page_settings or {}).get('default_orientation')
+        or (theme or {}).get('page_orientation')
+        or 'portrait'
+    )
+    base_orient = 'landscape' if str(raw_orient).strip().lower() == 'landscape' else 'portrait'
+    cur_orient = base_orient
+    cur_usable_width_in = _configure_docx_section(doc.sections[0], eff_ps, eff_margin, cur_orient)
     
     # Configure default style
     style = doc.styles['Normal']
@@ -953,7 +1409,15 @@ def export_to_docx(md_content: str, output_path: str,
     style.font.name = font_name
     style.font.size = Pt(font_size)
     style.paragraph_format.space_after = Pt(6)
-    raw_ls = theme.get('line_spacing') if theme else None
+    raw_ls = (
+        layout.get('line_spacing')
+        if layout.get('line_spacing') is not None
+        else (
+            (page_settings or {}).get('line_spacing')
+            if page_settings and page_settings.get('line_spacing') is not None
+            else (theme.get('line_spacing') if theme else None)
+        )
+    )
     try:
         style.paragraph_format.line_spacing = max(1.0, min(3.0, float(raw_ls))) if raw_ls is not None else 1.15
     except (TypeError, ValueError):
@@ -962,7 +1426,7 @@ def export_to_docx(md_content: str, output_path: str,
     # Setup code style
     _ensure_code_style(doc)
     
-    lines = md_content.split('\n')
+    lines = (md_content or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
     i = 0
     bm_counter = [0]
     active_align: Optional[str] = None
@@ -993,6 +1457,21 @@ def export_to_docx(md_content: str, output_path: str,
             if i < len(lines):
                 i += 1  # skip closing fence
             _add_code_block(doc, '\n'.join(code_lines), lang)
+            continue
+
+        # Document layout header directive (metadata only, skip in body)
+        if _DOC_LAYOUT_RE.match(line):
+            i += 1
+            continue
+
+        # Page break directive with optional per-page orientation
+        pb = _parse_pagebreak_directive(line)
+        if pb is not None:
+            next_orient = pb['orientation'] or base_orient
+            new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+            cur_usable_width_in = _configure_docx_section(new_sec, eff_ps, eff_margin, next_orient)
+            cur_orient = next_orient
+            i += 1
             continue
 
         # Single-line <div align="left|center|right">...</div> block
@@ -1188,13 +1667,13 @@ def export_to_docx(md_content: str, output_path: str,
         if img_match:
             alt_text = img_match.group(1)
             img_path = img_match.group(2)
-            _add_image(doc, img_path, alt_text, base_path)
+            _add_image(doc, img_path, alt_text, base_path, max_width_in=cur_usable_width_in)
             i += 1
             continue
 
         html_img = _parse_html_img_tag(stripped_line)
         if html_img:
-            _add_image(doc, html_img[0], html_img[1], base_path)
+            _add_image(doc, html_img[0], html_img[1], base_path, max_width_in=cur_usable_width_in)
             i += 1
             continue
         
@@ -1226,6 +1705,8 @@ def export_to_docx(md_content: str, output_path: str,
 def _is_special_line(line: str) -> bool:
     """Check if a line is a special markdown element"""
     stripped = line.strip()
+    if _DOC_LAYOUT_RE.match(line) or _parse_pagebreak_directive(line) is not None:
+        return True
     if re.match(r'^\s*#{1,6}\s+', line):
         return True
     if stripped.startswith(('```', '~~~')):
@@ -1715,12 +2196,18 @@ def _embed_docx_image_file(
     caption: Optional[str] = None,
     width_px: Optional[int] = None,
     align: str = 'center',
+    height_px: Optional[int] = None,
+    max_width_in: Optional[float] = None,
 ):
-    """Embed an image file into a DOCX paragraph with alignment, width, and optional caption."""
+    """Embed an image file into a DOCX paragraph with alignment, width/height, and optional caption."""
+    eff_max_w = max(1.0, float(max_width_in)) if max_width_in is not None else 6.2
+    add_kwargs: Dict[str, Any] = {}
     if width_px:
-        target_w = Inches(min(6.2, max(1.0, width_px / 96.0)))
-    else:
-        target_w = Inches(5.2)
+        add_kwargs['width'] = Inches(min(eff_max_w, max(0.25, width_px / 96.0)))
+    if height_px:
+        add_kwargs['height'] = Inches(min(9.5, max(0.25, height_px / 96.0)))
+    if not add_kwargs:
+        add_kwargs['width'] = Inches(min(eff_max_w, 5.2))
 
     p = doc.add_paragraph()
     if align == 'left':
@@ -1733,7 +2220,7 @@ def _embed_docx_image_file(
     p.paragraph_format.space_before = Pt(8)
     p.paragraph_format.space_after = Pt(2)
     run = p.add_run()
-    run.add_picture(image_file_path, width=target_w)
+    run.add_picture(image_file_path, **add_kwargs)
 
     display_caption = caption or clean_alt
     if display_caption:
@@ -1747,17 +2234,28 @@ def _embed_docx_image_file(
             crun.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
 
 
-def _add_image(doc, img_path: str, alt_text: str, base_path: Optional[str] = None):
+def _add_image(
+    doc,
+    img_path: str,
+    alt_text: str,
+    base_path: Optional[str] = None,
+    max_width_in: Optional[float] = None,
+):
     """Add an image to the document with extended parameter support and fallback path resolution"""
     params = _parse_docx_image_params(alt_text)
     clean_alt = params['alt']
     caption = params['caption']
     width_px = params['width']
+    height_px = params['height']
     align = params['align']
 
     # Handle base64 data URIs
     if img_path.startswith('data:'):
-        _add_base64_image(doc, img_path, alt_text, width_px=width_px, align=align, caption=caption)
+        _add_base64_image(
+            doc, img_path, alt_text,
+            width_px=width_px, align=align, caption=caption,
+            height_px=height_px, max_width_in=max_width_in,
+        )
         return
     
     # Fallback search for relative image paths
@@ -1787,7 +2285,10 @@ def _add_image(doc, img_path: str, alt_text: str, base_path: Optional[str] = Non
 
     if resolved_path and os.path.exists(resolved_path):
         try:
-            _embed_docx_image_file(doc, resolved_path, clean_alt, caption, width_px, align)
+            _embed_docx_image_file(
+                doc, resolved_path, clean_alt, caption, width_px, align,
+                height_px=height_px, max_width_in=max_width_in,
+            )
         except Exception as e:
             doc.add_paragraph(f"[Image: {clean_alt or img_path}] (Failed to embed: {e})")
     else:
@@ -1801,11 +2302,14 @@ def _add_base64_image(
     width_px: Optional[int] = None,
     align: Optional[str] = None,
     caption: Optional[str] = None,
+    height_px: Optional[int] = None,
+    max_width_in: Optional[float] = None,
 ):
-    """Add a base64-encoded image to the document with width/align/caption parameter support."""
+    """Add a base64-encoded image to the document with width/height/align/caption parameter support."""
     params = _parse_docx_image_params(alt_text)
     clean_alt = params['alt']
     eff_width = width_px if width_px is not None else params['width']
+    eff_height = height_px if height_px is not None else params['height']
     eff_align = align if align is not None else params['align']
     eff_caption = caption if caption is not None else params['caption']
     try:
@@ -1829,7 +2333,10 @@ def _add_base64_image(
             tmp_path = tmp.name
         
         try:
-            _embed_docx_image_file(doc, tmp_path, clean_alt, eff_caption, eff_width, eff_align)
+            _embed_docx_image_file(
+                doc, tmp_path, clean_alt, eff_caption, eff_width, eff_align,
+                height_px=eff_height, max_width_in=max_width_in,
+            )
         finally:
             os.unlink(tmp_path)
     except Exception as e:

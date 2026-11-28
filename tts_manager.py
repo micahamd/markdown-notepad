@@ -526,12 +526,19 @@ def clean_markdown_for_speech(text: str, skip_code_blocks: bool = True) -> str:
 
     s = _FENCED_CODE_RE.sub(_code_repl, s)
 
+    # Strip HTML comments (e.g., <!-- doc-layout: ... -->, <!-- pagebreak ... -->)
+    s = re.sub(r"<!--[\s\S]*?-->", "", s)
+
     # 2. Strip footnote definitions & inline footnote markers
     s = re.sub(r"^\s*\[\^[^\]\n]+\]:\s*", "", s, flags=re.MULTILINE)
     s = re.sub(r"\[\^[^\]\n]+\]", "", s)
 
-    # 3. Images: keep alt text if descriptive, else drop
-    s = re.sub(r"!\[([^\]]*)\]\([^)\n]+\)", lambda m: m.group(1).strip() if m.group(1).strip() else "", s)
+    # 3. Images: keep alt text if descriptive (stripping extended |metadata), else drop
+    def _img_alt_repl(m: re.Match) -> str:
+        alt_part = m.group(1).split("|", 1)[0].strip()
+        return alt_part if alt_part else ""
+
+    s = re.sub(r"!\[([^\]]*)\]\([^)\n]+\)", _img_alt_repl, s)
 
     # 4. Links: keep label, discard URL
     s = re.sub(r"\[([^\]]+)\]\([^)\n]+\)", r"\1", s)

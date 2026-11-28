@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, font, simpledialog, colorchooser
 from tkinter import font as tkfont
 import bisect
+import inspect
 import re
 import os
 import io
@@ -26,6 +27,7 @@ import time
 import json
 import shutil
 import webbrowser
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple, Any, Callable, Set, Union
 
@@ -1722,7 +1724,14 @@ class PageView(tk.Frame):
     the page width and margins so wrapping stays identical at every zoom level.
     """
 
-    PAGE_INCHES = {'Letter': 8.5, 'A4': 8.27, 'Narrow': 7.0, 'Wide': 10.0}
+    PAGE_INCHES = {'Letter': 8.5, 'A4': 8.27, 'Legal': 8.5, 'Narrow': 7.0, 'Wide': 10.0}
+    PAGE_DIMENSIONS = {
+        'Letter': (8.5, 11.0),
+        'A4': (8.27, 11.69),
+        'Legal': (8.5, 14.0),
+        'Narrow': (7.0, 11.0),
+        'Wide': (10.0, 11.0),
+    }
     MARGIN_INCHES = {'Normal': 1.0, 'Narrow': 0.5, 'Wide': 1.5}
     GUTTER = 24    # minimum desk space left/right of the sheet (px at 96 dpi)
     TOP_GAP = 16   # desk space above/below the sheet (px at 96 dpi)
@@ -1735,6 +1744,7 @@ class PageView(tk.Frame):
         self.zoom = 1.0
         self.page_size = 'Letter'
         self.margin = 'Normal'
+        self.orientation = 'portrait'
         self.enabled = True
         self.text = None
         self.content_width = 600
@@ -1769,6 +1779,20 @@ class PageView(tk.Frame):
         except tk.TclError:
             return 96.0
 
+    def page_size_inches(self) -> Tuple[float, float]:
+        """Return (width_in, height_in) accounting for portrait/landscape orientation."""
+        w, h = self.PAGE_DIMENSIONS.get(
+            self.page_size,
+            (self.PAGE_INCHES.get(self.page_size, 8.5), 11.0),
+        )
+        if self.orientation == 'landscape':
+            return (h, w)
+        return (w, h)
+
+    def page_height_px(self) -> int:
+        """Pixel height of one page at the current DPI, zoom, and orientation."""
+        return int(self.page_size_inches()[1] * self.dpi() * self.zoom)
+
     def set_hscroll(self, enabled):
         """Show a horizontal scrollbar inside the sheet (used when word wrap is off)."""
         if not self.text:
@@ -1784,13 +1808,16 @@ class PageView(tk.Frame):
         self.zoom = zoom
         self._relayout()
 
-    def set_page(self, size=None, margin=None, enabled=None):
+    def set_page(self, size=None, margin=None, enabled=None, orientation=None):
         if size is not None:
             self.page_size = size
         if margin is not None:
             self.margin = margin
         if enabled is not None:
             self.enabled = enabled
+        if orientation is not None:
+            ori = str(orientation).strip().lower()
+            self.orientation = 'landscape' if ori == 'landscape' else 'portrait'
         self._relayout()
 
     def set_colors(self, desk_bg, page_bg):
@@ -1801,13 +1828,13 @@ class PageView(tk.Frame):
 
     def max_page_width(self):
         """Pixel width the sheet would have at the current zoom if the window were unlimited."""
-        return int(self.PAGE_INCHES.get(self.page_size, 8.5) * self.dpi() * self.zoom)
+        return int(self.page_size_inches()[0] * self.dpi() * self.zoom)
 
     def fit_zoom(self):
         """Zoom factor at which the sheet exactly fills the desk (minus gutters)."""
         dpi = self.dpi()
         avail = self.winfo_width() - self.scrollbar.winfo_reqwidth() - 2 * int(self.GUTTER * dpi / 96)
-        base = self.PAGE_INCHES.get(self.page_size, 8.5) * dpi
+        base = self.page_size_inches()[0] * dpi
         return max(0.25, avail / base) if avail > 0 else 1.0
 
     def _wheel(self, event):
@@ -1848,11 +1875,559 @@ class PageView(tk.Frame):
         self.content_width = max(100, page_w - 2 * pad)
         if self.text is not None:
             self.text.config(padx=pad, pady=int(pad * 0.6))
-        layout = (page_w, pad)
+        layout = (page_w, pad, self.orientation)
         if layout != self._last_layout:
             self._last_layout = layout
             if self.on_resized:
                 self.on_resized()
+
+
+ARTICLE_TYPES = OrderedDict([
+    ('continuous', {
+        'id': 'continuous',
+        'label': 'Continuous Scroll',
+        'paginated': False,
+        'page_size': 'Letter',
+        'margin': 'Normal',
+        'line_spacing': 1.0,
+        'visual_font': 'Segoe UI',
+    }),
+    ('article', {
+        'id': 'article',
+        'label': 'Article (A4)',
+        'paginated': True,
+        'page_size': 'A4',
+        'margin': 'Normal',
+        'line_spacing': 1.5,
+        'visual_font': 'Georgia',
+    }),
+    ('academic', {
+        'id': 'academic',
+        'label': 'Academic Paper',
+        'paginated': True,
+        'page_size': 'Letter',
+        'margin': 'Normal',
+        'line_spacing': 2.0,
+        'visual_font': 'Times New Roman',
+    }),
+    ('brief', {
+        'id': 'brief',
+        'label': 'Executive Brief',
+        'paginated': True,
+        'page_size': 'Letter',
+        'margin': 'Narrow',
+        'line_spacing': 1.0,
+        'visual_font': 'Calibri',
+    }),
+    ('manuscript', {
+        'id': 'manuscript',
+        'label': 'Manuscript (Legal)',
+        'paginated': True,
+        'page_size': 'Legal',
+        'margin': 'Wide',
+        'line_spacing': 2.0,
+        'visual_font': 'Courier New',
+    }),
+])
+
+_DOC_LAYOUT_RE = re.compile(r'^\s*<!--\s*doc-layout\s*:\s*(.*?)\s*-->\s*$', re.IGNORECASE)
+_PAGEBREAK_RE = re.compile(r'^\s*<!--\s*page-?break(?:\s*[:\s]\s*(.*?))?\s*-->\s*$', re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r'^\s*(`{3,}|~{3,})')
+
+_PAGE_SIZE_CANON = {'letter': 'Letter', 'a4': 'A4', 'legal': 'Legal', 'narrow': 'Narrow', 'wide': 'Wide'}
+_MARGIN_CANON = {'normal': 'Normal', 'narrow': 'Narrow', 'wide': 'Wide'}
+_ORIENT_CANON = {'portrait': 'portrait', 'landscape': 'landscape'}
+
+
+def _match_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    """Return True if *line* closes an active fenced code block."""
+    return bool(re.match(rf'^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$', line))
+
+
+def _normalize_layout_dict(layout: Dict[str, Any], default_page_size: str = 'Letter',
+                           default_margin: str = 'Normal') -> Dict[str, Any]:
+    """Normalize layout dictionary fields to canonical casing and allowed values."""
+    def_ps = _PAGE_SIZE_CANON.get(str(default_page_size or 'Letter').strip().lower(), 'Letter')
+    def_mg = _MARGIN_CANON.get(str(default_margin or 'Normal').strip().lower(), 'Normal')
+    raw_type = str((layout or {}).get('type', 'continuous')).strip().lower()
+    t = raw_type if raw_type in ARTICLE_TYPES else 'continuous'
+    ps = _PAGE_SIZE_CANON.get(str((layout or {}).get('page_size', def_ps)).strip().lower(), def_ps)
+    mg = _MARGIN_CANON.get(str((layout or {}).get('margin', def_mg)).strip().lower(), def_mg)
+    ori = _ORIENT_CANON.get(str((layout or {}).get('orientation', 'portrait')).strip().lower(), 'portrait')
+    pag = bool((layout or {}).get('paginated', False))
+    return {
+        'type': t,
+        'page_size': ps,
+        'margin': mg,
+        'orientation': ori,
+        'paginated': pag,
+    }
+
+
+def parse_doc_layout_header(content: str, default_page_size: str = 'Letter',
+                            default_margin: str = 'Normal') -> Dict[str, Any]:
+    """Parse optional line-1 `<!-- doc-layout: ... -->` directive from Markdown content."""
+    def_ps = _PAGE_SIZE_CANON.get(str(default_page_size or 'Letter').strip().lower(), 'Letter')
+    def_mg = _MARGIN_CANON.get(str(default_margin or 'Normal').strip().lower(), 'Normal')
+    result: Dict[str, Any] = {
+        'type': 'continuous',
+        'page_size': def_ps,
+        'margin': def_mg,
+        'orientation': 'portrait',
+        'paginated': False,
+        'has_header': False,
+    }
+    lines = (content or '').split('\n')
+    if not lines:
+        return result
+    m = _DOC_LAYOUT_RE.match(lines[0])
+    if not m:
+        return result
+
+    result['has_header'] = True
+    body = m.group(1) or ''
+    explicit_paginated = None
+    for km in re.finditer(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^,;\s]+))', body):
+        key = km.group(1).strip().lower()
+        val = (km.group(2) if km.group(2) is not None else (km.group(3) if km.group(3) is not None else (km.group(4) or ''))).strip()
+        val_l = val.lower()
+        if key in ('type', 'article_type'):
+            if val_l in ARTICLE_TYPES:
+                result['type'] = val_l
+        elif key in ('page_size', 'size'):
+            if val_l in _PAGE_SIZE_CANON:
+                result['page_size'] = _PAGE_SIZE_CANON[val_l]
+        elif key == 'margin':
+            if val_l in _MARGIN_CANON:
+                result['margin'] = _MARGIN_CANON[val_l]
+        elif key == 'orientation':
+            if val_l in _ORIENT_CANON:
+                result['orientation'] = _ORIENT_CANON[val_l]
+        elif key == 'paginated':
+            if val_l in ('true', '1', 'yes'):
+                explicit_paginated = True
+            elif val_l in ('false', '0', 'no'):
+                explicit_paginated = False
+
+    if explicit_paginated is not None:
+        result['paginated'] = explicit_paginated
+    else:
+        result['paginated'] = bool(ARTICLE_TYPES[result['type']]['paginated'])
+    return result
+
+
+def build_doc_layout_directive(layout: Dict[str, Any]) -> str:
+    """Build canonical line-1 `<!-- doc-layout: ... -->` directive."""
+    norm = _normalize_layout_dict(layout)
+    pag_str = 'true' if norm['paginated'] else 'false'
+    return (
+        f"<!-- doc-layout: type={norm['type']}, page_size={norm['page_size']}, "
+        f"margin={norm['margin']}, orientation={norm['orientation']}, paginated={pag_str} -->"
+    )
+
+
+def parse_pagebreak_directive(line: str) -> Optional[Dict[str, Any]]:
+    """Parse a standalone `<!-- pagebreak ... -->` line, returning {'orientation': ...} or None."""
+    m = _PAGEBREAK_RE.match(line or '')
+    if not m:
+        return None
+    arg_str = (m.group(1) or '').strip()
+    orientation: Optional[str] = None
+    if arg_str:
+        om = re.search(r'orientation\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,;]+))', arg_str, re.IGNORECASE)
+        if om:
+            raw_ori = (om.group(1) or om.group(2) or om.group(3) or '').strip().lower()
+            if raw_ori in _ORIENT_CANON:
+                orientation = _ORIENT_CANON[raw_ori]
+        else:
+            bm = re.search(r'\b(portrait|landscape)\b', arg_str, re.IGNORECASE)
+            if bm:
+                orientation = _ORIENT_CANON[bm.group(1).lower()]
+    return {'orientation': orientation}
+
+
+def build_pagebreak_directive(orientation: Optional[str] = None) -> str:
+    """Build canonical standalone `<!-- pagebreak -->` directive."""
+    if orientation is not None:
+        ori = str(orientation).strip().lower()
+        if ori in _ORIENT_CANON:
+            return f'<!-- pagebreak orientation="{ori}" -->'
+    return '<!-- pagebreak -->'
+
+
+def _summarize_page_metadata(page_num: int, start_line: int, end_line: int,
+                             break_line: Optional[int], orientation: str,
+                             page_size: str, page_lines: List[str],
+                             skip_first_directive: bool = False) -> Dict[str, Any]:
+    """Compute structural metadata for a single parsed document page."""
+    title = ""
+    word_count = 0
+    has_table = False
+    has_image = False
+    has_code = False
+
+    fence_state: Optional[Tuple[str, int]] = None
+    in_tbl = False
+    tbl_lines: List[str] = []
+
+    for idx, line in enumerate(page_lines):
+        if skip_first_directive and idx == 0 and _DOC_LAYOUT_RE.match(line):
+            continue
+        stripped = line.strip()
+        if fence_state is None:
+            mf = _FENCE_OPEN_RE.match(line)
+            if mf:
+                if in_tbl and any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in tbl_lines):
+                    has_table = True
+                in_tbl = False
+                tbl_lines = []
+                fence_state = (mf.group(1)[0], len(mf.group(1)))
+                has_code = True
+                continue
+        else:
+            if _match_fence_close(line, fence_state[0], fence_state[1]):
+                fence_state = None
+                continue
+            word_count += len(re.findall(r'\S+', line))
+            continue
+
+        if stripped.startswith('|') and stripped.endswith('|'):
+            in_tbl = True
+            tbl_lines.append(line)
+        else:
+            if in_tbl:
+                if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in tbl_lines):
+                    has_table = True
+                in_tbl = False
+                tbl_lines = []
+
+        if re.search(r'!\[[^\]]*\]\([^)]+\)|<img\s+[^>]*src\s*=', line, re.IGNORECASE):
+            has_image = True
+
+        if parse_pagebreak_directive(line) is None and not _DOC_LAYOUT_RE.match(line):
+            word_count += len(re.findall(r'\S+', line))
+            if not title and stripped:
+                hm = re.match(r'^#{1,6}\s+(.+)$', stripped)
+                if hm:
+                    clean_t = re.sub(r'[*_`~]+', '', hm.group(1)).strip()
+                    title = clean_t[:48]
+                elif stripped not in ('---', '***', '___') and not stripped.startswith('<div'):
+                    clean_t = re.sub(r'[*_`~]+', '', stripped).strip()
+                    if clean_t:
+                        title = (clean_t[:45] + '…') if len(clean_t) > 48 else clean_t
+
+    if in_tbl and any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in tbl_lines):
+        has_table = True
+
+    return {
+        'page_num': page_num,
+        'start_line': start_line,
+        'end_line': end_line,
+        'break_line': break_line,
+        'orientation': orientation,
+        'page_size': page_size,
+        'title': title,
+        'word_count': word_count,
+        'has_table': has_table,
+        'has_image': has_image,
+        'has_code': has_code,
+        'lines': list(page_lines),
+    }
+
+
+def parse_document_pages(content: str, default_page_size: str = 'Letter',
+                         default_margin: str = 'Normal') -> Dict[str, Any]:
+    """Parse layout header and page breaks (ignoring fenced code blocks) into structured page records."""
+    layout = parse_doc_layout_header(content, default_page_size=default_page_size, default_margin=default_margin)
+    raw_lines = (content or '').split('\n')
+    pages: List[Dict[str, Any]] = []
+
+    fence_state: Optional[Tuple[str, int]] = None
+    cur_start = 1
+    cur_break_line: Optional[int] = None
+    cur_orient = layout['orientation']
+    cur_lines: List[str] = []
+    page_num = 1
+
+    for lineno, line in enumerate(raw_lines, start=1):
+        if fence_state is None:
+            mf = _FENCE_OPEN_RE.match(line)
+            if mf:
+                fence_state = (mf.group(1)[0], len(mf.group(1)))
+                cur_lines.append(line)
+                continue
+        else:
+            if _match_fence_close(line, fence_state[0], fence_state[1]):
+                fence_state = None
+            cur_lines.append(line)
+            continue
+
+        pb = parse_pagebreak_directive(line)
+        if pb is not None:
+            end_line = max(cur_start - 1, lineno - 1)
+            pages.append(_summarize_page_metadata(
+                page_num=page_num,
+                start_line=cur_start,
+                end_line=end_line,
+                break_line=cur_break_line,
+                orientation=cur_orient,
+                page_size=layout['page_size'],
+                page_lines=cur_lines,
+                skip_first_directive=(page_num == 1 and layout['has_header']),
+            ))
+            page_num += 1
+            cur_start = lineno + 1
+            cur_break_line = lineno
+            cur_orient = pb['orientation'] or layout['orientation']
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+
+    pages.append(_summarize_page_metadata(
+        page_num=page_num,
+        start_line=cur_start,
+        end_line=len(raw_lines),
+        break_line=cur_break_line,
+        orientation=cur_orient,
+        page_size=layout['page_size'],
+        page_lines=cur_lines,
+        skip_first_directive=(page_num == 1 and layout['has_header']),
+    ))
+
+    return {'layout': layout, 'pages': pages}
+
+
+def remove_all_page_breaks(content: str) -> str:
+    """Remove all standalone `<!-- pagebreak ... -->` lines outside fenced code blocks."""
+    raw_lines = (content or '').split('\n')
+    out: List[str] = []
+    fence_state: Optional[Tuple[str, int]] = None
+    for line in raw_lines:
+        if fence_state is None:
+            mf = _FENCE_OPEN_RE.match(line)
+            if mf:
+                fence_state = (mf.group(1)[0], len(mf.group(1)))
+                out.append(line)
+                continue
+            if parse_pagebreak_directive(line) is not None:
+                continue
+            out.append(line)
+        else:
+            if _match_fence_close(line, fence_state[0], fence_state[1]):
+                fence_state = None
+            out.append(line)
+    return '\n'.join(out)
+
+
+def auto_paginate_markdown(content: str, page_size: str = 'A4', margin: str = 'Normal',
+                           orientation: str = 'portrait', font_size: int = 11,
+                           line_spacing: float = 1.5) -> str:
+    """Idempotently insert `<!-- pagebreak -->` directives at natural block boundaries."""
+    stripped_content = remove_all_page_breaks(content or '')
+    if not stripped_content.strip():
+        return stripped_content
+
+    ps = _PAGE_SIZE_CANON.get(str(page_size or 'A4').strip().lower(), 'A4')
+    mg = _MARGIN_CANON.get(str(margin or 'Normal').strip().lower(), 'Normal')
+    ori = _ORIENT_CANON.get(str(orientation or 'portrait').strip().lower(), 'portrait')
+    w_in, h_in = PageView.PAGE_DIMENSIONS.get(ps, (8.27, 11.69))
+    if ori == 'landscape':
+        w_in, h_in = h_in, w_in
+    m_in = PageView.MARGIN_INCHES.get(mg, 1.0)
+    usable_w = max(2.5, w_in - 2.0 * m_in)
+    usable_h = max(3.0, h_in - 2.0 * m_in)
+    pt = max(8, min(24, int(font_size or 11)))
+    ls = max(1.0, min(2.5, float(line_spacing or 1.5)))
+    chars_per_line = max(28, int(usable_w * 72.0 / (pt * 0.52)))
+    lines_per_page = max(10, int(usable_h * 72.0 / (pt * ls * 1.25)))
+
+    raw_lines = stripped_content.split('\n')
+    n = len(raw_lines)
+    # Build blocks: (lines_list, est_visual_lines, is_heading, is_blank, is_header, is_atomic)
+    blocks: List[Tuple[List[str], int, bool, bool, bool, bool]] = []
+    i = 0
+    while i < n:
+        line = raw_lines[i]
+        if i == 0 and _DOC_LAYOUT_RE.match(line):
+            blocks.append(([line], 0, False, False, True, True))
+            i += 1
+            continue
+
+        mf = _FENCE_OPEN_RE.match(line)
+        if mf:
+            fc, fl = mf.group(1)[0], len(mf.group(1))
+            blk = [line]
+            i += 1
+            while i < n:
+                blk.append(raw_lines[i])
+                if _match_fence_close(raw_lines[i], fc, fl):
+                    i += 1
+                    break
+                i += 1
+            est = sum(max(1, (len(x) + chars_per_line - 1) // chars_per_line) for x in blk) + 1
+            blocks.append((blk, est, False, False, False, True))
+            continue
+
+        s = line.strip()
+        if s.startswith('|') and s.endswith('|'):
+            j = i
+            tbl_blk: List[str] = []
+            while j < n and raw_lines[j].strip().startswith('|') and raw_lines[j].strip().endswith('|'):
+                tbl_blk.append(raw_lines[j])
+                j += 1
+            if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in tbl_blk):
+                est = len(tbl_blk) + 2
+                blocks.append((tbl_blk, est, False, False, False, True))
+                i = j
+                continue
+
+        if not s:
+            blocks.append(([line], 1, False, True, False, False))
+            i += 1
+            continue
+
+        if re.match(r'^#{1,6}\s+', s):
+            est = max(2, (len(line) + chars_per_line - 1) // chars_per_line + 1)
+            blocks.append(([line], est, True, False, False, True))
+            i += 1
+            continue
+
+        if re.match(r'^\s*(!\[[^\]]*\]\([^)]+\)|<img\s+[^>]*>)\s*$', line, re.IGNORECASE):
+            blocks.append(([line], 10, False, False, False, True))
+            i += 1
+            continue
+
+        # Contiguous prose / list block separated by blank lines, headings, tables, fences, or images
+        para: List[str] = []
+        while i < n:
+            cl = raw_lines[i]
+            cs = cl.strip()
+            if (not cs or _FENCE_OPEN_RE.match(cl) or re.match(r'^#{1,6}\s+', cs)
+                    or (cs.startswith('|') and cs.endswith('|'))
+                    or re.match(r'^\s*(!\[[^\]]*\]\([^)]+\)|<img\s+[^>]*>)\s*$', cl, re.IGNORECASE)):
+                break
+            para.append(cl)
+            i += 1
+        est = sum(max(1, (len(x) + chars_per_line - 1) // chars_per_line) for x in para)
+        blocks.append((para, est, False, False, False, False))
+
+    out_lines: List[str] = []
+    cur_used = 0
+    has_substantive_on_page = False
+
+    for b_idx, (blk_lines, est, is_heading, is_blank, is_header, is_atomic) in enumerate(blocks):
+        if is_header:
+            out_lines.extend(blk_lines)
+            continue
+
+        if is_blank:
+            out_lines.extend(blk_lines)
+            if has_substantive_on_page:
+                cur_used += est
+            continue
+
+        # Break cleanly before this non-blank block when page capacity is exceeded,
+        # or before a heading that sits near the bottom of a page.
+        should_break = False
+        if has_substantive_on_page:
+            if cur_used + est > lines_per_page:
+                should_break = True
+            elif is_heading and cur_used >= int(lines_per_page * 0.72):
+                should_break = True
+
+        if should_break:
+            out_lines.append('<!-- pagebreak -->')
+            cur_used = 0
+            has_substantive_on_page = False
+
+        # Never split fenced code blocks or Markdown tables; only split oversized prose blocks at line level
+        if not is_heading and not is_atomic and len(blk_lines) > 1 and est > lines_per_page:
+            for pl in blk_lines:
+                pl_est = max(1, (len(pl) + chars_per_line - 1) // chars_per_line)
+                if has_substantive_on_page and cur_used + pl_est > lines_per_page:
+                    out_lines.append('<!-- pagebreak -->')
+                    cur_used = 0
+                    has_substantive_on_page = False
+                out_lines.append(pl)
+                cur_used += pl_est
+                has_substantive_on_page = True
+        else:
+            out_lines.extend(blk_lines)
+            cur_used += est
+            has_substantive_on_page = True
+
+    return '\n'.join(out_lines)
+
+
+def set_doc_layout_in_content(content: str, layout_updates: Dict[str, Any],
+                              default_page_size: str = 'Letter',
+                              default_margin: str = 'Normal') -> str:
+    """Update or insert line-1 `<!-- doc-layout: ... -->`, or remove it if back to plain default."""
+    cur = parse_doc_layout_header(content, default_page_size=default_page_size, default_margin=default_margin)
+    merged = {
+        'type': cur['type'],
+        'page_size': cur['page_size'],
+        'margin': cur['margin'],
+        'orientation': cur['orientation'],
+        'paginated': cur['paginated'],
+    }
+    if layout_updates:
+        merged.update(layout_updates)
+    norm = _normalize_layout_dict(merged, default_page_size=default_page_size, default_margin=default_margin)
+
+    lines = (content or '').split('\n')
+    has_header = bool(lines and _DOC_LAYOUT_RE.match(lines[0]))
+    pages_info = parse_document_pages(content, default_page_size=default_page_size, default_margin=default_margin)
+    has_breaks = len(pages_info['pages']) > 1
+
+    is_plain_default = (
+        norm['type'] == 'continuous'
+        and not norm['paginated']
+        and norm['orientation'] == 'portrait'
+        and not has_breaks
+    )
+
+    if is_plain_default:
+        if has_header:
+            lines.pop(0)
+        return '\n'.join(lines)
+
+    directive = build_doc_layout_directive(norm)
+    if has_header:
+        lines[0] = directive
+    else:
+        if lines == ['']:
+            lines = [directive]
+        else:
+            lines.insert(0, directive)
+    return '\n'.join(lines)
+
+
+def set_page_orientation_in_content(content: str, page_num: int, new_orientation: str,
+                                    default_page_size: str = 'Letter',
+                                    default_margin: str = 'Normal') -> str:
+    """Update Page 1 (`<!-- doc-layout: ... -->`) or Page >= 2 (`<!-- pagebreak ... -->`) orientation."""
+    ori = 'landscape' if str(new_orientation or '').strip().lower() == 'landscape' else 'portrait'
+    info = parse_document_pages(content, default_page_size=default_page_size, default_margin=default_margin)
+
+    if int(page_num) <= 1:
+        layout = dict(info['layout'])
+        layout['orientation'] = ori
+        layout['paginated'] = True
+        return set_doc_layout_in_content(
+            content, layout, default_page_size=default_page_size, default_margin=default_margin
+        )
+
+    target_page = next((p for p in info['pages'] if p['page_num'] == int(page_num)), None)
+    if not target_page or target_page.get('break_line') is None:
+        return content
+
+    lines = (content or '').split('\n')
+    idx = target_page['break_line'] - 1
+    if 0 <= idx < len(lines):
+        lines[idx] = build_pagebreak_directive(ori)
+        return '\n'.join(lines)
+    return content
 
 
 _LATEX_SYMBOLS = {
@@ -2780,9 +3355,11 @@ class VisualTableWidget(tk.Frame):
 
 class VisualFigureWidget(tk.Frame):
     """
-    Interactive figure widget with image thumbnail, alignment, academic caption, and context menu.
-    Updates canonical markdown syntax in-place when aligned, resized, or captioned.
+    Interactive figure widget with image thumbnail, corner-drag resizing, alignment,
+    academic caption, and context menu. Updates canonical markdown or HTML <img> syntax in-place.
     """
+    HANDLE_PAD = 6
+
     def __init__(self, parent, on_change_callback, raw_match: str, img_info: dict, image_handler,
                  is_dark: bool = False, visual_font: str = None, visual_font_size: int = 11,
                  content_width: int = 600, **kwargs):
@@ -2799,6 +3376,16 @@ class VisualFigureWidget(tk.Frame):
         bg_col = "#1e293b" if is_dark else "#ffffff"
         self.config(bg=bg_col)
         self._photo = None
+        self._pil_image = None
+        self._img_canvas = None
+        self._cur_w = 0
+        self._cur_h = 0
+        self._max_w = max(80, content_width - 30)
+        self._orig_w = 0
+        self._orig_h = 0
+        self._selected = False
+        self._drag_state = None
+        self._drag_photo = None
         self._build_figure_ui()
 
     def _build_figure_ui(self):
@@ -2806,6 +3393,11 @@ class VisualFigureWidget(tk.Frame):
             w.destroy()
 
         image = self.image_handler.load_image(self.img_info)
+        self._pil_image = image
+        self._img_canvas = None
+        self._drag_state = None
+        self._drag_photo = None
+
         align = self.img_info.get('align', 'center')
         if align not in ('left', 'center', 'right'):
             align = 'center'
@@ -2819,6 +3411,8 @@ class VisualFigureWidget(tk.Frame):
 
         if image:
             orig_w, orig_h = image.size
+            self._orig_w = max(1, int(orig_w))
+            self._orig_h = max(1, int(orig_h))
             disp_w = self.img_info.get('width')
             disp_h = self.img_info.get('height')
 
@@ -2835,24 +3429,53 @@ class VisualFigureWidget(tk.Frame):
                 target_h = max(1, int(orig_h * target_w / orig_w))
 
             max_w = max(80, self.content_width - 30)
+            self._max_w = max_w
             if target_w > max_w:
                 target_h = max(1, int(target_h * max_w / target_w))
                 target_w = max_w
 
+            self._cur_w = max(1, int(target_w))
+            self._cur_h = max(1, int(target_h))
+
             display = image
-            if (target_w, target_h) != image.size:
+            if (self._cur_w, self._cur_h) != image.size:
                 try:
-                    display = image.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                    display = image.resize((self._cur_w, self._cur_h), Image.Resampling.LANCZOS)
                 except Exception:
                     display = image
 
             self._photo = self.image_handler.get_photo_image(display, thumbnail=False)
             if self._photo:
-                img_lbl = tk.Label(container, image=self._photo, bg=bg_col, bd=0, relief=tk.FLAT)
-                img_lbl.pack(anchor=align_anchor)
-                img_lbl.bind("<Button-3>", self._show_context_menu)
-                img_lbl.bind("<Double-Button-1>", lambda e: ImageViewerWindow(self.winfo_toplevel(), image, self.img_info.get('alt', 'Image')))
+                PAD = self.HANDLE_PAD
+                canvas = tk.Canvas(
+                    container,
+                    width=self._cur_w + 2 * PAD,
+                    height=self._cur_h + 2 * PAD,
+                    bg=bg_col,
+                    highlightthickness=0,
+                    bd=0,
+                )
+                canvas.pack(anchor=align_anchor)
+                self._img_canvas = canvas
+
+                canvas.create_image(PAD, PAD, anchor='nw', image=self._photo, tags=('figure_img',))
+                self._draw_resize_chrome(self._cur_w, self._cur_h)
+
+                canvas.bind('<Enter>', self._on_canvas_enter)
+                canvas.bind('<Leave>', self._on_canvas_leave)
+                canvas.tag_bind('figure_img', '<Button-1>', self._on_image_click)
+                canvas.bind('<Button-3>', self._show_context_menu)
+                canvas.bind(
+                    '<Double-Button-1>',
+                    lambda e: ImageViewerWindow(self.winfo_toplevel(), image, self.img_info.get('alt', 'Image')),
+                )
+                self._bind_handle_events()
         else:
+            self._orig_w = 0
+            self._orig_h = 0
+            self._cur_w = 0
+            self._cur_h = 0
+            self._max_w = max(80, self.content_width - 30)
             alt = self.img_info.get('alt', 'Image')
             ph_lbl = tk.Label(container, text=f"[🖼️ {alt}]", bg=bg_col, fg=cap_fg, font=(self.visual_font, 10, 'italic'))
             ph_lbl.pack(anchor=align_anchor)
@@ -2875,46 +3498,377 @@ class VisualFigureWidget(tk.Frame):
 
         _bind_scroll_passthrough(self, self.master)
 
-    def _set_prop(self, prop, val):
-        full_match = self.raw_match
-        m = re.match(r'!\[([^\]]*)\]\(([^)]+)\)', full_match)
-        if not m:
+    def _draw_resize_chrome(self, w: int, h: int):
+        """Draw or update the selection outline and 9x9 corner handles on self._img_canvas."""
+        canvas = self._img_canvas
+        if not canvas:
             return
-        meta_str = m.group(1)
-        path = m.group(2)
-        parsed = self.image_handler._parse_extended_alt(meta_str)
+        PAD = self.HANDLE_PAD
+        canvas.delete('resize_chrome')
+        accent = '#8b5cf6' if self.is_dark else '#7c3aed'
+        init_state = 'normal' if (self._selected or self._drag_state) else 'hidden'
+        canvas.create_rectangle(
+            PAD - 1, PAD - 1, PAD + w + 1, PAD + h + 1,
+            outline=accent, width=2,
+            tags=('resize_chrome', 'outline_rect'),
+            state=init_state,
+        )
+        corners = {
+            'nw': (PAD, PAD),
+            'ne': (PAD + w, PAD),
+            'sw': (PAD, PAD + h),
+            'se': (PAD + w, PAD + h),
+        }
+        for corner, (cx, cy) in corners.items():
+            canvas.create_rectangle(
+                cx - 4, cy - 4, cx + 5, cy + 5,
+                fill='#ffffff', outline=accent, width=1.5,
+                tags=('resize_chrome', f'handle_{corner}'),
+                state=init_state,
+            )
 
-        if prop == 'width':
-            parsed['width'] = int(val) if val is not None else None
-        elif prop == 'align':
-            parsed['align'] = str(val) if val else 'center'
-        elif prop == 'caption':
-            parsed['caption'] = str(val).strip() if val else None
+    def _bind_handle_events(self):
+        canvas = self._img_canvas
+        if not canvas:
+            return
+        cursor_map = {
+            'nw': 'size_nw_se',
+            'se': 'size_nw_se',
+            'ne': 'size_ne_sw',
+            'sw': 'size_ne_sw',
+        }
+        for corner, cur_name in cursor_map.items():
+            tag = f'handle_{corner}'
 
-        base_alt = parsed.get('alt', '')
-        params = []
-        if parsed.get('width'):
-            params.append(f"width={parsed['width']}")
-        if parsed.get('align') and parsed['align'] != 'center':
-            params.append(f"align={parsed['align']}")
-        if parsed.get('caption'):
-            params.append(f'caption="{parsed["caption"]}"')
+            def _set_cur(e, cn=cur_name):
+                try:
+                    canvas.config(cursor=cn)
+                except tk.TclError:
+                    try:
+                        canvas.config(cursor='fleur')
+                    except tk.TclError:
+                        pass
 
-        new_match = f"![{base_alt}|{','.join(params)}]({path})" if params else f"![{base_alt}]({path})"
+            canvas.tag_bind(tag, '<Enter>', _set_cur)
+            canvas.tag_bind(tag, '<Leave>', lambda e: self._reset_canvas_cursor())
+            canvas.tag_bind(tag, '<ButtonPress-1>', lambda e, c=corner: self._on_handle_press(e, c))
+            canvas.tag_bind(tag, '<B1-Motion>', self._on_handle_drag)
+            canvas.tag_bind(tag, '<ButtonRelease-1>', self._on_handle_release)
 
+    def _reset_canvas_cursor(self):
+        if self._img_canvas and not self._drag_state:
+            try:
+                self._img_canvas.config(cursor='')
+            except tk.TclError:
+                pass
+
+    def _set_chrome_visible(self, visible: bool):
+        if not self._img_canvas:
+            return
+        try:
+            self._img_canvas.itemconfigure('resize_chrome', state='normal' if visible else 'hidden')
+        except tk.TclError:
+            pass
+
+    def _on_canvas_enter(self, event=None):
+        self._set_chrome_visible(True)
+
+    def _on_canvas_leave(self, event=None):
+        if not self._selected and not self._drag_state:
+            self._set_chrome_visible(False)
+
+    def _on_image_click(self, event=None):
+        self._selected = not self._selected
+        self._set_chrome_visible(True)
+
+    def _compute_drag_dimensions(self, corner: str, dx: int, dy: int,
+                                 start_w: int, start_h: int,
+                                 freeform: bool = False) -> Tuple[int, int]:
+        """Compute clamped (new_w, new_h) for a corner drag delta."""
+        c = (corner or 'se').lower()
+        if c == 'se':
+            dw, dh = dx, dy
+        elif c == 'sw':
+            dw, dh = -dx, dy
+        elif c == 'ne':
+            dw, dh = dx, -dy
+        elif c == 'nw':
+            dw, dh = -dx, -dy
+        else:
+            dw, dh = dx, dy
+
+        max_w = max(64, int(self._max_w or 600))
+        if freeform:
+            w = max(48, min(max_w, int(round(start_w + dw))))
+            h = max(24, min(1600, int(round(start_h + dh))))
+            return w, h
+
+        aspect = max(0.05, float(self._orig_w or start_w or 1) / max(1, int(self._orig_h or start_h or 1)))
+        if abs(dw) >= abs(dh) * aspect:
+            w = max(48, min(max_w, int(round(start_w + dw))))
+            h = max(24, int(round(w / aspect)))
+        else:
+            h = max(24, min(1600, int(round(start_h + dh))))
+            w = max(48, min(max_w, int(round(h * aspect))))
+            h = max(24, int(round(w / aspect)))
+        if h > 1600:
+            h = 1600
+            w = max(48, min(max_w, int(round(h * aspect))))
+        return int(w), int(h)
+
+    def _on_handle_press(self, event, corner: str):
+        self._selected = True
+        self._drag_state = {
+            'corner': corner,
+            'start_x': event.x_root,
+            'start_y': event.y_root,
+            'start_w': self._cur_w,
+            'start_h': self._cur_h,
+            'new_w': self._cur_w,
+            'new_h': self._cur_h,
+            'freeform': False,
+        }
+        self._set_chrome_visible(True)
+        return 'break'
+
+    def _on_handle_drag(self, event):
+        if not self._drag_state or not self._img_canvas:
+            return
+        dx = event.x_root - self._drag_state['start_x']
+        dy = event.y_root - self._drag_state['start_y']
+        freeform = bool(getattr(event, 'state', 0) & 0x0001)
+        new_w, new_h = self._compute_drag_dimensions(
+            self._drag_state['corner'], dx, dy,
+            self._drag_state['start_w'], self._drag_state['start_h'],
+            freeform=freeform,
+        )
+        self._drag_state['new_w'] = new_w
+        self._drag_state['new_h'] = new_h
+        self._drag_state['freeform'] = freeform
+
+        PAD = self.HANDLE_PAD
+        canvas = self._img_canvas
+        canvas.config(width=new_w + 2 * PAD, height=new_h + 2 * PAD)
+
+        if PIL_AVAILABLE and self._pil_image:
+            try:
+                preview = self._pil_image.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                self._drag_photo = ImageTk.PhotoImage(preview)
+                canvas.itemconfigure('figure_img', image=self._drag_photo)
+            except Exception:
+                pass
+
+        self._draw_resize_chrome(new_w, new_h)
+        self._bind_handle_events()
+        self._set_chrome_visible(True)
+
+        canvas.delete('dim_badge')
+        pct = round(100 * new_w / max(1, self._orig_w or new_w))
+        badge_txt = f"{new_w} × {new_h} px ({pct}%)" + (" [Free]" if freeform else "")
+        bx = PAD + new_w // 2
+        by = PAD + max(14, new_h - 14)
+        txt_id = canvas.create_text(
+            bx, by, text=badge_txt, fill='#ffffff',
+            font=(self.visual_font, 8, 'bold'), tags=('dim_badge',),
+        )
+        bbox = canvas.bbox(txt_id)
+        if bbox:
+            bg_id = canvas.create_rectangle(
+                bbox[0] - 6, bbox[1] - 2, bbox[2] + 6, bbox[3] + 2,
+                fill='#1e1b4b', outline='#7c3aed', width=1, tags=('dim_badge',),
+            )
+            canvas.tag_raise(txt_id, bg_id)
+        return 'break'
+
+    def _on_handle_release(self, event):
+        if not self._drag_state:
+            return
+        st = self._drag_state
+        self._drag_state = None
+        self._reset_canvas_cursor()
+        if self._img_canvas:
+            self._img_canvas.delete('dim_badge')
+        if (st['new_w'], st['new_h']) != (st['start_w'], st['start_h']):
+            self._set_dimensions(st['new_w'], st['new_h'] if st['freeform'] else None)
+        return 'break'
+
+    def resize_by_corner(self, corner: str, dx: int, dy: int, freeform: bool = False) -> Tuple[int, int]:
+        """Programmatically apply a corner-drag resize delta and commit updated dimensions."""
+        start_w = self._cur_w or self._orig_w or 100
+        start_h = self._cur_h or self._orig_h or 100
+        new_w, new_h = self._compute_drag_dimensions(corner, dx, dy, start_w, start_h, freeform=freeform)
+        self._set_dimensions(new_w, new_h if freeform else None)
+        return new_w, new_h
+
+    @staticmethod
+    def _parse_html_attrs(attrs_str: str) -> List[Tuple[str, str]]:
+        """Parse HTML tag attributes preserving order as (name_lower, value) pairs."""
+        attrs: List[Tuple[str, str]] = []
+        for am in re.finditer(r'([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))', attrs_str):
+            k = am.group(1).lower()
+            v = am.group(2) if am.group(2) is not None else (am.group(3) if am.group(3) is not None else (am.group(4) or ''))
+            attrs.append((k, v))
+        return attrs
+
+    def _rebuild_html_img_tag(self, full_match: str, width: Optional[int],
+                              height: Optional[int], align: str, caption: Optional[str]) -> Optional[str]:
+        m_html = re.match(r'^<img\s+([^>]*?)(/?)>$', full_match.strip(), re.IGNORECASE)
+        if not m_html:
+            return None
+        attrs_raw, self_close = m_html.group(1), m_html.group(2)
+        attrs_list = self._parse_html_attrs(attrs_raw)
+        attr_map = OrderedDict(attrs_list)
+
+        if width is not None:
+            attr_map['width'] = str(int(width))
+        else:
+            attr_map.pop('width', None)
+
+        if height is not None:
+            attr_map['height'] = str(int(height))
+        else:
+            attr_map.pop('height', None)
+
+        if align and align != 'center':
+            attr_map['align'] = align
+        else:
+            attr_map.pop('align', None)
+
+        if caption:
+            attr_map['caption'] = caption
+        else:
+            attr_map.pop('caption', None)
+
+        rendered_attrs = ' '.join(f'{k}="{v}"' for k, v in attr_map.items())
+        return f'<img {rendered_attrs}{" /" if self_close else ""}>'
+
+    def _commit_parsed_update(self, parsed: Dict[str, Any], new_match: str):
         old_match = self.raw_match
         self.raw_match = new_match
         self.img_info['width'] = parsed.get('width')
+        self.img_info['height'] = parsed.get('height')
         self.img_info['align'] = parsed.get('align', 'center')
         self.img_info['caption'] = parsed.get('caption')
         self._build_figure_ui()
-
-        if self.on_change_callback:
+        if self.on_change_callback and new_match != old_match:
             self.on_change_callback(old_match, new_match)
+
+    def _set_dimensions(self, width: Optional[int], height: Optional[int] = None):
+        """Atomically update image width and optional height on Markdown or HTML <img> syntax."""
+        full_match = self.raw_match
+        m = re.match(r'^!\[([^\]]*)\]\(([^)]+)\)$', full_match.strip())
+        if m:
+            meta_str = m.group(1)
+            path = m.group(2)
+            parsed = self.image_handler._parse_extended_alt(meta_str)
+            parsed['width'] = int(width) if width is not None else None
+            parsed['height'] = int(height) if height is not None else None
+
+            base_alt = parsed.get('alt', '')
+            params = []
+            if parsed.get('width'):
+                params.append(f"width={parsed['width']}")
+            if parsed.get('height'):
+                params.append(f"height={parsed['height']}")
+            if parsed.get('align') and parsed['align'] != 'center':
+                params.append(f"align={parsed['align']}")
+            if parsed.get('caption'):
+                params.append(f'caption="{parsed["caption"]}"')
+            new_match = f"![{base_alt}|{','.join(params)}]({path})" if params else f"![{base_alt}]({path})"
+            self._commit_parsed_update(parsed, new_match)
+            return
+
+        new_w = int(width) if width is not None else None
+        new_h = int(height) if height is not None else None
+        cur_align = self.img_info.get('align', 'center')
+        cur_cap = self.img_info.get('caption')
+        new_html = self._rebuild_html_img_tag(full_match, new_w, new_h, cur_align, cur_cap)
+        if new_html is not None:
+            parsed = {
+                'width': new_w,
+                'height': new_h,
+                'align': cur_align,
+                'caption': cur_cap,
+            }
+            self._commit_parsed_update(parsed, new_html)
+
+    def _set_prop(self, prop, val):
+        full_match = self.raw_match
+        m = re.match(r'^!\[([^\]]*)\]\(([^)]+)\)$', full_match.strip())
+        if m:
+            meta_str = m.group(1)
+            path = m.group(2)
+            parsed = self.image_handler._parse_extended_alt(meta_str)
+
+            if prop == 'width':
+                parsed['width'] = int(val) if val is not None else None
+                if val is None:
+                    parsed['height'] = None
+            elif prop == 'height':
+                parsed['height'] = int(val) if val is not None else None
+            elif prop == 'align':
+                parsed['align'] = str(val) if val else 'center'
+            elif prop == 'caption':
+                parsed['caption'] = str(val).strip() if val else None
+
+            base_alt = parsed.get('alt', '')
+            params = []
+            if parsed.get('width'):
+                params.append(f"width={parsed['width']}")
+            if parsed.get('height'):
+                params.append(f"height={parsed['height']}")
+            if parsed.get('align') and parsed['align'] != 'center':
+                params.append(f"align={parsed['align']}")
+            if parsed.get('caption'):
+                params.append(f'caption="{parsed["caption"]}"')
+
+            new_match = f"![{base_alt}|{','.join(params)}]({path})" if params else f"![{base_alt}]({path})"
+            self._commit_parsed_update(parsed, new_match)
+            return
+
+        w = self.img_info.get('width')
+        h = self.img_info.get('height')
+        align = self.img_info.get('align', 'center')
+        cap = self.img_info.get('caption')
+        if prop == 'width':
+            w = int(val) if val is not None else None
+            if val is None:
+                h = None
+        elif prop == 'height':
+            h = int(val) if val is not None else None
+        elif prop == 'align':
+            align = str(val) if val else 'center'
+        elif prop == 'caption':
+            cap = str(val).strip() if val else None
+        new_html = self._rebuild_html_img_tag(full_match, w, h, align, cap)
+        if new_html is not None:
+            self._commit_parsed_update({'width': w, 'height': h, 'align': align, 'caption': cap}, new_html)
+
+    def _prompt_dimensions(self):
+        init_val = f"{self._cur_w}x{self._cur_h}" if (self._cur_w and self._cur_h) else str(self._cur_w or '')
+        spec = simpledialog.askstring(
+            "Custom Dimensions",
+            "Enter width (e.g. 400) or width x height (e.g. 400x300):",
+            initialvalue=init_val,
+            parent=self,
+        )
+        if not spec:
+            return
+        s = spec.strip()
+        max_w = max(64, int(self._max_w or 600))
+        m_wh = re.fullmatch(r'(\d+)\s*[xX×]\s*(\d+)', s)
+        if m_wh:
+            w = max(48, min(max_w, int(m_wh.group(1))))
+            h = max(24, min(1600, int(m_wh.group(2))))
+            self._set_dimensions(w, h)
+            return
+        m_w = re.fullmatch(r'(\d+)(?:px)?', s, re.IGNORECASE)
+        if m_w:
+            w = max(48, min(max_w, int(m_w.group(1))))
+            self._set_dimensions(w, None)
 
     def _prompt_caption(self):
         curr_cap = self.img_info.get('caption') or self.img_info.get('alt', '')
-        from tkinter import simpledialog
         new_cap = simpledialog.askstring("Figure Caption", "Enter figure caption:", initialvalue=curr_cap, parent=self)
         if new_cap is not None:
             self._set_prop('caption', new_cap.strip())
@@ -2925,13 +3879,133 @@ class VisualFigureWidget(tk.Frame):
         menu.add_command(label="Align Center", command=lambda: self._set_prop('align', 'center'))
         menu.add_command(label="Align Right", command=lambda: self._set_prop('align', 'right'))
         menu.add_separator()
-        menu.add_command(label="Size: 25%", command=lambda: self._set_prop('width', int(self.content_width * 0.25)))
-        menu.add_command(label="Size: 50%", command=lambda: self._set_prop('width', int(self.content_width * 0.50)))
-        menu.add_command(label="Size: 75%", command=lambda: self._set_prop('width', int(self.content_width * 0.75)))
-        menu.add_command(label="Size: 100% (Full Width)", command=lambda: self._set_prop('width', int(self.content_width)))
-        menu.add_command(label="Size: Original", command=lambda: self._set_prop('width', None))
+        menu.add_command(label="Size: 25%", command=lambda: self._set_dimensions(max(48, int(self.content_width * 0.25)), None))
+        menu.add_command(label="Size: 50%", command=lambda: self._set_dimensions(max(48, int(self.content_width * 0.50)), None))
+        menu.add_command(label="Size: 75%", command=lambda: self._set_dimensions(max(48, int(self.content_width * 0.75)), None))
+        menu.add_command(label="Size: 100% (Full Width)", command=lambda: self._set_dimensions(max(48, int(self.content_width)), None))
+        menu.add_command(label="Size: Original", command=lambda: self._set_dimensions(None, None))
+        menu.add_command(label="Custom Dimensions...", command=self._prompt_dimensions)
         menu.add_separator()
         menu.add_command(label="Edit Caption...", command=self._prompt_caption)
+        menu.tk_popup(event.x_root, event.y_root)
+
+
+class VisualPageBreakWidget(tk.Frame):
+    """
+    Embedded visual page break boundary widget showing page end, desk-colored gap,
+    next page metadata strip, orientation toggle button, and delete button.
+    """
+    def __init__(self, parent, prev_page: int, next_page: int, page_size: str = 'Letter',
+                 orientation: str = 'portrait', desk_bg: str = '#dcd6e8', page_bg: str = '#ffffff',
+                 is_dark: bool = False, content_width: int = 600,
+                 on_toggle_orientation: Optional[Callable[[], None]] = None,
+                 on_delete: Optional[Callable[[], None]] = None, **kwargs):
+        super().__init__(parent, bg=page_bg, bd=0, highlightthickness=0, **kwargs)
+        self.prev_page = prev_page
+        self.next_page = next_page
+        self.orientation = 'landscape' if str(orientation).lower() == 'landscape' else 'portrait'
+        self._on_toggle_orientation = on_toggle_orientation
+        self._on_delete = on_delete
+
+        w_px = max(300, int(content_width or 600))
+        muted_fg = '#94a3b8' if is_dark else '#64748b'
+        hdr_fg = '#e2e8f0' if is_dark else '#334155'
+        edge_col = _shade_color(desk_bg, 0.2 if is_dark else -0.18)
+        btn_bg = '#2d2440' if is_dark else '#ede9fe'
+        btn_fg = '#e9d5ff' if is_dark else '#4c1d95'
+
+        body = tk.Frame(self, bg=page_bg, width=w_px)
+        body.pack(fill=tk.X, expand=True)
+
+        # Page N end strip
+        top_strip = tk.Frame(body, bg=page_bg, width=w_px)
+        top_strip.pack(fill=tk.X)
+        tk.Label(
+            top_strip,
+            text=f"Page {prev_page}  end",
+            bg=page_bg, fg=muted_fg,
+            font=(SANS_FONT or 'Segoe UI', 8, 'italic'),
+            padx=6, pady=2,
+        ).pack(side=tk.RIGHT)
+
+        # Desk-colored visual gap between sheets
+        tk.Frame(body, bg=edge_col, height=1, width=w_px).pack(fill=tk.X)
+        gap = tk.Frame(body, bg=desk_bg, height=18, width=w_px)
+        gap.pack(fill=tk.X)
+        gap.pack_propagate(False)
+        tk.Frame(body, bg=edge_col, height=1, width=w_px).pack(fill=tk.X)
+
+        # Next page header strip
+        hdr_strip = tk.Frame(body, bg=page_bg, width=w_px)
+        hdr_strip.pack(fill=tk.X, pady=(2, 2))
+        orient_label = 'Landscape' if self.orientation == 'landscape' else 'Portrait'
+        tk.Label(
+            hdr_strip,
+            text=f"Page {next_page}  •  {page_size}  •  {orient_label}",
+            bg=page_bg, fg=hdr_fg,
+            font=(SANS_FONT or 'Segoe UI', 8, 'bold'),
+            padx=6, pady=2,
+        ).pack(side=tk.LEFT)
+
+        del_btn = tk.Button(
+            hdr_strip, text="✕",
+            bg=page_bg, fg=muted_fg, activeforeground='#dc2626',
+            activebackground=page_bg, relief=tk.FLAT, bd=0, padx=5, pady=1,
+            font=(SANS_FONT or 'Segoe UI', 8, 'bold'), cursor='hand2', takefocus=0,
+            command=lambda: self._on_delete() if self._on_delete else None,
+        )
+        del_btn.pack(side=tk.RIGHT, padx=(2, 4))
+        ToolTip(del_btn, f"Remove page break before Page {next_page}.")
+
+        toggle_txt = "⟳ Portrait" if self.orientation == 'landscape' else "⟳ Landscape"
+        ori_btn = tk.Button(
+            hdr_strip, text=toggle_txt,
+            bg=btn_bg, fg=btn_fg,
+            activebackground=_shade_color(btn_bg, -0.08), activeforeground=btn_fg,
+            relief=tk.FLAT, bd=0, padx=7, pady=1,
+            font=(SANS_FONT or 'Segoe UI', 8), cursor='hand2', takefocus=0,
+            command=lambda: self._on_toggle_orientation() if self._on_toggle_orientation else None,
+        )
+        ori_btn.pack(side=tk.RIGHT, padx=4)
+        ToolTip(ori_btn, f"Toggle Page {next_page} orientation between Portrait and Landscape.")
+
+        _bind_scroll_passthrough(self, self.master)
+
+
+class VisualHorizontalRuleWidget(tk.Frame):
+    """
+    Embedded clean horizontal rule widget in Visual Mode with right-click options
+    to convert to a Page Break or delete the horizontal rule.
+    """
+    def __init__(self, parent, is_dark: bool = False, content_width: int = 600,
+                 page_bg: str = '#ffffff',
+                 on_convert_to_pagebreak: Optional[Callable[[], None]] = None,
+                 on_delete: Optional[Callable[[], None]] = None, **kwargs):
+        w_px = max(240, int(content_width or 600))
+        super().__init__(parent, bg=page_bg, height=12, width=w_px,
+                         bd=0, highlightthickness=0, **kwargs)
+        self.pack_propagate(False)
+        self._on_convert = on_convert_to_pagebreak
+        self._on_delete = on_delete
+
+        rule_col = '#475569' if is_dark else '#cbd5e1'
+        line_frame = tk.Frame(self, bg=rule_col, height=2)
+        line_frame.pack(fill=tk.X, expand=True, padx=8, pady=5)
+
+        self.bind('<Button-3>', self._show_context_menu)
+        line_frame.bind('<Button-3>', self._show_context_menu)
+        _bind_scroll_passthrough(self, self.master)
+
+    def _show_context_menu(self, event):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label="Convert to Page Break",
+            command=lambda: self._on_convert() if self._on_convert else None,
+        )
+        menu.add_command(
+            label="Delete Horizontal Rule",
+            command=lambda: self._on_delete() if self._on_delete else None,
+        )
         menu.tk_popup(event.x_root, event.y_root)
 
 
@@ -3068,8 +4142,8 @@ class MarkdownVisualWidget(tk.Frame):
         family = theme.get('visual_font') or VISUAL_FONT or 'Segoe UI'
         self.text_widget.config(font=(family, self._px(theme.get('visual_font_size', 11))))
 
-    def set_page(self, size=None, margin=None, enabled=None):
-        self.page_view.set_page(size=size, margin=margin, enabled=enabled)
+    def set_page(self, size=None, margin=None, enabled=None, orientation=None):
+        self.page_view.set_page(size=size, margin=margin, enabled=enabled, orientation=orientation)
 
     def _on_page_resized(self):
         """The text column changed width; rebuild width-dependent content (tables, images, rules)."""
@@ -4174,11 +5248,14 @@ class DocumentTab(ttk.Frame):
         self._color_tags = set()
         self._style_tags = set()
         self._style_tags_configured = set()
+        self.on_page_bar_action = None
+        self._page_bar_visible = False
         
         desk_bg = theme.get('desk_bg', '#d9dce1')
         
         # Source mode editor (a Text on a Word-style page)
         self.source_frame = ttk.Frame(self)
+        self._build_page_bar(theme)
         self.source_page = PageView(self.source_frame, desk_bg=desk_bg, page_bg=theme['source_bg'],
                                     max_margin_in=0.75)
         self.source_editor = tk.Text(
@@ -4246,6 +5323,128 @@ class DocumentTab(ttk.Frame):
 
     # --- page / zoom -----------------------------------------------------------
 
+    def _build_page_bar(self, theme: dict):
+        """Create compact collapsible page-context bar packed above source_page when paginated."""
+        bar_bg = theme.get('ribbon_bg', '#f3effa')
+        dark = _is_dark_color(bar_bg)
+        fg = '#f3e8ff' if dark else '#1e1b4b'
+        muted = '#cbd5e1' if dark else '#475569'
+        btn_bg = '#3b2459' if dark else '#ede9fe'
+        btn_fg = '#f3e8ff' if dark else '#4c1d95'
+
+        self.page_bar = tk.Frame(self.source_frame, bg=bar_bg, height=28, bd=0, highlightthickness=0)
+        self._page_bar_sep = tk.Frame(self.page_bar, bg=_shade_color(bar_bg, -0.15), height=1)
+        self._page_bar_sep.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self._page_bar_type_lbl = tk.Label(
+            self.page_bar, text="Continuous Scroll", bg=bar_bg, fg=fg,
+            font=(SANS_FONT or 'Segoe UI', 8, 'bold'), padx=8, pady=3,
+        )
+        self._page_bar_type_lbl.pack(side=tk.LEFT)
+
+        self._page_bar_num_lbl = tk.Label(
+            self.page_bar, text="Page 1 of 1", bg=bar_bg, fg=muted,
+            font=(SANS_FONT or 'Segoe UI', 8), padx=6, pady=3,
+        )
+        self._page_bar_num_lbl.pack(side=tk.LEFT)
+
+        self._page_bar_size_lbl = tk.Label(
+            self.page_bar, text="Letter", bg=bar_bg, fg=muted,
+            font=(SANS_FONT or 'Segoe UI', 8), padx=4, pady=3,
+        )
+        self._page_bar_size_lbl.pack(side=tk.LEFT)
+
+        self._page_bar_orient_btn = tk.Button(
+            self.page_bar, text="Portrait", bg=btn_bg, fg=btn_fg,
+            activebackground=_shade_color(btn_bg, -0.08), activeforeground=btn_fg,
+            relief=tk.FLAT, bd=0, padx=7, pady=1, cursor="hand2", takefocus=0,
+            font=(SANS_FONT or 'Segoe UI', 8),
+            command=lambda: self._dispatch_page_bar_action('toggle_orientation'),
+        )
+        self._page_bar_orient_btn.pack(side=tk.LEFT, padx=4, pady=2)
+        ToolTip(self._page_bar_orient_btn, "Toggle current page orientation between Portrait and Landscape.")
+
+        self._page_bar_pages_btn = tk.Button(
+            self.page_bar, text="◧ Pages", bg=btn_bg, fg=btn_fg,
+            activebackground=_shade_color(btn_bg, -0.08), activeforeground=btn_fg,
+            relief=tk.FLAT, bd=0, padx=7, pady=1, cursor="hand2", takefocus=0,
+            font=(SANS_FONT or 'Segoe UI', 8),
+            command=lambda: self._dispatch_page_bar_action('toggle_pages_drawer'),
+        )
+        self._page_bar_pages_btn.pack(side=tk.RIGHT, padx=(2, 6), pady=2)
+        ToolTip(self._page_bar_pages_btn, "Toggle the Page Preview Navigator sidebar (Ctrl+Shift+G).")
+
+        self._page_bar_break_btn = tk.Button(
+            self.page_bar, text="+ Break", bg=btn_bg, fg=btn_fg,
+            activebackground=_shade_color(btn_bg, -0.08), activeforeground=btn_fg,
+            relief=tk.FLAT, bd=0, padx=7, pady=1, cursor="hand2", takefocus=0,
+            font=(SANS_FONT or 'Segoe UI', 8),
+            command=lambda: self._dispatch_page_bar_action('insert_break'),
+        )
+        self._page_bar_break_btn.pack(side=tk.RIGHT, padx=2, pady=2)
+        ToolTip(self._page_bar_break_btn, "Insert an explicit page break at cursor (Ctrl+Enter).")
+
+    def _style_page_bar(self, theme: dict):
+        if not hasattr(self, 'page_bar'):
+            return
+        bar_bg = theme.get('ribbon_bg', '#f3effa')
+        dark = _is_dark_color(bar_bg)
+        fg = '#f3e8ff' if dark else '#1e1b4b'
+        muted = '#cbd5e1' if dark else '#475569'
+        btn_bg = '#3b2459' if dark else '#ede9fe'
+        btn_fg = '#f3e8ff' if dark else '#4c1d95'
+        try:
+            self.page_bar.config(bg=bar_bg)
+            self._page_bar_sep.config(bg=_shade_color(bar_bg, -0.15))
+            self._page_bar_type_lbl.config(bg=bar_bg, fg=fg)
+            self._page_bar_num_lbl.config(bg=bar_bg, fg=muted)
+            self._page_bar_size_lbl.config(bg=bar_bg, fg=muted)
+            for b in (self._page_bar_orient_btn, self._page_bar_pages_btn, self._page_bar_break_btn):
+                b.config(bg=btn_bg, fg=btn_fg, activebackground=_shade_color(btn_bg, -0.08), activeforeground=btn_fg)
+        except Exception:
+            pass
+
+    def _dispatch_page_bar_action(self, action: str, arg: Any = None):
+        if self.on_page_bar_action:
+            self.on_page_bar_action(action, arg)
+            return
+        top = self._get_notepad()
+        if not top:
+            return
+        if action == 'toggle_orientation':
+            top.set_current_page_orientation(None)
+        elif action == 'insert_break':
+            top.insert_page_break()
+        elif action == 'toggle_pages_drawer':
+            top._toggle_page_nav_panel()
+
+    def update_page_bar(self, page_info: Dict[str, Any], active_page_num: int):
+        """Show or hide the compact page bar and sync its labels with parsed page metadata."""
+        if not hasattr(self, 'page_bar'):
+            return
+        layout = page_info.get('layout', {})
+        pages = page_info.get('pages', [])
+        total_pages = max(1, len(pages))
+        show = bool(layout.get('paginated') or total_pages > 1 or layout.get('type', 'continuous') != 'continuous')
+
+        if show:
+            t_id = layout.get('type', 'continuous')
+            t_label = ARTICLE_TYPES.get(t_id, {}).get('label', t_id.title())
+            active_page = next((p for p in pages if p['page_num'] == active_page_num), pages[0] if pages else {})
+            ori = active_page.get('orientation', layout.get('orientation', 'portrait'))
+            psize = active_page.get('page_size', layout.get('page_size', 'Letter'))
+            self._page_bar_type_lbl.config(text=t_label)
+            self._page_bar_num_lbl.config(text=f"Page {active_page_num} of {total_pages}")
+            self._page_bar_size_lbl.config(text=psize)
+            self._page_bar_orient_btn.config(text="Landscape" if ori == 'landscape' else "Portrait")
+            if not self._page_bar_visible:
+                self.page_bar.pack(side=tk.TOP, fill=tk.X, before=self.source_page)
+                self._page_bar_visible = True
+        else:
+            if self._page_bar_visible:
+                self.page_bar.pack_forget()
+                self._page_bar_visible = False
+
     def _source_font(self):
         """Source editor font as (family, -pixels) for the current zoom."""
         family = self.theme.get('source_font') or MONO_FONT
@@ -4254,12 +5453,22 @@ class DocumentTab(ttk.Frame):
         return (family, -px)
 
     def apply_page_settings(self):
-        """Push page size / margin / layout preferences from the theme to both pages."""
+        """Push page size / margin / layout preferences from the theme (and doc-layout header) to both pages."""
         size = self.theme.get('page_size', 'Letter')
         margin = self.theme.get('page_margin', 'Normal')
         layout = bool(self.theme.get('page_layout', True))
-        self.source_page.set_page(size=size, margin=margin, enabled=layout and self.word_wrap)
-        self.visual_viewer.set_page(size=size, margin=margin, enabled=layout)
+        orientation = getattr(self.source_page, 'orientation', 'portrait')
+        if hasattr(self, 'source_editor'):
+            try:
+                content = self.source_editor.get("1.0", "end-1c")
+                hdr = parse_doc_layout_header(content, default_page_size=size, default_margin=margin)
+                if hdr.get('has_header'):
+                    size = hdr['page_size']
+                    margin = hdr['margin']
+            except Exception:
+                pass
+        self.source_page.set_page(size=size, margin=margin, enabled=layout and self.word_wrap, orientation=orientation)
+        self.visual_viewer.set_page(size=size, margin=margin, enabled=layout, orientation=orientation)
 
     def set_wrap(self, word_wrap):
         """Word wrap on/off for the source editor (off = full-width page + horizontal scrollbar)."""
@@ -4375,8 +5584,96 @@ class DocumentTab(ttk.Frame):
         finally:
             self._updating_from_widget = False
 
+    def _delete_embedded_line_at(self, lineno: int, expected_raw: str, status_msg: str = ""):
+        """Safely delete a single directive or HR line backing an embedded widget."""
+        self._updating_from_widget = True
+        try:
+            self.clear_embedded_widgets()
+            total = int(self.source_editor.index('end-1c').split('.')[0])
+            exp_stripped = (expected_raw or '').strip()
+            target_ln = None
+            if 1 <= lineno <= total and self.source_editor.get(f"{lineno}.0", f"{lineno}.end").strip() == exp_stripped:
+                target_ln = lineno
+            else:
+                for ln in range(1, total + 1):
+                    if self.source_editor.get(f"{ln}.0", f"{ln}.end").strip() == exp_stripped:
+                        target_ln = ln
+                        break
+            if target_ln is not None:
+                if target_ln < total:
+                    _atomic_text_replace(self.source_editor, f"{target_ln}.0", f"{target_ln + 1}.0", "")
+                elif target_ln > 1:
+                    _atomic_text_replace(self.source_editor, f"{target_ln - 1}.end", f"{target_ln}.end", "")
+                else:
+                    _atomic_text_replace(self.source_editor, "1.0", "1.end", "")
+                self.is_modified = True
+                if self.on_modified:
+                    self.on_modified()
+        finally:
+            self._updating_from_widget = False
+        self._apply_syntax_highlighting()
+        top = self._get_notepad()
+        if top:
+            if status_msg:
+                top._set_status(status_msg)
+            if hasattr(top, '_sync_active_page_ui'):
+                top._sync_active_page_ui(self)
+            if hasattr(top, '_schedule_outline_update'):
+                top._schedule_outline_update()
+
+    def _convert_hr_line_to_pagebreak(self, lineno: int, expected_raw: str):
+        """Convert an embedded horizontal rule line into a canonical <!-- pagebreak -->."""
+        self._updating_from_widget = True
+        try:
+            self.clear_embedded_widgets()
+            total = int(self.source_editor.index('end-1c').split('.')[0])
+            exp_stripped = (expected_raw or '').strip()
+            target_ln = None
+            if 1 <= lineno <= total and self.source_editor.get(f"{lineno}.0", f"{lineno}.end").strip() == exp_stripped:
+                target_ln = lineno
+            else:
+                for ln in range(1, total + 1):
+                    if self.source_editor.get(f"{ln}.0", f"{ln}.end").strip() == exp_stripped:
+                        target_ln = ln
+                        break
+            if target_ln is not None:
+                _atomic_text_replace(self.source_editor, f"{target_ln}.0", f"{target_ln}.end", build_pagebreak_directive())
+                self.is_modified = True
+                if self.on_modified:
+                    self.on_modified()
+        finally:
+            self._updating_from_widget = False
+        self._apply_syntax_highlighting()
+        top = self._get_notepad()
+        if top:
+            top._set_status("Converted horizontal rule to page break")
+            if hasattr(top, '_sync_active_page_ui'):
+                top._sync_active_page_ui(self)
+            if hasattr(top, '_schedule_outline_update'):
+                top._schedule_outline_update()
+
+    def _request_toggle_page_orientation(self, page_num: int, cur_orientation: str):
+        """Toggle orientation for *page_num* via parent MarkdownNotepad (or in-place fallback)."""
+        top = self._get_notepad()
+        if top and hasattr(top, 'set_current_page_orientation'):
+            top.set_current_page_orientation(None, page_num=page_num)
+            return
+        new_ori = 'portrait' if str(cur_orientation).lower() == 'landscape' else 'landscape'
+        self.clear_embedded_widgets()
+        content = self.get_content()
+        updated = set_page_orientation_in_content(
+            content, page_num, new_ori,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        _atomic_text_replace(self.source_editor, "1.0", tk.END, updated)
+        self.is_modified = True
+        if self.on_modified:
+            self.on_modified()
+        self._apply_syntax_highlighting()
+
     def _render_embedded_blocks(self):
-        """Embed interactive VisualTableWidget and VisualFigureWidget for tables and images in visual mode."""
+        """Embed interactive VisualTableWidget, VisualFigureWidget, VisualPageBreakWidget, and VisualHorizontalRuleWidget in visual mode."""
         if self.current_mode != "visual" or getattr(self, '_updating_from_widget', False):
             return
 
@@ -4387,25 +5684,69 @@ class DocumentTab(ttk.Frame):
         font_size = self.theme.get('visual_font_size', 11)
         content_w = getattr(self.source_page, 'content_width', 600)
         base_path = getattr(self.visual_viewer, 'base_path', None)
+        desk_bg = self.theme.get('desk_bg', '#dcd6e8')
+        page_bg = self.theme.get('visual_bg', '#ffffff')
+
+        layout_info = parse_doc_layout_header(
+            content,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        page_size = layout_info['page_size']
+        layout_header_sig = (
+            layout_info['type'],
+            layout_info['page_size'],
+            layout_info['margin'],
+            layout_info['orientation'],
+            layout_info['paginated'],
+        )
 
         # Build candidate signature of blocks to render
         candidate_blocks = []
         in_tbl = False
         cur_tbl = []
         tbl_start = 0
-        in_code_block = False
+        fence_state = None
+        page_num = 1
+        cur_orientation = layout_info['orientation']
 
         for lineno, line in enumerate(lines, start=1):
             stripped = line.strip()
-            if stripped.startswith('```'):
+            if fence_state is None:
+                mf = _FENCE_OPEN_RE.match(line)
+                if mf:
+                    if in_tbl:
+                        if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+                            candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl)))
+                        in_tbl = False
+                        cur_tbl = []
+                    fence_state = (mf.group(1)[0], len(mf.group(1)))
+                    continue
+            else:
+                if _match_fence_close(line, fence_state[0], fence_state[1]):
+                    fence_state = None
+                continue
+
+            if lineno == 1 and _DOC_LAYOUT_RE.match(line):
                 if in_tbl:
                     if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
                         candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl)))
                     in_tbl = False
                     cur_tbl = []
-                in_code_block = not in_code_block
+                candidate_blocks.append(('doc_layout', lineno))
                 continue
-            if in_code_block:
+
+            pb = parse_pagebreak_directive(line)
+            if pb is not None:
+                if in_tbl:
+                    if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+                        candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl)))
+                    in_tbl = False
+                    cur_tbl = []
+                prev_page = page_num
+                page_num += 1
+                cur_orientation = pb['orientation'] or layout_info['orientation']
+                candidate_blocks.append(('pagebreak', lineno, prev_page, page_num, cur_orientation, line))
                 continue
 
             if stripped.startswith('|') and stripped.endswith('|'):
@@ -4423,6 +5764,10 @@ class DocumentTab(ttk.Frame):
                     cur_tbl = []
 
             if not in_tbl:
+                if stripped in ('---', '***', '___'):
+                    candidate_blocks.append(('hr', lineno, line))
+                    continue
+
                 m_img = re.match(r'^\s*(!\[([^\]]*)\]\(([^)]+)\))\s*$', line)
                 if m_img:
                     raw_match, alt_meta, img_path = m_img.group(1), m_img.group(2), m_img.group(3)
@@ -4441,13 +5786,19 @@ class DocumentTab(ttk.Frame):
             candidate_blocks.append(('table', tbl_start, len(lines), tuple(cur_tbl)))
 
         tbl_style_sig = tuple(sorted(_resolve_table_style(self.theme, dark).items()))
-        new_sig = (tuple(candidate_blocks), dark, font_family, font_size, content_w, base_path, tbl_style_sig)
+        new_sig = (
+            tuple(candidate_blocks), dark, font_family, font_size,
+            content_w, base_path, tbl_style_sig, desk_bg, page_size, layout_header_sig,
+        )
         if getattr(self, '_last_embedded_sig', None) == new_sig:
             for blk in candidate_blocks:
                 if blk[0] == 'table':
                     _, s_line, e_line, _ = blk
                     self.source_editor.tag_add("syn_block_elide", f"{s_line}.1", f"{e_line}.end")
-                elif blk[0] == 'image':
+                elif blk[0] == 'doc_layout':
+                    lineno = blk[1]
+                    self.source_editor.tag_add("syn_block_elide", f"{lineno}.0", f"{lineno}.end")
+                elif blk[0] in ('image', 'pagebreak', 'hr'):
                     lineno = blk[1]
                     self.source_editor.tag_add("syn_block_elide", f"{lineno}.1", f"{lineno}.end")
             return
@@ -4459,7 +5810,41 @@ class DocumentTab(ttk.Frame):
         try:
             self.clear_embedded_widgets()
             for blk in candidate_blocks:
-                if blk[0] == 'table':
+                if blk[0] == 'doc_layout':
+                    lineno = blk[1]
+                    self.source_editor.tag_add("syn_block_elide", f"{lineno}.0", f"{lineno}.end")
+                elif blk[0] == 'pagebreak':
+                    _, lineno, prev_pg, next_pg, ori, raw_line = blk
+                    self.source_editor.tag_add("syn_block_elide", f"{lineno}.0", f"{lineno}.end")
+                    pb_widget = VisualPageBreakWidget(
+                        self.source_editor,
+                        prev_page=prev_pg,
+                        next_page=next_pg,
+                        page_size=page_size,
+                        orientation=ori,
+                        desk_bg=desk_bg,
+                        page_bg=page_bg,
+                        is_dark=dark,
+                        content_width=content_w,
+                        on_toggle_orientation=lambda p=next_pg, o=ori: self._request_toggle_page_orientation(p, o),
+                        on_delete=lambda ln=lineno, raw=raw_line: self._delete_embedded_line_at(ln, raw, "Page break removed"),
+                    )
+                    self.source_editor.window_create(f"{lineno}.0", window=pb_widget)
+                    self._embedded_windows.append(pb_widget)
+                elif blk[0] == 'hr':
+                    _, lineno, raw_line = blk
+                    self.source_editor.tag_add("syn_block_elide", f"{lineno}.0", f"{lineno}.end")
+                    hr_widget = VisualHorizontalRuleWidget(
+                        self.source_editor,
+                        is_dark=dark,
+                        content_width=content_w,
+                        page_bg=page_bg,
+                        on_convert_to_pagebreak=lambda ln=lineno, raw=raw_line: self._convert_hr_line_to_pagebreak(ln, raw),
+                        on_delete=lambda ln=lineno, raw=raw_line: self._delete_embedded_line_at(ln, raw, "Horizontal rule deleted"),
+                    )
+                    self.source_editor.window_create(f"{lineno}.0", window=hr_widget)
+                    self._embedded_windows.append(hr_widget)
+                elif blk[0] == 'table':
                     _, s_line, e_line, t_lines = blk
                     self.source_editor.tag_add("syn_block_elide", f"{s_line}.0", f"{e_line}.end")
                     tbl_widget = VisualTableWidget(
@@ -4489,12 +5874,14 @@ class DocumentTab(ttk.Frame):
                         wm = ImageHandler.WIDTH_PATTERN.search(alt_or_tag)
                         hm = ImageHandler.HEIGHT_PATTERN.search(alt_or_tag)
                         am = re.search(r'alt\s*=\s*["\']([^"\']*)["\']', alt_or_tag, re.IGNORECASE)
+                        alm = re.search(r'align\s*=\s*["\']?(left|center|right)["\']?', alt_or_tag, re.IGNORECASE)
+                        cm = re.search(r'(?:caption|title)\s*=\s*["\']([^"\']*)["\']', alt_or_tag, re.IGNORECASE)
                         img_info = {
                             'alt': am.group(1) if am else '',
                             'width': int(wm.group(1)) if wm else None,
                             'height': int(hm.group(1)) if hm else None,
-                            'align': 'center',
-                            'caption': None,
+                            'align': alm.group(1).lower() if alm else 'center',
+                            'caption': cm.group(1) if cm else None,
                             'type': 'file',
                             'path': path_or_mime,
                             'full_match': raw_match,
@@ -4530,15 +5917,22 @@ class DocumentTab(ttk.Frame):
             self._updating_from_widget = False
 
     def _is_in_fenced_code_block(self, lineno: int) -> bool:
-        """Return True if 1-based *lineno* is a fence line or inside a fenced ``` code block."""
-        in_code = False
+        """Return True if 1-based *lineno* is a fence line or inside a fenced ``` or ~~~ code block."""
+        fence_state = None
         for ln in range(1, max(1, lineno) + 1):
-            txt = self.source_editor.get(f"{ln}.0", f"{ln}.end").strip()
-            if txt.startswith('```'):
+            raw = self.source_editor.get(f"{ln}.0", f"{ln}.end")
+            if fence_state is None:
+                mf = _FENCE_OPEN_RE.match(raw)
+                if mf:
+                    if ln == lineno:
+                        return True
+                    fence_state = (mf.group(1)[0], len(mf.group(1)))
+            else:
                 if ln == lineno:
                     return True
-                in_code = not in_code
-        return in_code
+                if _match_fence_close(raw, fence_state[0], fence_state[1]):
+                    fence_state = None
+        return fence_state is not None
 
     def _update_active_line_elision(self, event=None):
         """Reveal syn_delimiter on the active cursor line and elide it on other lines in visual mode."""
@@ -4669,6 +6063,7 @@ class DocumentTab(ttk.Frame):
         self._setup_syntax_tags()
         self._apply_syntax_highlighting()
         self.visual_viewer.apply_theme(theme)
+        self._style_page_bar(theme)
         self.apply_page_settings()
 
     def _setup_syntax_tags(self):
@@ -4851,20 +6246,31 @@ class DocumentTab(ttk.Frame):
 
         content = editor.get('1.0', tk.END)
         lines = content.split('\n')
-        in_code_block = False
+        fence_state = None
         active_align = None
 
         for lineno, line in enumerate(lines, start=1):
             line_start = f'{lineno}.0'
             line_end = f'{lineno}.end'
 
-            if line.strip().startswith('```'):
-                in_code_block = not in_code_block
+            if fence_state is None:
+                mf = _FENCE_OPEN_RE.match(line)
+                if mf:
+                    fence_state = (mf.group(1)[0], len(mf.group(1)))
+                    editor.tag_add('syn_code_block', line_start, line_end)
+                    continue
+            else:
                 editor.tag_add('syn_code_block', line_start, line_end)
+                if _match_fence_close(line, fence_state[0], fence_state[1]):
+                    fence_state = None
                 continue
 
-            if in_code_block:
-                editor.tag_add('syn_code_block', line_start, line_end)
+            if _DOC_LAYOUT_RE.match(line):
+                editor.tag_add('syn_fmt_elide', line_start, line_end)
+                continue
+
+            if parse_pagebreak_directive(line) is not None:
+                editor.tag_add('syn_hr', line_start, line_end)
                 continue
 
             m_single = _ALIGN_SINGLE_RE.match(line)
@@ -6225,6 +7631,451 @@ class OutlinePanel(ttk.Frame):
             self._on_heading_click(lineno)
 
 
+class PageNavigatorPanel(ttk.Frame):
+    """Toggleable sidebar displaying proportional page thumbnail previews and page actions."""
+
+    def __init__(self, parent, on_page_select=None, on_toggle_orientation=None,
+                 on_insert_break=None, on_remove_break=None, on_auto_paginate=None, **kwargs):
+        super().__init__(parent, **kwargs)
+        self._on_page_select = on_page_select
+        self._on_toggle_orientation = on_toggle_orientation
+        self._on_insert_break = on_insert_break
+        self._on_remove_break = on_remove_break
+        self._on_auto_paginate = on_auto_paginate
+
+        self._theme: Dict[str, Any] = {}
+        self._last_content: str = ""
+        self._last_active_line: int = 1
+        self._update_job = None
+        self._active_page: int = 1
+        self._card_refs: Dict[int, Dict[str, Any]] = {}
+        self._last_render_sig = None
+
+        self._setup_ui()
+
+    def _setup_ui(self):
+        hdr = ttk.Frame(self)
+        hdr.pack(fill=tk.X, padx=6, pady=(6, 2))
+        self._header_lbl = ttk.Label(hdr, text="Pages (1)", font=(SANS_FONT or 'Segoe UI', 10, 'bold'))
+        self._header_lbl.pack(side=tk.LEFT)
+        self._subtitle_lbl = ttk.Label(
+            self, text="Continuous Scroll", font=(SANS_FONT or 'Segoe UI', 8), foreground='#64748b'
+        )
+        self._subtitle_lbl.pack(fill=tk.X, padx=6, pady=(0, 4))
+
+        act_bar = ttk.Frame(self)
+        act_bar.pack(fill=tk.X, padx=4, pady=(0, 4))
+        for i in range(3):
+            act_bar.columnconfigure(i, weight=1, uniform='pg_act')
+
+        b_brk = ttk.Button(
+            act_bar, text="+ Break", style='Toolbar.TButton',
+            command=lambda: self._on_insert_break() if self._on_insert_break else None,
+        )
+        b_brk.grid(row=0, column=0, sticky='ew', padx=1)
+        ToolTip(b_brk, "Insert a page break at cursor (Ctrl+Enter).")
+
+        b_ori = ttk.Button(
+            act_bar, text="⟳ Orient", style='Toolbar.TButton',
+            command=lambda: self._on_toggle_orientation(None) if self._on_toggle_orientation else None,
+        )
+        b_ori.grid(row=0, column=1, sticky='ew', padx=1)
+        ToolTip(b_ori, "Toggle active page between Portrait and Landscape.")
+
+        b_auto = ttk.Button(
+            act_bar, text="Auto-Split", style='Toolbar.TButton',
+            command=lambda: self._on_auto_paginate() if self._on_auto_paginate else None,
+        )
+        b_auto.grid(row=0, column=2, sticky='ew', padx=1)
+        ToolTip(b_auto, "Automatically split document into pages based on active page size and margins.")
+
+        list_wrap = ttk.Frame(self)
+        list_wrap.pack(fill=tk.BOTH, expand=True)
+
+        self._vsb = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL)
+        self._vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._canvas = tk.Canvas(
+            list_wrap, highlightthickness=0, bd=0, yscrollcommand=self._vsb.set,
+            bg='#e2e8f0',
+        )
+        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._vsb.config(command=self._canvas.yview)
+
+        self._cards_frame = tk.Frame(self._canvas, bg='#e2e8f0')
+        self._canvas_win = self._canvas.create_window((0, 0), window=self._cards_frame, anchor='nw')
+
+        self._cards_frame.bind(
+            '<Configure>',
+            lambda e: self._canvas.configure(scrollregion=self._canvas.bbox('all')),
+        )
+        self._canvas.bind(
+            '<Configure>',
+            lambda e: self._canvas.itemconfigure(self._canvas_win, width=max(160, e.width)),
+        )
+        self._bind_wheel(self._canvas)
+        self._bind_wheel(self._cards_frame)
+
+    def _bind_wheel(self, widget: tk.Misc):
+        def _on_wheel(event):
+            d = getattr(event, 'delta', 0)
+            if d:
+                units = int(-d / 40)
+                if units == 0:
+                    units = -1 if d > 0 else 1
+            elif getattr(event, 'num', None) == 4:
+                units = -3
+            elif getattr(event, 'num', None) == 5:
+                units = 3
+            else:
+                units = 0
+            if units:
+                self._canvas.yview_scroll(units, 'units')
+            return 'break'
+
+        widget.bind('<MouseWheel>', _on_wheel, add='+')
+        widget.bind('<Button-4>', _on_wheel, add='+')
+        widget.bind('<Button-5>', _on_wheel, add='+')
+
+    def apply_theme(self, theme: dict):
+        self._theme = dict(theme or {})
+        desk_bg = self._theme.get('desk_bg', '#dcd6e8')
+        dark = _is_dark_color(desk_bg)
+        panel_bg = _shade_color(desk_bg, -0.08 if dark else -0.04)
+        try:
+            self._canvas.config(bg=panel_bg)
+            self._cards_frame.config(bg=panel_bg)
+            self._subtitle_lbl.config(foreground='#94a3b8' if dark else '#64748b')
+        except Exception:
+            pass
+        if self._last_content:
+            self._last_render_sig = None
+            self.update(self._last_content, self._theme, active_line=self._last_active_line)
+
+    def schedule_update(self, content: str, theme: Optional[dict] = None, active_line: int = 1):
+        self._last_content = content or ""
+        if theme is not None:
+            self._theme = dict(theme)
+        self._last_active_line = active_line
+        if self._update_job:
+            try:
+                self.after_cancel(self._update_job)
+            except Exception:
+                pass
+        self._update_job = self.after(250, lambda: self.update(self._last_content, self._theme, self._last_active_line))
+
+    @staticmethod
+    def _resolve_active_page_num(pages: List[Dict[str, Any]], active_line: int) -> int:
+        if not pages:
+            return 1
+        line = max(1, int(active_line or 1))
+        for p in reversed(pages):
+            anchor_ln = p['break_line'] if p.get('break_line') is not None else p['start_line']
+            if line >= anchor_ln:
+                return p['page_num']
+        return pages[0]['page_num']
+
+    def highlight_active_page(self, page_num: int):
+        """Highlight the active page card border/badge without rebuilding all thumbnails."""
+        self._active_page = int(page_num or 1)
+        accent = self._theme.get('accent_purple', '#5b21b6')
+        desk_bg = self._theme.get('desk_bg', '#dcd6e8')
+        dark = _is_dark_color(desk_bg)
+        panel_bg = _shade_color(desk_bg, -0.08 if dark else -0.04)
+        idle_border = '#475569' if dark else '#94a3b8'
+        active_card_bg = '#2a1f3d' if dark else '#ede9fe'
+        idle_fg = '#e2e8f0' if dark else '#334155'
+        active_fg = '#e9d5ff' if dark else accent
+
+        for pnum, ref in self._card_refs.items():
+            is_act = (pnum == self._active_page)
+            try:
+                ref['card'].config(bg=active_card_bg if is_act else panel_bg)
+                ref['footer'].config(bg=active_card_bg if is_act else panel_bg)
+                ref['lbl'].config(
+                    bg=active_card_bg if is_act else panel_bg,
+                    fg=active_fg if is_act else idle_fg,
+                    font=(SANS_FONT or 'Segoe UI', 8, 'bold' if is_act else 'normal'),
+                )
+                ref['wc_lbl'].config(bg=active_card_bg if is_act else panel_bg)
+                ref['canvas'].config(bg=active_card_bg if is_act else panel_bg)
+                ref['canvas'].itemconfigure(
+                    ref['border_id'],
+                    outline=accent if is_act else idle_border,
+                    width=2 if is_act else 1,
+                )
+            except Exception:
+                pass
+
+    def _draw_thumbnail_vectors(self, canvas: tk.Canvas, cw: int, ch: int,
+                                page: Dict[str, Any], is_dark_page: bool, accent: str) -> int:
+        pad = 6
+        sx0, sy0, sx1, sy1 = pad, pad, cw - pad, ch - pad
+        page_bg = self._theme.get('visual_bg', '#ffffff')
+        desk_bg = self._theme.get('desk_bg', '#dcd6e8')
+        shadow_col = _shade_color(desk_bg, -0.35 if _is_dark_color(desk_bg) else -0.22)
+        canvas.create_rectangle(sx0 + 2, sy0 + 2, sx1 + 2, sy1 + 2, fill=shadow_col, outline='')
+        border_id = canvas.create_rectangle(sx0, sy0, sx1, sy1, fill=page_bg, outline='#94a3b8', width=1)
+
+        ix0, ix1 = sx0 + 8, sx1 - 8
+        iw = max(20, ix1 - ix0)
+        y = sy0 + 9
+        max_y = sy1 - 7
+
+        head_col = '#e2e8f0' if is_dark_page else '#3b0764'
+        text_col = '#64748b' if is_dark_page else '#94a3b8'
+        code_bg = '#1e293b' if is_dark_page else '#e2e8f0'
+        tbl_col = '#475569' if is_dark_page else '#cbd5e1'
+        img_bg = '#334155' if is_dark_page else '#f1f5f9'
+
+        fence_state = None
+        active_align = 'left'
+        in_tbl = False
+        tbl_rows = 0
+
+        for line in page.get('lines', []):
+            if y >= max_y:
+                break
+            s = line.strip()
+            if _DOC_LAYOUT_RE.match(line) or parse_pagebreak_directive(line) is not None:
+                continue
+
+            if fence_state is None:
+                mf = _FENCE_OPEN_RE.match(line)
+                if mf:
+                    fence_state = (mf.group(1)[0], len(mf.group(1)))
+                    if y + 12 <= max_y:
+                        canvas.create_rectangle(ix0, y, ix1, y + 11, fill=code_bg, outline='')
+                        canvas.create_line(ix0 + 3, y + 4, ix0 + iw * 0.55, y + 4, fill=text_col, width=1)
+                        canvas.create_line(ix0 + 3, y + 8, ix0 + iw * 0.4, y + 8, fill=text_col, width=1)
+                        y += 14
+                    continue
+            else:
+                if _match_fence_close(line, fence_state[0], fence_state[1]):
+                    fence_state = None
+                continue
+
+            m_single = _ALIGN_SINGLE_RE.match(line)
+            if m_single:
+                line_align = m_single.group(2).lower()
+                scan = m_single.group(3).strip()
+            else:
+                m_open = _ALIGN_OPEN_RE.match(line)
+                if m_open:
+                    active_align = m_open.group(1).lower()
+                    continue
+                if _ALIGN_CLOSE_RE.match(line):
+                    active_align = 'left'
+                    continue
+                line_align = active_align
+                scan = s
+
+            if scan.startswith('|') and scan.endswith('|'):
+                in_tbl = True
+                tbl_rows += 1
+                continue
+            elif in_tbl:
+                th = min(22, max(12, tbl_rows * 4))
+                if y + th <= max_y:
+                    canvas.create_rectangle(ix0, y, ix1, y + th, outline=tbl_col, fill='')
+                    for gx in (0.33, 0.66):
+                        canvas.create_line(ix0 + iw * gx, y, ix0 + iw * gx, y + th, fill=tbl_col)
+                    canvas.create_line(ix0, y + th * 0.45, ix1, y + th * 0.45, fill=tbl_col)
+                    y += th + 4
+                in_tbl = False
+                tbl_rows = 0
+                if y >= max_y:
+                    break
+
+            if not scan:
+                y += 3
+                continue
+
+            if scan in ('---', '***', '___'):
+                canvas.create_line(ix0, y + 2, ix1, y + 2, fill=tbl_col, width=1)
+                y += 6
+                continue
+
+            if re.search(r'!\[[^\]]*\]\([^)]+\)|<img\s+[^>]*src\s*=', scan, re.IGNORECASE):
+                ih_px = 20
+                if y + ih_px <= max_y:
+                    rw = int(iw * 0.7)
+                    rx0 = ix0 + (iw - rw) // 2
+                    canvas.create_rectangle(rx0, y, rx0 + rw, y + ih_px, fill=img_bg, outline=tbl_col)
+                    canvas.create_line(rx0 + 4, y + ih_px - 3, rx0 + rw * 0.4, y + 7, fill=accent)
+                    canvas.create_line(rx0 + rw * 0.4, y + 7, rx0 + rw * 0.65, y + ih_px - 5, fill=accent)
+                    canvas.create_line(rx0 + rw * 0.65, y + ih_px - 5, rx0 + rw - 4, y + 10, fill=accent)
+                    y += ih_px + 4
+                continue
+
+            hm = re.match(r'^(#{1,6})\s+(.+)$', scan)
+            if hm:
+                lvl = len(hm.group(1))
+                frac = min(0.92, max(0.35, len(hm.group(2)) / 36.0))
+                bw = int(iw * frac)
+                if line_align == 'center':
+                    bx0 = ix0 + (iw - bw) // 2
+                elif line_align == 'right':
+                    bx0 = ix1 - bw
+                else:
+                    bx0 = ix0
+                bar_h = 3 if lvl <= 2 else 2
+                canvas.create_rectangle(bx0, y, bx0 + bw, y + bar_h, fill=head_col, outline='')
+                y += bar_h + 4
+                continue
+
+            frac = min(1.0, max(0.28, len(scan) / 55.0))
+            bw = int(iw * frac)
+            if line_align == 'center':
+                bx0 = ix0 + (iw - bw) // 2
+            elif line_align == 'right':
+                bx0 = ix1 - bw
+            else:
+                bx0 = ix0
+            canvas.create_line(bx0, y + 1, bx0 + bw, y + 1, fill=text_col, width=1.5)
+            y += 4
+
+        if in_tbl and y + 12 <= max_y:
+            th = min(22, max(12, tbl_rows * 4))
+            canvas.create_rectangle(ix0, y, ix1, y + th, outline=tbl_col, fill='')
+            for gx in (0.33, 0.66):
+                canvas.create_line(ix0 + iw * gx, y, ix0 + iw * gx, y + th, fill=tbl_col)
+            canvas.create_line(ix0, y + th * 0.45, ix1, y + th * 0.45, fill=tbl_col)
+
+        return border_id
+
+    def _show_card_context_menu(self, event, page_num: int, orientation: str):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label=f"Jump to Page {page_num}",
+            command=lambda p=page_num: self._on_page_select(p) if self._on_page_select else None,
+        )
+        target_ori = 'portrait' if orientation == 'landscape' else 'landscape'
+        menu.add_command(
+            label=f"Switch to {target_ori.title()}",
+            command=lambda p=page_num, o=target_ori: (
+                self._on_toggle_orientation(p, o) if self._on_toggle_orientation else None
+            ),
+        )
+        menu.add_command(
+            label="Insert Page Break After",
+            command=lambda p=page_num: self._on_insert_break(p) if self._on_insert_break else None,
+        )
+        if page_num >= 2:
+            menu.add_separator()
+            menu.add_command(
+                label="Remove Page Break",
+                command=lambda p=page_num: self._on_remove_break(p) if self._on_remove_break else None,
+            )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def update(self, content: str, theme: Optional[dict] = None, active_line: int = 1):
+        self._update_job = None
+        self._last_content = content or ""
+        self._last_active_line = active_line
+        if theme is not None:
+            self._theme = dict(theme)
+
+        def_ps = self._theme.get('page_size', 'Letter')
+        def_mg = self._theme.get('page_margin', 'Normal')
+        info = parse_document_pages(self._last_content, default_page_size=def_ps, default_margin=def_mg)
+        layout = info['layout']
+        pages = info['pages']
+        active_p = self._resolve_active_page_num(pages, active_line)
+
+        self._header_lbl.config(text=f"Pages ({len(pages)})")
+        t_label = ARTICLE_TYPES.get(layout['type'], {}).get('label', layout['type'].title())
+        self._subtitle_lbl.config(text=f"{t_label}  •  {layout['page_size']}  •  {layout['margin']}")
+
+        desk_bg = self._theme.get('desk_bg', '#dcd6e8')
+        page_bg = self._theme.get('visual_bg', '#ffffff')
+        accent = self._theme.get('accent_purple', '#5b21b6')
+        dark_desk = _is_dark_color(desk_bg)
+        dark_page = _is_dark_color(page_bg)
+        panel_bg = _shade_color(desk_bg, -0.08 if dark_desk else -0.04)
+
+        render_sig = (
+            tuple(
+                (p['page_num'], p['orientation'], p['page_size'], p['word_count'], tuple(p['lines'][:30]))
+                for p in pages
+            ),
+            desk_bg, page_bg, accent, layout['type'], layout['page_size'], layout['margin'],
+        )
+        if render_sig == self._last_render_sig and self._card_refs:
+            self.highlight_active_page(active_p)
+            return
+        self._last_render_sig = render_sig
+
+        for w in self._cards_frame.winfo_children():
+            w.destroy()
+        self._card_refs.clear()
+
+        muted_fg = '#94a3b8' if dark_desk else '#64748b'
+        badge_bg = '#3b2459' if dark_desk else '#e0e7ff'
+        badge_fg = '#e9d5ff' if dark_desk else '#3730a3'
+
+        for p in pages:
+            pnum = p['page_num']
+            ori = p['orientation']
+            cw, ch = (146, 104) if ori == 'landscape' else (108, 146)
+
+            card = tk.Frame(self._cards_frame, bg=panel_bg, padx=6, pady=6, cursor='hand2')
+            card.pack(fill=tk.X, padx=6, pady=4)
+
+            cv = tk.Canvas(card, width=cw, height=ch, bg=panel_bg, highlightthickness=0, bd=0, cursor='hand2')
+            cv.pack(anchor=tk.CENTER)
+            border_id = self._draw_thumbnail_vectors(cv, cw, ch, p, dark_page, accent)
+
+            footer = tk.Frame(card, bg=panel_bg)
+            footer.pack(fill=tk.X, pady=(4, 0))
+
+            pg_lbl = tk.Label(
+                footer, text=f"Page {pnum}", bg=panel_bg,
+                fg='#e2e8f0' if dark_desk else '#334155',
+                font=(SANS_FONT or 'Segoe UI', 8),
+            )
+            pg_lbl.pack(side=tk.LEFT)
+
+            target_ori = 'portrait' if ori == 'landscape' else 'landscape'
+            ori_badge = tk.Button(
+                footer,
+                text="L" if ori == 'landscape' else "P",
+                bg=badge_bg, fg=badge_fg,
+                activebackground=_shade_color(badge_bg, -0.08), activeforeground=badge_fg,
+                relief=tk.FLAT, bd=0, padx=5, pady=0, cursor='hand2', takefocus=0,
+                font=(SANS_FONT or 'Segoe UI', 7, 'bold'),
+                command=lambda pn=pnum, to=target_ori: (
+                    self._on_toggle_orientation(pn, to) if self._on_toggle_orientation else None
+                ),
+            )
+            ori_badge.pack(side=tk.RIGHT, padx=(3, 0))
+            ToolTip(ori_badge, f"Page {pnum} is {ori.title()}. Click to switch to {target_ori.title()}.")
+
+            wc_lbl = tk.Label(
+                footer, text=f"{p['word_count']}w", bg=panel_bg, fg=muted_fg,
+                font=(SANS_FONT or 'Segoe UI', 7),
+            )
+            wc_lbl.pack(side=tk.RIGHT, padx=(2, 2))
+
+            for w in (card, cv, footer, pg_lbl, wc_lbl):
+                w.bind('<Button-1>', lambda e, pn=pnum: self._on_page_select(pn) if self._on_page_select else None)
+                w.bind('<Button-3>', lambda e, pn=pnum, o=ori: self._show_card_context_menu(e, pn, o))
+                self._bind_wheel(w)
+            ori_badge.bind('<Button-3>', lambda e, pn=pnum, o=ori: self._show_card_context_menu(e, pn, o))
+            self._bind_wheel(ori_badge)
+
+            self._card_refs[pnum] = {
+                'card': card,
+                'canvas': cv,
+                'border_id': border_id,
+                'footer': footer,
+                'lbl': pg_lbl,
+                'wc_lbl': wc_lbl,
+            }
+
+        self.highlight_active_page(active_p)
+
+
 class DockedFindReplaceBar(ttk.Frame):
     """Non-blocking docked Find & Replace bar at the top of the editor area.
     Operates seamlessly across both Source Mode and Visual Mode with live match
@@ -6734,6 +8585,8 @@ class MarkdownNotepad(tk.Tk):
         self.page_layout_var = tk.BooleanVar(value=bool(self.theme.get('page_layout', True)))
         self.page_size_var = tk.StringVar(value=self.theme.get('page_size', 'Letter'))
         self.page_margin_var = tk.StringVar(value=self.theme.get('page_margin', 'Normal'))
+        self.article_type_var = tk.StringVar(value='continuous')
+        self.page_orient_var = tk.StringVar(value='portrait')
         self.typewriter_var = tk.BooleanVar(value=bool(self.theme.get('typewriter_scrolling', False)))
         self.line_spacing_var = tk.StringVar(
             value=f"{_normalize_line_spacing(self.theme.get('line_spacing', 1.0)):.1f}"
@@ -6876,6 +8729,19 @@ class MarkdownNotepad(tk.Tk):
         self.outline_panel.apply_theme(self.theme)
         self.outline_visible = False
         # outline_panel is NOT added to outer_paned until first toggle
+
+        self.page_nav_panel = PageNavigatorPanel(
+            self.outer_paned,
+            on_page_select=self._jump_to_page,
+            on_toggle_orientation=lambda p=None, o=None: self.set_current_page_orientation(o, page_num=p),
+            on_insert_break=lambda p=None: self.insert_page_break(after_page=p),
+            on_remove_break=self.delete_page_break_at_page,
+            on_auto_paginate=self.auto_paginate_current_document,
+            width=225,
+        )
+        self.page_nav_panel.apply_theme(self.theme)
+        self.page_nav_visible = False
+        # page_nav_panel is NOT added to outer_paned until first toggle
 
         # Inner paned: editor | AI sidebar (unchanged)
         self.main_paned = ttk.PanedWindow(self.outer_paned, orient=tk.HORIZONTAL)
@@ -7057,6 +8923,25 @@ class MarkdownNotepad(tk.Tk):
         # Page layout (Word-style sheet on a desk)
         view_menu.add_checkbutton(label="Page Layout", variable=self.page_layout_var,
                                   command=self._apply_page_settings)
+        article_menu = tk.Menu(view_menu, tearoff=0)
+        for tid, spec in ARTICLE_TYPES.items():
+            article_menu.add_radiobutton(
+                label=spec['label'], value=tid, variable=self.article_type_var,
+                command=lambda t=tid: self.apply_article_type(t),
+            )
+        view_menu.add_cascade(label="Article Type", menu=article_menu)
+
+        orient_menu = tk.Menu(view_menu, tearoff=0)
+        orient_menu.add_radiobutton(
+            label="Portrait", value="portrait", variable=self.page_orient_var,
+            command=lambda: self.set_current_page_orientation("portrait"),
+        )
+        orient_menu.add_radiobutton(
+            label="Landscape", value="landscape", variable=self.page_orient_var,
+            command=lambda: self.set_current_page_orientation("landscape"),
+        )
+        view_menu.add_cascade(label="Current Page Orientation", menu=orient_menu)
+
         size_menu = tk.Menu(view_menu, tearoff=0)
         for name in PageView.PAGE_INCHES:
             size_menu.add_radiobutton(label=name, value=name, variable=self.page_size_var,
@@ -7094,6 +8979,9 @@ class MarkdownNotepad(tk.Tk):
         view_menu.add_command(label='Document Navigator & Outline',
                               command=self._toggle_outline_panel,
                               accelerator='Ctrl+Shift+L')
+        view_menu.add_command(label='Page Preview Navigator',
+                              command=self._toggle_page_nav_panel,
+                              accelerator='Ctrl+Shift+G')
         view_menu.add_separator()
         view_menu.add_checkbutton(
             label='Live Re-render in Visual Mode',
@@ -7179,6 +9067,10 @@ class MarkdownNotepad(tk.Tk):
         format_menu.add_command(label="Insert Table...", command=self.insert_table, accelerator="Alt+T")
         format_menu.add_command(label="Code Block", command=lambda: self._insert_text("\n```\n\n```\n"), accelerator="Ctrl+Shift+K")
         format_menu.add_command(label="Horizontal Rule", command=lambda: self._insert_text("\n---\n"))
+        format_menu.add_command(label="Insert Page Break", command=self.insert_page_break, accelerator="Ctrl+Enter")
+        format_menu.add_command(label="Insert Landscape Page Break", command=lambda: self.insert_page_break("landscape"))
+        format_menu.add_command(label="Auto-Split into Pages", command=self.auto_paginate_current_document)
+        format_menu.add_command(label="Remove All Page Breaks", command=self.remove_all_document_page_breaks)
         format_menu.add_separator()
         format_menu.add_command(label="Link", command=lambda: self._insert_format("[", "](url)"), accelerator="Ctrl+K")
         format_menu.add_command(label="Insert Reference / Anchor [@...]", command=lambda: self._insert_format("[@", "]"), accelerator="Ctrl+Shift+M")
@@ -7265,6 +9157,42 @@ class MarkdownNotepad(tk.Tk):
         )
         self.source_view_cb.pack(side=tk.LEFT, padx=2)
         ToolTip(self.source_view_cb, "Toggle raw Markdown syntax view (Ctrl+E). When unticked, displays a seamless Word-like visual canvas with embedded tables and figures.")
+
+        self.layout_menu_btn = ttk.Menubutton(top, text="\U0001f4c4 Layout \u25be", style="Toolbar.TButton")
+        layout_tb_menu = tk.Menu(self.layout_menu_btn, tearoff=0)
+        for tid, spec in ARTICLE_TYPES.items():
+            layout_tb_menu.add_radiobutton(
+                label=spec['label'], value=tid, variable=self.article_type_var,
+                command=lambda t=tid: self.apply_article_type(t),
+            )
+        layout_tb_menu.add_separator()
+        layout_size_menu = tk.Menu(layout_tb_menu, tearoff=0)
+        for ps_name in PageView.PAGE_INCHES:
+            layout_size_menu.add_radiobutton(
+                label=ps_name, value=ps_name, variable=self.page_size_var,
+                command=self._apply_page_settings,
+            )
+        layout_tb_menu.add_cascade(label="Page Size", menu=layout_size_menu)
+        layout_tb_menu.add_radiobutton(
+            label="Current Page: Portrait", value="portrait", variable=self.page_orient_var,
+            command=lambda: self.set_current_page_orientation("portrait"),
+        )
+        layout_tb_menu.add_radiobutton(
+            label="Current Page: Landscape", value="landscape", variable=self.page_orient_var,
+            command=lambda: self.set_current_page_orientation("landscape"),
+        )
+        layout_tb_menu.add_separator()
+        layout_tb_menu.add_command(label="Insert Page Break", command=self.insert_page_break, accelerator="Ctrl+Enter")
+        layout_tb_menu.add_command(label="Insert Landscape Page Break", command=lambda: self.insert_page_break("landscape"))
+        layout_tb_menu.add_command(label="Auto-Split into Pages", command=self.auto_paginate_current_document)
+        layout_tb_menu.add_command(label="Remove All Page Breaks", command=self.remove_all_document_page_breaks)
+        self.layout_menu_btn.config(menu=layout_tb_menu)
+        self.layout_menu_btn.pack(side=tk.LEFT, padx=2)
+        ToolTip(self.layout_menu_btn, "Choose Article Type presets, Page Size, per-page Portrait/Landscape orientation, and page break tools.")
+
+        self.page_nav_btn = ttk.Button(top, text="\u25e7 Pages", command=self._toggle_page_nav_panel, style="Toolbar.TButton")
+        self.page_nav_btn.pack(side=tk.LEFT, padx=1)
+        ToolTip(self.page_nav_btn, "Toggle the Page Preview Navigator sidebar (Ctrl+Shift+G) to preview, jump, and re-orient pages.")
 
         # Right-aligned controls in Deck 1
         self.ai_sidebar_btn = ttk.Button(top, text="\U0001f4ac AI Chat", command=self._toggle_ai_sidebar, style="Toolbar.TButton")
@@ -7455,6 +9383,7 @@ class MarkdownNotepad(tk.Tk):
         add_format_button("\u229e Table", self.insert_table, "Insert a structured Markdown table (Alt+T). You can specify columns, rows, and header text.")
         add_format_button("{ }", lambda: self._insert_text("\n```\n\n```\n"), "Insert a fenced code block with optional syntax highlighting language tag (Ctrl+Shift+K).")
         add_format_button("\u2015 HR", lambda: self._insert_text("\n---\n"), "Insert a thematic horizontal divider rule (---) separating document sections.")
+        add_format_button("\U0001f4c4+ Break", lambda: self.insert_page_break(), "Insert an explicit page break (<!-- pagebreak -->) at the cursor (Ctrl+Enter).")
 
         ttk.Separator(btm, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=6, fill=tk.Y)
 
@@ -7597,6 +9526,10 @@ class MarkdownNotepad(tk.Tk):
         self.bind("<Control-f>", lambda e: self.find_text())
         self.bind("<Control-h>", lambda e: self.find_replace())
         self.bind("<Control-g>", lambda e: self.goto_line())
+        self.bind("<Control-G>", lambda e: self._toggle_page_nav_panel())
+        self.bind("<Control-Shift-G>", lambda e: self._toggle_page_nav_panel())
+        self.bind("<Control-Shift-Key-G>", lambda e: self._toggle_page_nav_panel())
+        self.bind("<Control-Return>", self._doc_shortcut(self.insert_page_break))
         self.bind("<Control-b>", self._doc_shortcut(lambda: self._insert_format("**", "**")))
         self.bind("<Control-B>", self._doc_shortcut(lambda: self._insert_format("**", "**")))
         self.bind("<Control-i>", self._doc_shortcut(lambda: self._insert_format("*", "*")))
@@ -7726,6 +9659,364 @@ class MarkdownNotepad(tk.Tk):
     def _schedule_outline_update(self):
         if self.outline_visible and self.current_tab:
             self.outline_panel.schedule_update(self.current_tab.get_content())
+        self._schedule_page_nav_update()
+
+    def _toggle_page_nav_panel(self):
+        """Toggle the Page Preview Navigator sidebar inside outer_paned."""
+        if getattr(self, 'page_nav_visible', False):
+            try:
+                self.outer_paned.forget(self.page_nav_panel)
+            except Exception:
+                pass
+            self.page_nav_visible = False
+            self._set_status("Page Preview Navigator hidden")
+        else:
+            panes = list(self.outer_paned.panes())
+            idx = panes.index(str(self.main_paned)) if str(self.main_paned) in panes else len(panes)
+            self.outer_paned.insert(idx, self.page_nav_panel, weight=0)
+            try:
+                self.outer_paned.paneconfig(self.page_nav_panel, minsize=205, width=230)
+            except Exception:
+                pass
+            self.page_nav_visible = True
+            self._schedule_page_nav_update()
+            self._set_status("Page Preview Navigator shown")
+
+    def _schedule_page_nav_update(self):
+        if getattr(self, 'page_nav_visible', False) and self.current_tab:
+            if getattr(self.current_tab, 'tab_type', 'document') == 'document':
+                try:
+                    cur_line = int(self.current_tab.source_editor.index(tk.INSERT).split('.')[0])
+                except Exception:
+                    cur_line = 1
+                self.page_nav_panel.schedule_update(
+                    self.current_tab.get_content(), self.theme, active_line=cur_line
+                )
+
+    def _jump_to_page(self, page_num: int):
+        """Move cursor to the start of *page_num* in the active DocumentTab."""
+        if not self.current_tab or getattr(self.current_tab, 'tab_type', 'document') != 'document':
+            return
+        tab = self.current_tab
+        content = tab.get_content()
+        info = parse_document_pages(
+            content,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        target = next((p for p in info['pages'] if p['page_num'] == int(page_num)), None)
+        if not target:
+            return
+        try:
+            total_lines = int(tab.source_editor.index('end-1c').split('.')[0])
+            ln = max(1, min(total_lines, target['start_line']))
+            tab.source_editor.see(f'{ln}.0')
+            tab.source_editor.mark_set(tk.INSERT, f'{ln}.0')
+            tab.source_editor.focus_set()
+            self._sync_active_page_ui(tab)
+        except Exception:
+            pass
+
+    def _replace_tab_content_clean(self, tab, new_content: str, preserve_cursor: bool = True):
+        """Replace a DocumentTab's source content atomically while keeping embedded widgets clean."""
+        editor = tab.source_editor
+        saved_idx = "1.0"
+        if preserve_cursor:
+            try:
+                saved_idx = editor.index(tk.INSERT)
+            except Exception:
+                saved_idx = "1.0"
+        tab.clear_embedded_widgets()
+        _atomic_text_replace(editor, "1.0", tk.END, new_content)
+        if preserve_cursor:
+            try:
+                total_lines = int(editor.index('end-1c').split('.')[0])
+                ln_s, col_s = saved_idx.split('.')
+                ln = max(1, min(total_lines, int(ln_s)))
+                line_len = len(editor.get(f'{ln}.0', f'{ln}.end'))
+                col = max(0, min(line_len, int(col_s)))
+                editor.mark_set(tk.INSERT, f'{ln}.{col}')
+            except Exception:
+                pass
+        tab.is_modified = True
+        self._update_tab_title(tab)
+        self._update_title()
+        tab._apply_syntax_highlighting()
+        self._refresh_active_visual_view()
+        self._sync_active_page_ui(tab)
+        self._schedule_outline_update()
+
+    def apply_article_type(self, type_id: str):
+        """Apply an ARTICLE_TYPES preset to theme/editor and update line-1 doc-layout directive."""
+        spec = ARTICLE_TYPES.get(str(type_id or '').lower()) or ARTICLE_TYPES['continuous']
+        self.article_type_var.set(spec['id'])
+        self.theme['page_size'] = spec['page_size']
+        self.theme['page_margin'] = spec['margin']
+        self.theme['line_spacing'] = _normalize_line_spacing(spec['line_spacing'])
+        if spec.get('visual_font'):
+            self.theme['visual_font'] = spec['visual_font']
+        if hasattr(self, 'page_size_var'):
+            self.page_size_var.set(spec['page_size'])
+        if hasattr(self, 'page_margin_var'):
+            self.page_margin_var.set(spec['margin'])
+        sp = self.theme['line_spacing']
+        if hasattr(self, 'line_spacing_var'):
+            self.line_spacing_var.set(f"{sp:.1f}")
+        if hasattr(self, 'line_spacing_mb'):
+            self.line_spacing_mb.config(text=f"\u2195 {sp:.1f} \u25be")
+
+        tab = self.current_tab
+        if tab and getattr(tab, 'tab_type', 'document') == 'document':
+            tab.apply_theme(self.theme)
+            content = tab.get_content()
+            cur_hdr = parse_doc_layout_header(
+                content, default_page_size=spec['page_size'], default_margin=spec['margin']
+            )
+            new_content = set_doc_layout_in_content(
+                content,
+                {
+                    'type': spec['id'],
+                    'page_size': spec['page_size'],
+                    'margin': spec['margin'],
+                    'orientation': cur_hdr['orientation'],
+                    'paginated': spec['paginated'],
+                },
+                default_page_size=spec['page_size'],
+                default_margin=spec['margin'],
+            )
+            if new_content != content:
+                self._replace_tab_content_clean(tab, new_content)
+            else:
+                self._sync_active_page_ui(tab)
+        self._save_theme()
+        self._set_status(f"Layout preset applied: {spec['label']}")
+
+    def set_current_page_orientation(self, orientation: Optional[str] = None, page_num: Optional[int] = None):
+        """Set or toggle Portrait/Landscape orientation for the active or specified page."""
+        tab = self.current_tab
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        content = tab.get_content()
+        info = parse_document_pages(
+            content,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        pages = info['pages']
+        if page_num is None:
+            try:
+                cur_line = int(tab.source_editor.index(tk.INSERT).split('.')[0])
+            except Exception:
+                cur_line = 1
+            page_num = PageNavigatorPanel._resolve_active_page_num(pages, cur_line)
+        target_p = next((p for p in pages if p['page_num'] == int(page_num)), pages[0])
+        if orientation is None:
+            new_ori = 'landscape' if target_p['orientation'] == 'portrait' else 'portrait'
+        else:
+            new_ori = 'landscape' if str(orientation).strip().lower() == 'landscape' else 'portrait'
+        new_content = set_page_orientation_in_content(
+            content,
+            target_p['page_num'],
+            new_ori,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        if new_content != content:
+            self._replace_tab_content_clean(tab, new_content)
+        else:
+            self._sync_active_page_ui(tab)
+        self._set_status(f"Page {target_p['page_num']} orientation: {new_ori.title()}")
+
+    def insert_page_break(self, orientation: Optional[str] = None, after_page: Optional[int] = None):
+        """Insert a canonical `<!-- pagebreak -->` directive at cursor or after *after_page*."""
+        tab = self.current_tab
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return "break"
+        editor = tab.source_editor
+        tab.clear_embedded_widgets()
+        directive = build_pagebreak_directive(orientation)
+
+        if after_page is not None:
+            content = tab.get_content()
+            info = parse_document_pages(
+                content,
+                default_page_size=self.theme.get('page_size', 'Letter'),
+                default_margin=self.theme.get('page_margin', 'Normal'),
+            )
+            target_p = next((p for p in info['pages'] if p['page_num'] == int(after_page)), None)
+            if target_p:
+                total_lines = int(editor.index('end-1c').split('.')[0])
+                end_ln = max(1, min(total_lines, target_p['end_line']))
+                _atomic_text_replace(editor, f"{end_ln}.end", f"{end_ln}.end", f"\n{directive}")
+        else:
+            try:
+                ins = editor.index(tk.INSERT)
+                lineno, col = map(int, ins.split('.'))
+            except Exception:
+                lineno, col = 1, 0
+                ins = "1.0"
+            line_txt = editor.get(f"{lineno}.0", f"{lineno}.end")
+            if not line_txt.strip():
+                _atomic_text_replace(editor, f"{lineno}.0", f"{lineno}.end", f"{directive}\n")
+                editor.mark_set(tk.INSERT, f"{lineno + 1}.0")
+            elif col == 0:
+                _atomic_text_replace(editor, f"{lineno}.0", f"{lineno}.0", f"{directive}\n")
+                editor.mark_set(tk.INSERT, f"{lineno + 1}.0")
+            elif col >= len(line_txt):
+                _atomic_text_replace(editor, f"{lineno}.end", f"{lineno}.end", f"\n{directive}\n")
+                editor.mark_set(tk.INSERT, f"{lineno + 2}.0")
+            else:
+                _atomic_text_replace(editor, ins, ins, f"\n{directive}\n")
+                editor.mark_set(tk.INSERT, f"{lineno + 2}.0")
+
+        tab.is_modified = True
+        self._update_tab_title(tab)
+        self._update_title()
+        tab._apply_syntax_highlighting()
+        self._refresh_active_visual_view()
+        self._sync_active_page_ui(tab)
+        self._schedule_outline_update()
+        self._set_status("Page break inserted")
+        return "break"
+
+    def delete_page_break_at_page(self, page_num: int):
+        """Remove the page break preceding *page_num* (>= 2)."""
+        tab = self.current_tab
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document' or int(page_num) < 2:
+            return
+        info = parse_document_pages(
+            tab.get_content(),
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        target_p = next((p for p in info['pages'] if p['page_num'] == int(page_num)), None)
+        if target_p and target_p.get('break_line') is not None:
+            self.delete_page_break_at_line(target_p['break_line'])
+
+    def delete_page_break_at_line(self, lineno: int):
+        """Delete the standalone pagebreak directive on 1-based *lineno*."""
+        tab = self.current_tab
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        editor = tab.source_editor
+        tab.clear_embedded_widgets()
+        total = int(editor.index('end-1c').split('.')[0])
+        if 1 <= lineno <= total and parse_pagebreak_directive(editor.get(f"{lineno}.0", f"{lineno}.end")) is not None:
+            if lineno < total:
+                _atomic_text_replace(editor, f"{lineno}.0", f"{lineno + 1}.0", "")
+            elif lineno > 1:
+                _atomic_text_replace(editor, f"{lineno - 1}.end", f"{lineno}.end", "")
+            else:
+                _atomic_text_replace(editor, "1.0", "1.end", "")
+            tab.is_modified = True
+            self._update_tab_title(tab)
+            self._update_title()
+            tab._apply_syntax_highlighting()
+            self._refresh_active_visual_view()
+            self._sync_active_page_ui(tab)
+            self._schedule_outline_update()
+            self._set_status("Page break removed")
+
+    def auto_paginate_current_document(self):
+        """Auto-split current document into pages based on active page size, margins, and typography."""
+        tab = self.current_tab
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        content = tab.get_content()
+        info = parse_document_pages(
+            content,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        lay = info['layout']
+        new_content = auto_paginate_markdown(
+            content,
+            page_size=lay['page_size'],
+            margin=lay['margin'],
+            orientation=lay['orientation'],
+            font_size=self.theme.get('visual_font_size', 11),
+            line_spacing=self.theme.get('line_spacing', 1.5),
+        )
+        new_pages = parse_document_pages(
+            new_content, default_page_size=lay['page_size'], default_margin=lay['margin']
+        )['pages']
+        if len(new_pages) > 1 and not lay['paginated']:
+            new_content = set_doc_layout_in_content(
+                new_content,
+                {'paginated': True},
+                default_page_size=self.theme.get('page_size', 'Letter'),
+                default_margin=self.theme.get('page_margin', 'Normal'),
+            )
+        if new_content != content:
+            self._replace_tab_content_clean(tab, new_content)
+        else:
+            self._sync_active_page_ui(tab)
+        self._set_status(f"Auto-split document into {len(new_pages)} page(s)")
+
+    def remove_all_document_page_breaks(self):
+        """Remove all explicit page break directives outside fenced code blocks."""
+        tab = self.current_tab
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        content = tab.get_content()
+        new_content = remove_all_page_breaks(content)
+        if new_content != content:
+            self._replace_tab_content_clean(tab, new_content)
+        else:
+            self._sync_active_page_ui(tab)
+        self._set_status("Removed all page breaks")
+
+    def _sync_active_page_ui(self, tab=None):
+        """Synchronize PageView orientation/size, page_bar, status bar, and PageNavigatorPanel highlight."""
+        target = tab if tab is not None else self.current_tab
+        if not target or getattr(target, 'tab_type', 'document') != 'document':
+            return
+        try:
+            raw_content = target.source_editor.get("1.0", "end-1c").replace("\ufffc", "")
+            pos = target.source_editor.index(tk.INSERT)
+            line_s, col_s = pos.split('.')
+            cur_line = int(line_s)
+            cur_col = int(col_s) + 1
+        except Exception:
+            return
+
+        info = parse_document_pages(
+            raw_content,
+            default_page_size=self.theme.get('page_size', 'Letter'),
+            default_margin=self.theme.get('page_margin', 'Normal'),
+        )
+        layout = info['layout']
+        pages = info['pages']
+        active_num = PageNavigatorPanel._resolve_active_page_num(pages, cur_line)
+        active_page = next((p for p in pages if p['page_num'] == active_num), pages[0])
+        layout_on = bool(self.theme.get('page_layout', True))
+
+        target.source_page.set_page(
+            size=active_page['page_size'],
+            margin=layout['margin'],
+            enabled=layout_on and target.word_wrap,
+            orientation=active_page['orientation'],
+        )
+        target.visual_viewer.set_page(
+            size=active_page['page_size'],
+            margin=layout['margin'],
+            enabled=layout_on,
+            orientation=active_page['orientation'],
+        )
+        target.update_page_bar(info, active_num)
+
+        if target is self.current_tab:
+            if hasattr(self, 'article_type_var'):
+                self.article_type_var.set(layout['type'])
+            if hasattr(self, 'page_orient_var'):
+                self.page_orient_var.set(active_page['orientation'])
+            if hasattr(self, 'position_label'):
+                if layout['paginated'] or len(pages) > 1 or layout['type'] != 'continuous':
+                    self.position_label.config(text=f"Page {active_num}/{len(pages)} \u2022 Line {cur_line}, Col {cur_col}")
+                else:
+                    self.position_label.config(text=f"Line {cur_line}, Col {cur_col}")
+            if getattr(self, 'page_nav_visible', False):
+                self.page_nav_panel.highlight_active_page(active_num)
     
     # === Session Management Methods ===
     
@@ -7832,6 +10123,8 @@ class MarkdownNotepad(tk.Tk):
                 self._update_position()
                 self._update_word_count()
                 self._schedule_outline_update()
+                if self.current_tab and getattr(self.current_tab, 'tab_type', 'document') == 'document':
+                    self._sync_active_page_ui(self.current_tab)
 
                 restored = True
                 self._set_status(f"Restored {len(self.tabs)} tab(s) from previous session")
@@ -8537,6 +10830,47 @@ class MarkdownNotepad(tk.Tk):
         fpath = getattr(tab, 'file_path', None) or getattr(tab, 'source_file_path', None)
         return os.path.dirname(fpath) if fpath else os.getcwd()
 
+    def _build_export_page_settings(self) -> Dict[str, Any]:
+        """Build normalized page_settings dict for PDF, HTML, and DOCX exporters."""
+        _ps_map = {
+            'Letter': 'letter',
+            'A4': 'A4',
+            'Legal': 'legal',
+            'Narrow': '7in 11in',
+            'Wide': '10in 11in',
+        }
+        _pm_map = {'Normal': '1in', 'Narrow': '0.5in', 'Wide': '1.5in'}
+        ps_name = self.theme.get('page_size', 'Letter')
+        pm_name = self.theme.get('page_margin', 'Normal')
+        if self.current_tab and getattr(self.current_tab, 'tab_type', 'document') == 'document':
+            try:
+                hdr = parse_doc_layout_header(
+                    self.current_tab.get_content(),
+                    default_page_size=ps_name,
+                    default_margin=pm_name,
+                )
+                if hdr.get('has_header'):
+                    ps_name = hdr['page_size']
+                    pm_name = hdr['margin']
+            except Exception:
+                pass
+        return {
+            'page_size': _ps_map.get(ps_name, 'letter'),
+            'margin': _pm_map.get(pm_name, '1in'),
+            'page_size_name': ps_name,
+            'margin_name': pm_name,
+        }
+
+    @staticmethod
+    def _supports_kwarg(fn, kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            if kwarg_name in sig.parameters:
+                return True
+            return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        except Exception:
+            return False
+
     def _export_pdf(self):
         """Export current document to PDF"""
         if not self.current_tab:
@@ -8566,12 +10900,7 @@ class MarkdownNotepad(tk.Tk):
         try:
             content = self.current_tab.to_markdown_document() if getattr(self.current_tab, 'tab_type', 'document') == 'spreadsheet' else self.current_tab.get_content()
             base_path = self._export_base_path(self.current_tab)
-            _ps_map = {'Letter': 'letter', 'A4': 'A4', 'Narrow': '7in 11in', 'Wide': '10in 11in'}
-            _pm_map = {'Normal': '1in', 'Narrow': '0.5in', 'Wide': '1.5in'}
-            page_settings = {
-                'page_size': _ps_map.get(self.theme.get('page_size', 'Letter'), 'letter'),
-                'margin': _pm_map.get(self.theme.get('page_margin', 'Normal'), '1in'),
-            }
+            page_settings = self._build_export_page_settings()
             export_to_pdf(content, filepath, theme=self.theme, page_settings=page_settings, base_path=base_path)
             self._set_status(f"Exported to: {filepath}")
         except Exception as e:
@@ -8603,7 +10932,11 @@ class MarkdownNotepad(tk.Tk):
         try:
             content = self.current_tab.to_markdown_document() if getattr(self.current_tab, 'tab_type', 'document') == 'spreadsheet' else self.current_tab.get_content()
             base_path = self._export_base_path(self.current_tab)
-            export_to_html(content, filepath, theme=self.theme, base_path=base_path)
+            page_settings = self._build_export_page_settings()
+            if self._supports_kwarg(export_to_html, 'page_settings'):
+                export_to_html(content, filepath, theme=self.theme, page_settings=page_settings, base_path=base_path)
+            else:
+                export_to_html(content, filepath, theme=self.theme, base_path=base_path)
             self._set_status(f"Exported to: {filepath}")
         except Exception as e:
             messagebox.showerror("Export Error", f"Failed to export HTML:\n{e}")
@@ -8634,7 +10967,11 @@ class MarkdownNotepad(tk.Tk):
         try:
             content = self.current_tab.to_markdown_document() if getattr(self.current_tab, 'tab_type', 'document') == 'spreadsheet' else self.current_tab.get_content()
             base_path = self._export_base_path(self.current_tab)
-            export_to_docx(content, filepath, theme=self.theme, base_path=base_path)
+            page_settings = self._build_export_page_settings()
+            if self._supports_kwarg(export_to_docx, 'page_settings'):
+                export_to_docx(content, filepath, theme=self.theme, page_settings=page_settings, base_path=base_path)
+            else:
+                export_to_docx(content, filepath, theme=self.theme, base_path=base_path)
             self._set_status(f"Exported to: {filepath}")
         except Exception as e:
             messagebox.showerror("Export Error", f"Failed to export DOCX:\n{e}")
@@ -8772,6 +11109,7 @@ class MarkdownNotepad(tk.Tk):
         self._update_title()
         self._do_syntax_highlight()
         self._schedule_outline_update()
+        self._sync_active_page_ui(tab)
         return tab
 
     def _setup_tab_bindings(self, tab):
@@ -8827,6 +11165,7 @@ class MarkdownNotepad(tk.Tk):
         tab.source_editor.bind("<Control-X>", lambda e: self.toggle_document_strikethrough())
         tab.source_editor.bind("<Control-Shift-X>", lambda e: self.toggle_document_strikethrough())
         tab.source_editor.bind("<Control-Shift-Key-X>", lambda e: self.toggle_document_strikethrough())
+        tab.source_editor.bind("<Control-Return>", lambda e: self.insert_page_break())
     
     def close_tab(self, tab=None):
         """Close a tab"""
@@ -8901,6 +11240,7 @@ class MarkdownNotepad(tk.Tk):
                         if not is_sheet:
                             self._do_syntax_highlight()
                             self._schedule_outline_update()
+                            self._sync_active_page_ui(tab)
                         if getattr(self, 'find_bar', None) and self.find_bar.is_visible:
                             self.find_bar._on_query_change()
                         break
@@ -8999,15 +11339,13 @@ class MarkdownNotepad(tk.Tk):
                 self.current_tab.source_editor.edit_modified(False)
     
     def _update_position(self, event=None):
-        """Update cursor position in status bar"""
+        """Update cursor position and active page state in status bar and page controls."""
         try:
             if self.current_tab:
                 if getattr(self.current_tab, 'tab_type', 'document') == 'spreadsheet':
                     self.position_label.config(text=f"Cell {self.current_tab.coord_var.get()}")
                 else:
-                    pos = self.current_tab.source_editor.index(tk.INSERT)
-                    line, col = pos.split('.')
-                    self.position_label.config(text=f"Line {line}, Col {int(col)+1}")
+                    self._sync_active_page_ui(self.current_tab)
         except:
             pass
     
@@ -9235,6 +11573,9 @@ class MarkdownNotepad(tk.Tk):
         self.theme['page_margin'] = self.page_margin_var.get()
         for tab in self.tabs:
             tab.apply_page_settings()
+        if self.current_tab and getattr(self.current_tab, 'tab_type', 'document') == 'document':
+            self._sync_active_page_ui(self.current_tab)
+        self._schedule_page_nav_update()
         self._save_theme()
     
     def _show_source_mode(self):
@@ -9336,12 +11677,15 @@ class MarkdownNotepad(tk.Tk):
             'geometry': self.geometry(),
             'state': self.state(),
             'outline': self.outline_visible,
+            'page_nav': getattr(self, 'page_nav_visible', False),
             'ai': self.ai_sidebar_visible,
         }
 
         # Hide side panels, then the chrome
         if self.outline_visible:
             self._toggle_outline_panel()
+        if getattr(self, 'page_nav_visible', False):
+            self._toggle_page_nav_panel()
         if self.ai_sidebar_visible:
             self._toggle_ai_sidebar()
         self.config(menu="")
@@ -9423,6 +11767,8 @@ class MarkdownNotepad(tk.Tk):
 
         if pre.get('outline') and not self.outline_visible:
             self._toggle_outline_panel()
+        if pre.get('page_nav') and not getattr(self, 'page_nav_visible', False):
+            self._toggle_page_nav_panel()
         if pre.get('ai') and not self.ai_sidebar_visible:
             self._toggle_ai_sidebar()
         self._pre_fs = None
@@ -9487,6 +11833,8 @@ class MarkdownNotepad(tk.Tk):
             tab.set_content(content)
             tab.is_modified = False
             self._update_tab_title(tab)
+            self._sync_active_page_ui(tab)
+            self._schedule_outline_update()
             self._set_status(f"Opened: {filepath}")
             self._add_to_recent_files(filepath)
         except UnicodeDecodeError:
@@ -11166,6 +13514,13 @@ class MarkdownNotepad(tk.Tk):
             except Exception:
                 pass
             op._update_job = None
+        pnp = getattr(self, 'page_nav_panel', None)
+        if pnp is not None and getattr(pnp, '_update_job', None):
+            try:
+                pnp.after_cancel(pnp._update_job)
+            except Exception:
+                pass
+            pnp._update_job = None
         if getattr(self, '_doc_font_color_popup', None):
             try:
                 self._doc_font_color_popup.close(invoke_on_close=False)
@@ -11272,6 +13627,13 @@ class MarkdownNotepad(tk.Tk):
                 self.outline_panel.apply_theme(self.theme)
             except Exception:
                 pass
+        if getattr(self, 'page_nav_panel', None):
+            try:
+                self.page_nav_panel.apply_theme(self.theme)
+            except Exception:
+                pass
+        if self.current_tab and getattr(self.current_tab, 'tab_type', 'document') == 'document':
+            self._sync_active_page_ui(self.current_tab)
         self._setup_styles()
         ribbon_bg = self.theme.get('ribbon_bg', '#f3effa')
         if hasattr(self, '_doc_font_color_group'):
