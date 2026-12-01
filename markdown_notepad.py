@@ -94,10 +94,11 @@ except ImportError:
 
 # Import text cleaner for algorithmic cleanup & reflow
 try:
-    from text_cleaner import clean_document, TextCleanerOptions
+    from text_cleaner import clean_document, TextCleanerOptions, sanitize_markdown_tables
     TEXT_CLEANER_AVAILABLE = True
 except ImportError:
     TEXT_CLEANER_AVAILABLE = False
+    sanitize_markdown_tables = None
 
 # Import document image extractor
 try:
@@ -2542,7 +2543,10 @@ def _split_md_table_row(row_str: str) -> List[str]:
 
 def _is_md_table_sep_row(cells: List[str]) -> bool:
     """Return True iff cells form a valid non-empty GFM table separator row."""
-    return bool(cells) and all(bool(re.match(r'^:?-+:?$', c.strip())) for c in cells)
+    trimmed = list(cells)
+    while trimmed and not trimmed[-1].strip():
+        trimmed.pop()
+    return bool(trimmed) and all(bool(re.match(r'^:?-+:?$', c.strip())) for c in trimmed)
 
 
 def format_markdown_table_lines(lines: List[str]) -> Tuple[List[str], List[str]]:
@@ -2625,6 +2629,54 @@ def format_markdown_table_lines(lines: List[str]) -> Tuple[List[str], List[str]]
         formatted_lines.append("| " + " | ".join(cells_out) + " |")
 
     return formatted_lines, col_alignments
+
+
+def _sanitize_markdown_tables_fallback(text: str) -> str:
+    """Fence-aware fallback to normalize contiguous GFM pipe-table blocks."""
+    if not text:
+        return text or ""
+    lines = text.splitlines()
+    had_trailing_nl = text.endswith('\n')
+    out_lines: List[str] = []
+    fence_state: Optional[Tuple[str, int]] = None
+    tbl_buf: List[str] = []
+
+    def _flush_tbl():
+        if not tbl_buf:
+            return
+        if len(tbl_buf) >= 2 and _is_md_table_sep_row(_split_md_table_row(tbl_buf[1])):
+            formatted, _ = format_markdown_table_lines(tbl_buf)
+            out_lines.extend(formatted)
+        else:
+            out_lines.extend(tbl_buf)
+        tbl_buf.clear()
+
+    for line in lines:
+        if fence_state is None:
+            mf = _FENCE_OPEN_RE.match(line)
+            if mf:
+                _flush_tbl()
+                fence_state = (mf.group(1)[0], len(mf.group(1)))
+                out_lines.append(line)
+                continue
+        else:
+            if _match_fence_close(line, fence_state[0], fence_state[1]):
+                fence_state = None
+            out_lines.append(line)
+            continue
+
+        s = line.strip()
+        if s.startswith('|') and s.endswith('|') and len(s) >= 2:
+            tbl_buf.append(line)
+        else:
+            _flush_tbl()
+            out_lines.append(line)
+
+    _flush_tbl()
+    result = '\n'.join(out_lines)
+    if had_trailing_nl and result and not result.endswith('\n'):
+        result += '\n'
+    return result
 
 
 def parse_spreadsheet_tsv_to_markdown(tsv_text: str) -> Optional[str]:
@@ -2945,6 +2997,110 @@ def _resolve_table_style(theme: Optional[dict], is_dark: bool) -> dict:
     return resolved
 
 
+_UNICODE_CB_RE = re.compile(r'[\u2610\u2611\u2612]')  # ☐, ☑, ☒
+_ASCII_CB_RE = re.compile(r'\[([ xX])\]')  # [ ], [x], [X]
+_ANY_CB_RE = re.compile(r'([\u2610\u2611\u2612]|\[[ xX]\])')
+
+
+def detect_checkbox_representation(text: str) -> Optional[str]:
+    """Return 'unicode' or 'ascii' for the first checkbox token in text, or None."""
+    s = text or ''
+    if _UNICODE_CB_RE.search(s):
+        return 'unicode'
+    if _ASCII_CB_RE.search(s):
+        return 'ascii'
+    return None
+
+
+def detect_table_checkbox_representation(headers: List[str], data_rows: List[List[str]]) -> str:
+    """Detect dominant checkbox representation ('ascii' or 'unicode') across a table."""
+    unicode_count = 0
+    ascii_count = 0
+    for cell in (headers or []):
+        s = cell or ''
+        unicode_count += len(_UNICODE_CB_RE.findall(s))
+        ascii_count += len(_ASCII_CB_RE.findall(s))
+    for row in (data_rows or []):
+        for cell in (row or []):
+            s = cell or ''
+            unicode_count += len(_UNICODE_CB_RE.findall(s))
+            ascii_count += len(_ASCII_CB_RE.findall(s))
+    if ascii_count > unicode_count and ascii_count > 0:
+        return 'ascii'
+    return 'unicode'
+
+
+def is_checkbox_checked(token: str) -> bool:
+    """Return True if token represents a checked checkbox state."""
+    return token in ('\u2611', '\u2612', '[x]', '[X]')
+
+
+def toggle_checkbox_token(token: str, preferred_checked: Optional[str] = None) -> str:
+    """Toggle a single Unicode or ASCII checkbox token while preserving representation."""
+    if token == '\u2610':
+        return preferred_checked if preferred_checked in ('\u2611', '\u2612') else '\u2611'
+    if token in ('\u2611', '\u2612'):
+        return '\u2610'
+    if token == '[ ]':
+        return preferred_checked if preferred_checked in ('[x]', '[X]') else '[x]'
+    if token in ('[x]', '[X]'):
+        return '[ ]'
+    return token
+
+
+def parse_cell_checkbox_layout(text: str) -> dict:
+    """Classify a table cell's checkbox layout as 'none', 'standalone', 'leading', or 'inline'."""
+    s = (text or '').strip()
+    matches = list(_ANY_CB_RE.finditer(s))
+    if not matches:
+        return {'kind': 'none', 'style': None}
+    if len(matches) == 1 and matches[0].start() == 0 and matches[0].end() == len(s):
+        tok = matches[0].group(0)
+        return {
+            'kind': 'standalone',
+            'token': tok,
+            'style': detect_checkbox_representation(tok),
+            'checked': is_checkbox_checked(tok),
+        }
+    if len(matches) == 1 and matches[0].start() == 0 and s[matches[0].end():].lstrip():
+        tok = matches[0].group(0)
+        return {
+            'kind': 'leading',
+            'token': tok,
+            'style': detect_checkbox_representation(tok),
+            'checked': is_checkbox_checked(tok),
+            'label': s[matches[0].end():].lstrip(),
+        }
+    return {
+        'kind': 'inline',
+        'matches': [(m.start(), m.end(), m.group(0)) for m in matches],
+        'style': detect_checkbox_representation(matches[0].group(0)),
+    }
+
+
+def toggle_checkbox_in_text(
+    text: str,
+    cursor_idx: Optional[int] = None,
+    match_index: Optional[int] = None,
+    default_style: str = 'unicode',
+    preferred_checked: Optional[str] = None,
+) -> str:
+    """Toggle a targeted checkbox in text, or insert an unchecked one if none exist."""
+    src = text or ''
+    matches = list(_ANY_CB_RE.finditer(src))
+    if matches:
+        if match_index is not None and 0 <= match_index < len(matches):
+            target = matches[match_index]
+        elif cursor_idx is not None:
+            target = min(matches, key=lambda m: max(0, m.start() - cursor_idx, cursor_idx - m.end()))
+        else:
+            target = matches[0]
+        new_tok = toggle_checkbox_token(target.group(0), preferred_checked=preferred_checked)
+        return src[:target.start()] + new_tok + src[target.end():]
+    tok = '\u2610' if default_style != 'ascii' else '[ ]'
+    return tok if not src.strip() else f"{tok} {src.lstrip()}"
+
+
 class VisualTableWidget(tk.Frame):
     """
     Interactive, styled MS Word-like grid widget embedded into the document canvas.
@@ -2976,6 +3132,12 @@ class VisualTableWidget(tk.Frame):
         self.table_cell_pad_y = ts['cell_pad_y']
         self.table_header_bold = ts['header_bold']
         self.config(bg=self.tbl_border)
+
+        self._cell_checked_prefs: Dict[Tuple[int, int], str] = {}
+        self._force_text_edit_cells: set = set()
+        self._cell_var_map: Dict[Tuple[int, int], tk.StringVar] = {}
+        self._cell_checkbox_btns: Dict[Tuple[int, int], tk.Button] = {}
+        self._table_cb_style: str = 'unicode'
 
         self._build_table_ui()
 
@@ -3016,6 +3178,7 @@ class VisualTableWidget(tk.Frame):
 
         self.headers = non_sep_rows[0]
         self.data_rows = non_sep_rows[1:] if len(non_sep_rows) > 1 else []
+        self._table_cb_style = detect_table_checkbox_representation(self.headers, self.data_rows)
 
         # Action strip atop the table
         self.top_strip = tk.Frame(self, bg=self.header_bg)
@@ -3056,16 +3219,20 @@ class VisualTableWidget(tk.Frame):
 
         col_weights = []
         for c in range(num_cols):
-            w = len(self.headers[c]) if c < len(self.headers) else 3
-            for r in self.data_rows:
-                if c < len(r):
-                    w = max(w, len(r[c]))
-            col_weights.append(max(4, min(28, w)))
+            h_len = len(self.headers[c].strip()) if c < len(self.headers) else 0
+            data_lens = [len(r[c].strip()) for r in self.data_rows if c < len(r) and r[c].strip()]
+            if not data_lens and h_len == 0:
+                col_weights.append(14)
+            elif not data_lens:
+                col_weights.append(max(12, min(28, h_len)))
+            else:
+                col_weights.append(max(4, min(28, max([h_len] + data_lens))))
 
         for col_idx, weight in enumerate(col_weights):
             self.table_body.grid_columnconfigure(col_idx, weight=weight)
 
         justify_map = {'left': tk.LEFT, 'center': tk.CENTER, 'right': tk.RIGHT}
+        cb_checked_fg = "#34d399" if self.is_dark else "#047857"
 
         def _clean_for_display(val: str) -> str:
             v = val.strip().replace(r'\|', '|')
@@ -3077,7 +3244,8 @@ class VisualTableWidget(tk.Frame):
         self.cell_entries = []
         self._cell_vars = []
         self._cell_orig_display = {}
-        cell_var_map = {}
+        self._cell_var_map = {}
+        self._cell_checkbox_btns = {}
 
         if self.table_border_style == 'horizontal':
             hdr_padx, hdr_pady = 0, (1, 2)
@@ -3089,25 +3257,142 @@ class VisualTableWidget(tk.Frame):
             hdr_padx, hdr_pady = 1, 1
             dat_padx, dat_pady = 1, 1
 
+        def _cb_font(base_font, checked: bool):
+            if checked:
+                if len(base_font) >= 3 and "bold" in str(base_font[2]):
+                    return base_font
+                return (base_font[0], base_font[1], "bold")
+            return base_font
+
+        def _build_cell_widget(r, c, raw_cell, bg_color, base_fg, base_font, padx, pady):
+            disp_val = _clean_for_display(raw_cell)
+            self._cell_orig_display[(r, c)] = disp_val
+            cb_info = None if (r, c) in self._force_text_edit_cells else parse_cell_checkbox_layout(disp_val)
+
+            if cb_info and cb_info['kind'] == 'standalone':
+                is_chk = cb_info['checked']
+                if is_chk:
+                    self._cell_checked_prefs[(r, c)] = cb_info['token']
+                cell_var = tk.StringVar(value=cb_info['token'])
+                self._cell_vars.append((r, c, cell_var))
+                self._cell_var_map[(r, c)] = cell_var
+                chk_fg = cb_checked_fg if is_chk else base_fg
+                btn = tk.Button(
+                    self.table_body, text=cb_info['token'],
+                    font=_cb_font(base_font, is_chk), fg=chk_fg, activeforeground=chk_fg,
+                    bg=bg_color, activebackground=bg_color,
+                    takefocus=1, relief=tk.FLAT, bd=0,
+                    highlightthickness=1, highlightbackground=bg_color,
+                    highlightcolor=self.tbl_border, cursor="hand2"
+                )
+
+                def _toggle_standalone():
+                    new_tok = toggle_checkbox_token(
+                        cell_var.get(),
+                        preferred_checked=self._cell_checked_prefs.get((r, c))
+                    )
+                    now_chk = is_checkbox_checked(new_tok)
+                    if now_chk:
+                        self._cell_checked_prefs[(r, c)] = new_tok
+                    cell_var.set(new_tok)
+                    fg_now = cb_checked_fg if now_chk else base_fg
+                    btn.config(
+                        text=new_tok, fg=fg_now, activeforeground=fg_now,
+                        font=_cb_font(base_font, now_chk)
+                    )
+                    self._on_cell_commit(r, c, new_tok)
+
+                btn.config(command=_toggle_standalone)
+                btn.bind("<space>", lambda e: (_toggle_standalone(), "break")[1])
+                btn.bind("<Button-3>", lambda e, rr=r, cc=c: self._show_context_menu(e, rr, cc))
+                btn.grid(row=r, column=c, sticky="nsew", padx=padx, pady=pady, ipady=self.table_cell_pad_y)
+                self._cell_checkbox_btns[(r, c)] = btn
+                return btn
+
+            if cb_info and cb_info['kind'] == 'leading':
+                is_chk = cb_info['checked']
+                if is_chk:
+                    self._cell_checked_prefs[(r, c)] = cb_info['token']
+                full_var = tk.StringVar(value=disp_val)
+                self._cell_vars.append((r, c, full_var))
+                self._cell_var_map[(r, c)] = full_var
+                cb_state = {'token': cb_info['token']}
+                label_var = tk.StringVar(value=cb_info['label'])
+
+                cell_frame = tk.Frame(self.table_body, bg=bg_color)
+                cell_frame.grid(row=r, column=c, sticky="nsew", padx=padx, pady=pady)
+
+                chk_fg = cb_checked_fg if is_chk else base_fg
+                cb_btn = tk.Button(
+                    cell_frame, text=cb_state['token'],
+                    font=_cb_font(base_font, is_chk), fg=chk_fg, activeforeground=chk_fg,
+                    bg=bg_color, activebackground=bg_color,
+                    takefocus=0, relief=tk.FLAT, bd=0, padx=3, pady=0, cursor="hand2"
+                )
+                cb_btn.pack(side=tk.LEFT, fill=tk.Y)
+
+                entry = tk.Entry(
+                    cell_frame, textvariable=label_var, font=base_font,
+                    bg=bg_color, fg=base_fg, insertbackground=base_fg,
+                    relief=tk.FLAT, bd=0,
+                    justify=justify_map.get(self.col_alignments[c], tk.LEFT),
+                    width=max(4, col_weights[c])
+                )
+                entry.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, ipady=self.table_cell_pad_y)
+
+                def _sync_full_var(*_args):
+                    lbl = label_var.get().strip()
+                    full_var.set(f"{cb_state['token']} {lbl}" if lbl else cb_state['token'])
+
+                label_var.trace_add('write', _sync_full_var)
+
+                def _toggle_leading():
+                    new_tok = toggle_checkbox_token(
+                        cb_state['token'],
+                        preferred_checked=self._cell_checked_prefs.get((r, c))
+                    )
+                    cb_state['token'] = new_tok
+                    now_chk = is_checkbox_checked(new_tok)
+                    if now_chk:
+                        self._cell_checked_prefs[(r, c)] = new_tok
+                    fg_now = cb_checked_fg if now_chk else base_fg
+                    cb_btn.config(
+                        text=new_tok, fg=fg_now, activeforeground=fg_now,
+                        font=_cb_font(base_font, now_chk)
+                    )
+                    _sync_full_var()
+                    self._on_cell_commit(r, c, full_var.get())
+
+                cb_btn.config(command=_toggle_leading)
+                entry.bind("<FocusOut>", lambda e, rr=r, cc=c, v=full_var: self._on_cell_commit(rr, cc, v.get()))
+                entry.bind("<Control-space>", lambda e, b=cb_btn: (b.invoke(), "break")[1])
+                for w_ctx in (cell_frame, cb_btn, entry):
+                    w_ctx.bind("<Button-3>", lambda e, rr=r, cc=c: self._show_context_menu(e, rr, cc))
+                self._cell_checkbox_btns[(r, c)] = cb_btn
+                return entry
+
+            cell_var = tk.StringVar(value=disp_val)
+            self._cell_vars.append((r, c, cell_var))
+            self._cell_var_map[(r, c)] = cell_var
+            entry = tk.Entry(
+                self.table_body, textvariable=cell_var, font=base_font,
+                bg=bg_color, fg=base_fg, insertbackground=base_fg,
+                relief=tk.FLAT, bd=0,
+                justify=justify_map.get(self.col_alignments[c], tk.LEFT),
+                width=max(4, min(28, col_weights[c]))
+            )
+            entry.grid(row=r, column=c, sticky="nsew", padx=padx, pady=pady, ipady=self.table_cell_pad_y)
+            entry.bind("<FocusOut>", lambda e, rr=r, cc=c, v=cell_var: self._on_cell_commit(rr, cc, v.get()))
+            entry.bind("<Control-space>", lambda e, rr=r, cc=c: (self.toggle_cell_checkbox(rr, cc), "break")[1])
+            entry.bind("<Button-3>", lambda e, rr=r, cc=c: self._show_context_menu(e, rr, cc))
+            return entry
+
         # Header row
         header_row_entries = []
         for col_idx, h in enumerate(self.headers):
-            disp_val = _clean_for_display(h)
-            self._cell_orig_display[(0, col_idx)] = disp_val
-            h_var = tk.StringVar(value=disp_val)
-            self._cell_vars.append((0, col_idx, h_var))
-            cell_var_map[(0, col_idx)] = h_var
-            entry = tk.Entry(
-                self.table_body, textvariable=h_var, font=head_font,
-                bg=self.header_bg, fg=self.header_fg, insertbackground=self.header_fg,
-                relief=tk.FLAT, bd=0,
-                justify=justify_map.get(self.col_alignments[col_idx], tk.LEFT),
-                width=max(4, min(28, col_weights[col_idx]))
+            header_row_entries.append(
+                _build_cell_widget(0, col_idx, h, self.header_bg, self.header_fg, head_font, hdr_padx, hdr_pady)
             )
-            entry.grid(row=0, column=col_idx, sticky="nsew", padx=hdr_padx, pady=hdr_pady, ipady=self.table_cell_pad_y)
-            entry.bind("<FocusOut>", lambda e, c=col_idx, v=h_var: self._on_cell_commit(0, c, v.get()))
-            entry.bind("<Button-3>", lambda e, c=col_idx: self._show_context_menu(e, 0, c))
-            header_row_entries.append(entry)
         self.cell_entries.append(header_row_entries)
 
         # Data rows
@@ -3117,22 +3402,9 @@ class VisualTableWidget(tk.Frame):
             c_bg = self.row_alt_bg if (self.table_striped and row_idx % 2 == 1) else self.row_bg
             row_entries = []
             for col_idx, cell in enumerate(row):
-                disp_val = _clean_for_display(cell)
-                self._cell_orig_display[(row_idx + 1, col_idx)] = disp_val
-                cell_var = tk.StringVar(value=disp_val)
-                self._cell_vars.append((row_idx + 1, col_idx, cell_var))
-                cell_var_map[(row_idx + 1, col_idx)] = cell_var
-                entry = tk.Entry(
-                    self.table_body, textvariable=cell_var, font=cell_font,
-                    bg=c_bg, fg=self.cell_fg, insertbackground=self.cell_fg,
-                    relief=tk.FLAT, bd=0,
-                    justify=justify_map.get(self.col_alignments[col_idx], tk.LEFT),
-                    width=max(4, min(28, col_weights[col_idx]))
+                row_entries.append(
+                    _build_cell_widget(row_idx + 1, col_idx, cell, c_bg, self.cell_fg, cell_font, dat_padx, dat_pady)
                 )
-                entry.grid(row=row_idx + 1, column=col_idx, sticky="nsew", padx=dat_padx, pady=dat_pady, ipady=self.table_cell_pad_y)
-                entry.bind("<FocusOut>", lambda e, r=row_idx + 1, c=col_idx, v=cell_var: self._on_cell_commit(r, c, v.get()))
-                entry.bind("<Button-3>", lambda e, r=row_idx + 1, c=col_idx: self._show_context_menu(e, r, c))
-                row_entries.append(entry)
             self.cell_entries.append(row_entries)
 
         total_r = len(self.cell_entries)
@@ -3147,9 +3419,10 @@ class VisualTableWidget(tk.Frame):
                         if 0 <= tr < len(self.cell_entries) and 0 <= tc < len(self.cell_entries[tr]):
                             e = self.cell_entries[tr][tc]
                             e.focus_set()
-                            e.icursor(tk.END)
-                            if select_all:
-                                e.selection_range(0, tk.END)
+                            if isinstance(e, tk.Entry):
+                                e.icursor(tk.END)
+                                if select_all:
+                                    e.selection_range(0, tk.END)
 
                     def _nav_tab(e):
                         if curr_c + 1 < num_cols:
@@ -3221,7 +3494,7 @@ class VisualTableWidget(tk.Frame):
                     ent.bind("<Control-Up>", _nav_ctrl_up)
                     ent.bind("<Control-Down>", _nav_ctrl_down)
 
-                _make_nav(r, c, cell_var_map[(r, c)])
+                _make_nav(r, c, self._cell_var_map[(r, c)])
 
         _bind_scroll_passthrough(self, self.master)
 
@@ -3349,8 +3622,101 @@ class VisualTableWidget(tk.Frame):
         self.clipboard_clear()
         self.clipboard_append(tsv)
 
+    def sanitize_table(self):
+        """Flush edits, re-align/pad canonical Markdown table lines, and rebuild UI."""
+        self._flush_all_cells()
+        self._sync()
+        self._build_table_ui()
+
+    def edit_cell_as_text(self, r, c):
+        """Force a cell into raw text Entry mode for direct editing."""
+        self._force_text_edit_cells.add((r, c))
+        self._flush_all_cells()
+        self._build_table_ui()
+        if 0 <= r < len(self.cell_entries) and 0 <= c < len(self.cell_entries[r]):
+            w = self.cell_entries[r][c]
+            w.focus_set()
+            if isinstance(w, tk.Entry):
+                w.icursor(tk.END)
+
+    def toggle_cell_checkbox(self, r, c, match_index: Optional[int] = None):
+        """Toggle a checkbox in cell (r, c), or insert one if none are present."""
+        if match_index is None and (r, c) in self._cell_checkbox_btns:
+            self._cell_checkbox_btns[(r, c)].invoke()
+            return
+        cell_var = self._cell_var_map.get((r, c))
+        if cell_var is None:
+            return
+        w = self.cell_entries[r][c] if (0 <= r < len(self.cell_entries) and 0 <= c < len(self.cell_entries[r])) else None
+        cursor_idx = None
+        if isinstance(w, tk.Entry) and match_index is None:
+            try:
+                cursor_idx = w.index(tk.INSERT)
+            except tk.TclError:
+                cursor_idx = None
+        old_val = cell_var.get()
+        old_matches = list(_ANY_CB_RE.finditer(old_val))
+        new_val = toggle_checkbox_in_text(
+            old_val,
+            cursor_idx=cursor_idx,
+            match_index=match_index,
+            default_style=self._table_cb_style,
+            preferred_checked=self._cell_checked_prefs.get((r, c)),
+        )
+        if old_matches:
+            if match_index is not None and 0 <= match_index < len(old_matches):
+                t_idx = match_index
+            elif cursor_idx is not None:
+                t_idx = min(
+                    range(len(old_matches)),
+                    key=lambda i: max(0, old_matches[i].start() - cursor_idx, cursor_idx - old_matches[i].end()),
+                )
+            else:
+                t_idx = 0
+            new_matches = list(_ANY_CB_RE.finditer(new_val))
+            if t_idx < len(new_matches):
+                toggled_tok = new_matches[t_idx].group(0)
+                if is_checkbox_checked(toggled_tok):
+                    self._cell_checked_prefs[(r, c)] = toggled_tok
+        cell_var.set(new_val)
+        self._on_cell_commit(r, c, new_val)
+        if (r, c) not in self._force_text_edit_cells and parse_cell_checkbox_layout(new_val)['kind'] in ('standalone', 'leading'):
+            self._build_table_ui()
+            if 0 <= r < len(self.cell_entries) and 0 <= c < len(self.cell_entries[r]):
+                nw = self.cell_entries[r][c]
+                nw.focus_set()
+                if isinstance(nw, tk.Entry):
+                    nw.icursor(tk.END)
+
     def _show_context_menu(self, event, r, c):
         menu = tk.Menu(self, tearoff=0)
+        cur_var = self._cell_var_map.get((r, c))
+        cur_val = cur_var.get() if cur_var is not None else ''
+        cb_info = parse_cell_checkbox_layout(cur_val)
+        cb_kind = cb_info.get('kind')
+        if cb_kind == 'standalone':
+            menu.add_command(label="Toggle Checkbox", command=lambda: self.toggle_cell_checkbox(r, c))
+            menu.add_command(label="Edit Cell as Text", command=lambda: self.edit_cell_as_text(r, c))
+            menu.add_separator()
+        elif cb_kind == 'leading':
+            menu.add_command(label="Toggle Checkbox (Ctrl+Space)", command=lambda: self.toggle_cell_checkbox(r, c))
+            menu.add_separator()
+        elif cb_kind == 'inline':
+            matches = cb_info.get('matches', [])
+            if len(matches) <= 1:
+                menu.add_command(label="Toggle Checkbox (Ctrl+Space)", command=lambda: self.toggle_cell_checkbox(r, c))
+            else:
+                for i, (_, _, tok) in enumerate(matches):
+                    menu.add_command(
+                        label=f"Toggle Checkbox {i + 1} ({tok})",
+                        command=lambda idx=i: self.toggle_cell_checkbox(r, c, match_index=idx)
+                    )
+            menu.add_separator()
+        else:
+            ins_tok = '\u2610' if self._table_cb_style == 'unicode' else '[ ]'
+            menu.add_command(label=f"Insert Checkbox ({ins_tok})", command=lambda: self.toggle_cell_checkbox(r, c))
+            menu.add_separator()
+
         menu.add_command(label="Insert Row Above", command=lambda: self.insert_row(max(0, r - 1)))
         menu.add_command(label="Insert Row Below", command=lambda: self.insert_row(r))
         menu.add_separator()
@@ -3366,6 +3732,7 @@ class VisualTableWidget(tk.Frame):
         menu.add_command(label="Align Column Center", command=lambda: self.set_column_alignment(c, 'center'))
         menu.add_command(label="Align Column Right", command=lambda: self.set_column_alignment(c, 'right'))
         menu.add_separator()
+        menu.add_command(label="Sanitize / Pad Table", command=self.sanitize_table)
         menu.add_command(label="Copy Table as TSV (Excel)", command=self.copy_table_tsv)
         menu.tk_popup(event.x_root, event.y_root)
 
@@ -5976,7 +6343,7 @@ class DocumentTab(ttk.Frame):
                 mf = _FENCE_OPEN_RE.match(line)
                 if mf:
                     if in_tbl:
-                        if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+                        if any(_is_md_table_sep_row(_split_md_table_row(tl)) for tl in cur_tbl):
                             candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl), cur_orientation))
                         in_tbl = False
                         cur_tbl = []
@@ -5989,7 +6356,7 @@ class DocumentTab(ttk.Frame):
 
             if lineno == 1 and _DOC_LAYOUT_RE.match(line):
                 if in_tbl:
-                    if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+                    if any(_is_md_table_sep_row(_split_md_table_row(tl)) for tl in cur_tbl):
                         candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl), cur_orientation))
                     in_tbl = False
                     cur_tbl = []
@@ -5999,7 +6366,7 @@ class DocumentTab(ttk.Frame):
             pb = parse_pagebreak_directive(line)
             if pb is not None:
                 if in_tbl:
-                    if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+                    if any(_is_md_table_sep_row(_split_md_table_row(tl)) for tl in cur_tbl):
                         candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl), cur_orientation))
                     in_tbl = False
                     cur_tbl = []
@@ -6019,7 +6386,7 @@ class DocumentTab(ttk.Frame):
                     cur_tbl.append(line)
             else:
                 if in_tbl:
-                    if any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+                    if any(_is_md_table_sep_row(_split_md_table_row(tl)) for tl in cur_tbl):
                         candidate_blocks.append(('table', tbl_start, lineno - 1, tuple(cur_tbl), cur_orientation))
                     in_tbl = False
                     cur_tbl = []
@@ -6043,7 +6410,7 @@ class DocumentTab(ttk.Frame):
                     if m_html and not m_html.group(2).startswith('data:'):
                         candidate_blocks.append(('image', lineno, m_html.group(1), 'html', m_html.group(1), m_html.group(2), '', cur_orientation))
 
-        if in_tbl and any(re.match(r'^\|(\s*:?-+:?\s*\|)+$', tl.strip()) for tl in cur_tbl):
+        if in_tbl and any(_is_md_table_sep_row(_split_md_table_row(tl)) for tl in cur_tbl):
             candidate_blocks.append(('table', tbl_start, len(lines), tuple(cur_tbl), cur_orientation))
 
         tbl_style_sig = tuple(sorted(_resolve_table_style(self.theme, dark).items()))
@@ -12405,7 +12772,7 @@ class MarkdownNotepad(tk.Tk):
                     if TEXT_CLEANER_AVAILABLE:
                         content = clean_document(raw_content)
                     else:
-                        content = raw_content
+                        content = _sanitize_markdown_tables_fallback(raw_content)
 
                 conv_queue.put(('success', content, extracted, output_dir if extract_images else None, filepath))
             except Exception as e:

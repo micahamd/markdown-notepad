@@ -26,6 +26,7 @@ class TextCleanerOptions:
         normalize_whitespace: bool = True,
         preserve_code_blocks: bool = True,
         preserve_tables: bool = True,
+        sanitize_tables: bool = True,
         preserve_lists: bool = True,
         preserve_blockquotes: bool = True,
     ):
@@ -37,6 +38,7 @@ class TextCleanerOptions:
         self.normalize_whitespace = normalize_whitespace
         self.preserve_code_blocks = preserve_code_blocks
         self.preserve_tables = preserve_tables
+        self.sanitize_tables = sanitize_tables
         self.preserve_lists = preserve_lists
         self.preserve_blockquotes = preserve_blockquotes
 
@@ -141,6 +143,9 @@ class TextCleaner:
         # Step 5: Statistical & structural paragraph reflow
         if options.reflow_paragraphs:
             text = cls._reflow_paragraphs(text, options)
+
+        if options.preserve_tables and options.sanitize_tables:
+            text = sanitize_markdown_tables(text)
 
         # Step 6: Final whitespace cleanup
         if options.normalize_whitespace:
@@ -509,6 +514,160 @@ class TextCleaner:
         if not out_lines:
             return ''
         return '\n'.join(out_lines) + '\n'
+
+
+def _split_md_table_row_tc(row_str: str) -> List[str]:
+    """Split a Markdown pipe-table row into stripped cell strings."""
+    s = row_str.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|') and not s.endswith(r'\|'):
+        s = s[:-1]
+    return [c.strip() for c in re.split(r'(?<!\\)\|', s)]
+
+
+def _is_md_table_sep_row_tc(cells: List[str]) -> bool:
+    """Return True if parsed cells form a valid Markdown table separator row."""
+    trimmed = list(cells)
+    while trimmed and not trimmed[-1].strip():
+        trimmed.pop()
+    return bool(trimmed) and all(bool(re.match(r'^:?-+:?$', c.strip())) for c in trimmed)
+
+
+def _has_unescaped_pipe(line: str) -> bool:
+    """Return True if line contains at least one unescaped pipe character."""
+    return bool(re.search(r'(?<!\\)\|', line))
+
+
+def _format_table_block(block_lines: List[str], min_col_width: int = 3) -> List[str]:
+    """Normalize column counts, alignments, and padding for a validated table block."""
+    min_w = max(1, int(min_col_width))
+    parsed_rows = [_split_md_table_row_tc(line) for line in block_lines]
+    num_cols = max(len(r) for r in parsed_rows)
+    for row in parsed_rows:
+        if len(row) < num_cols:
+            row.extend([''] * (num_cols - len(row)))
+
+    alignments: List[str] = []
+    has_leading_colon: List[bool] = []
+    for c in range(num_cols):
+        c_str = parsed_rows[1][c].strip()
+        has_leading_colon.append(c_str.startswith(':'))
+        if c_str.startswith(':') and c_str.endswith(':'):
+            alignments.append('center')
+        elif c_str.endswith(':'):
+            alignments.append('right')
+        else:
+            alignments.append('left')
+
+    col_widths = [
+        max(
+            min_w,
+            max(
+                (len(row[c]) for r_idx, row in enumerate(parsed_rows) if r_idx != 1),
+                default=min_w,
+            ),
+        )
+        for c in range(num_cols)
+    ]
+
+    formatted: List[str] = []
+    for r_idx, row in enumerate(parsed_rows):
+        cells_out: List[str] = []
+        if r_idx == 1:
+            for c in range(num_cols):
+                w = max(min_w, col_widths[c])
+                align = alignments[c]
+                if align == 'center':
+                    cells_out.append(':' + '-' * max(1, w - 2) + ':')
+                elif align == 'right':
+                    cells_out.append('-' * max(1, w - 1) + ':')
+                elif has_leading_colon[c]:
+                    cells_out.append(':' + '-' * max(1, w - 1))
+                else:
+                    cells_out.append('-' * w)
+        else:
+            for c in range(num_cols):
+                w = col_widths[c]
+                val = row[c]
+                align = alignments[c]
+                if align == 'center':
+                    cells_out.append(val.center(w))
+                elif align == 'right':
+                    cells_out.append(val.rjust(w))
+                else:
+                    cells_out.append(val.ljust(w))
+        formatted.append('| ' + ' | '.join(cells_out) + ' |')
+    return formatted
+
+
+def sanitize_markdown_tables(text: str, min_col_width: int = 3) -> str:
+    """Normalize Markdown pipe tables outside fenced code blocks."""
+    if not text:
+        return ''
+
+    trailing_newline = text.endswith('\n')
+    lines = text.splitlines()
+    n = len(lines)
+    out_lines: List[str] = []
+    active_fence: Optional[Tuple[str, int]] = None
+    i = 0
+
+    while i < n:
+        line = lines[i]
+        is_fence, next_fence = TextCleaner._update_fence_state(line, active_fence)
+        in_code = is_fence or (active_fence is not None)
+        active_fence = next_fence
+
+        if in_code:
+            out_lines.append(line)
+            i += 1
+            continue
+
+        starts_table_row = bool(TextCleaner.RE_TABLE_ROW.match(line))
+        starts_pipe_pair = (
+            _has_unescaped_pipe(line)
+            and i + 1 < n
+            and _has_unescaped_pipe(lines[i + 1])
+            and _is_md_table_sep_row_tc(_split_md_table_row_tc(lines[i + 1]))
+        )
+
+        if starts_table_row or starts_pipe_pair:
+            single_cell_start = starts_table_row and len(_split_md_table_row_tc(line)) == 1
+            block = [line]
+            j = i + 1
+            while j < n:
+                nxt = lines[j]
+                if not nxt.strip():
+                    break
+                if (
+                    TextCleaner._update_fence_state(nxt, active_fence)[0]
+                    or TextCleaner.RE_MD_HEADING.match(nxt)
+                    or re.match(r'^\s*<!--.*?-->\s*$', nxt)
+                ):
+                    break
+                if single_cell_start:
+                    if not TextCleaner.RE_TABLE_ROW.match(nxt):
+                        break
+                elif not _has_unescaped_pipe(nxt):
+                    break
+                block.append(nxt)
+                j += 1
+
+            if len(block) >= 2 and _is_md_table_sep_row_tc(_split_md_table_row_tc(block[1])):
+                out_lines.extend(_format_table_block(block, min_col_width=min_col_width))
+            else:
+                out_lines.extend(block)
+            i = j
+            continue
+
+        out_lines.append(line)
+        i += 1
+
+    result = '\n'.join(out_lines)
+    if trailing_newline:
+        result += '\n'
+    return result
 
 
 def clean_document(text: str, options: Optional[TextCleanerOptions] = None) -> str:
