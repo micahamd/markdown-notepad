@@ -56,6 +56,23 @@ try:
 except ImportError:
     PIL_AVAILABLE = False
 
+# Try to import comments_manager for comment preservation / stripping
+try:
+    from comments_manager import (
+        _DOC_COMMENTS_RE,
+        parse_document_comments,
+        strip_comment_markers,
+        prepare_docx_comment_context,
+        append_docx_comment_start,
+        append_docx_comment_end,
+        attach_unanchored_docx_comments,
+        inject_docx_comments_parts,
+    )
+    COMMENTS_EXPORT_AVAILABLE = True
+except ImportError:
+    COMMENTS_EXPORT_AVAILABLE = False
+    _DOC_COMMENTS_RE = re.compile(r'^\s*<!--\s*doc-comments\s*:\s*\{.*?\}\s*-->\s*$', re.IGNORECASE)
+
 
 def get_available_export_formats() -> Dict[str, bool]:
     """Return dict of format name -> availability"""
@@ -1049,6 +1066,8 @@ def _markdown_to_html(md_content: str, theme: Optional[Dict] = None,
         or (theme or {}).get('page_orientation')
         or 'portrait'
     )
+    if COMMENTS_EXPORT_AVAILABLE:
+        md_content = strip_comment_markers(md_content, remove_store=True)
     layout, pages = _split_markdown_pages(md_content, default_orientation=str(default_orient))
 
     eff_page_settings = dict(page_settings) if page_settings else {}
@@ -1379,6 +1398,8 @@ def export_to_docx(md_content: str, output_path: str,
     doc = DocxDocument()
 
     layout = _parse_doc_layout_header(md_content)
+    comment_threads = parse_document_comments(md_content) if COMMENTS_EXPORT_AVAILABLE else []
+    comment_ctx = prepare_docx_comment_context(comment_threads) if comment_threads else None
     eff_ps = (
         layout.get('page_size')
         or (page_settings or {}).get('page_size')
@@ -1464,6 +1485,11 @@ def export_to_docx(md_content: str, output_path: str,
             i += 1
             continue
 
+        # Document comments store directive (metadata only, skip in body)
+        if _DOC_COMMENTS_RE.match(line):
+            i += 1
+            continue
+
         # Page break directive with optional per-page orientation
         pb = _parse_pagebreak_directive(line)
         if pb is not None:
@@ -1488,11 +1514,11 @@ def export_to_docx(md_content: str, output_path: str,
                     h = doc.add_heading(level=min(len(h_m.group(1)), 9))
                     bm_counter[0] += 1
                     _add_docx_bookmark(h, _clean_bookmark_name(h_m.group(2).strip()), bm_counter[0])
-                    _add_inline_formatting(h, h_m.group(2).strip(), bm_counter)
+                    _add_inline_formatting(h, h_m.group(2).strip(), bm_counter, comment_ctx=comment_ctx)
                     _apply_docx_align(h, blk_align)
                 else:
                     p = doc.add_paragraph()
-                    _add_inline_formatting(p, inner, bm_counter)
+                    _add_inline_formatting(p, inner, bm_counter, comment_ctx=comment_ctx)
                     _apply_docx_align(p, blk_align)
             i += 1
             continue
@@ -1511,11 +1537,11 @@ def export_to_docx(md_content: str, output_path: str,
                     h = doc.add_heading(level=min(len(h_m.group(1)), 9))
                     bm_counter[0] += 1
                     _add_docx_bookmark(h, _clean_bookmark_name(h_m.group(2).strip()), bm_counter[0])
-                    _add_inline_formatting(h, h_m.group(2).strip(), bm_counter)
+                    _add_inline_formatting(h, h_m.group(2).strip(), bm_counter, comment_ctx=comment_ctx)
                     _apply_docx_align(h, active_align)
                 else:
                     p = doc.add_paragraph()
-                    _add_inline_formatting(p, trailing, bm_counter)
+                    _add_inline_formatting(p, trailing, bm_counter, comment_ctx=comment_ctx)
                     _apply_docx_align(p, active_align)
             i += 1
             continue
@@ -1564,7 +1590,7 @@ def export_to_docx(md_content: str, output_path: str,
             r_badge.bold = True
             r_badge.font.size = Pt(max(8, font_size - 1))
             if fn_body:
-                _add_inline_formatting(p, fn_body, bm_counter)
+                _add_inline_formatting(p, fn_body, bm_counter, comment_ctx=comment_ctx)
             i += 1
             continue
         
@@ -1577,7 +1603,7 @@ def export_to_docx(md_content: str, output_path: str,
             bm_counter[0] += 1
             bm_name = _clean_bookmark_name(text)
             _add_docx_bookmark(h, bm_name, bm_counter[0])
-            _add_inline_formatting(h, text, bm_counter)
+            _add_inline_formatting(h, text, bm_counter, comment_ctx=comment_ctx)
             _apply_docx_align(h, active_align)
             i += 1
             continue
@@ -1629,6 +1655,7 @@ def export_to_docx(md_content: str, output_path: str,
                 color_rgb=bq_color,
                 font_name=bq_font_fam,
                 font_size=bq_sz_val if bq_sz_val > 0 else None,
+                comment_ctx=comment_ctx,
             )
             continue
         
@@ -1637,7 +1664,7 @@ def export_to_docx(md_content: str, output_path: str,
             while i < len(lines) and re.match(r'^[\s]*[-*+]\s+', lines[i]):
                 text = re.sub(r'^[\s]*[-*+]\s+', '', lines[i])
                 p = doc.add_paragraph(style='List Bullet')
-                _add_inline_formatting(p, text, bm_counter)
+                _add_inline_formatting(p, text, bm_counter, comment_ctx=comment_ctx)
                 _apply_docx_align(p, active_align)
                 i += 1
             continue
@@ -1647,7 +1674,7 @@ def export_to_docx(md_content: str, output_path: str,
             while i < len(lines) and re.match(r'^[\s]*\d+\.\s+', lines[i]):
                 text = re.sub(r'^[\s]*\d+\.\s+', '', lines[i])
                 p = doc.add_paragraph(style='List Number')
-                _add_inline_formatting(p, text, bm_counter)
+                _add_inline_formatting(p, text, bm_counter, comment_ctx=comment_ctx)
                 _apply_docx_align(p, active_align)
                 i += 1
             continue
@@ -1658,7 +1685,7 @@ def export_to_docx(md_content: str, output_path: str,
             while i < len(lines) and '|' in lines[i]:
                 table_lines.append(lines[i])
                 i += 1
-            _add_table(doc, table_lines, bm_counter, theme=theme)
+            _add_table(doc, table_lines, bm_counter, theme=theme, comment_ctx=comment_ctx)
             continue
         
         # Standalone Markdown or HTML Image
@@ -1695,17 +1722,21 @@ def export_to_docx(md_content: str, output_path: str,
         
         if para_lines:
             p = doc.add_paragraph()
-            _add_inline_formatting(p, ' '.join(para_lines), bm_counter)
+            _add_inline_formatting(p, ' '.join(para_lines), bm_counter, comment_ctx=comment_ctx)
             _apply_docx_align(p, active_align)
     
+    if comment_ctx is not None and COMMENTS_EXPORT_AVAILABLE:
+        attach_unanchored_docx_comments(doc, comment_ctx)
     doc.save(output_path)
+    if comment_ctx is not None and COMMENTS_EXPORT_AVAILABLE and comment_ctx.get('records'):
+        inject_docx_comments_parts(output_path, comment_ctx['records'])
     return True
 
 
 def _is_special_line(line: str) -> bool:
     """Check if a line is a special markdown element"""
     stripped = line.strip()
-    if _DOC_LAYOUT_RE.match(line) or _parse_pagebreak_directive(line) is not None:
+    if _DOC_LAYOUT_RE.match(line) or _parse_pagebreak_directive(line) is not None or _DOC_COMMENTS_RE.match(line):
         return True
     if re.match(r'^\s*#{1,6}\s+', line):
         return True
@@ -1770,6 +1801,8 @@ def _add_code_block(doc, code: str, language: str = ""):
 _DOCX_INLINE_RE = re.compile(
     r'(?P<code2>``[^`\n]+``)'
     r'|(?P<code1>`[^`\n]+`)'
+    r'|(?P<cstart><!--\s*c:(?P<cstart_id>[A-Za-z0-9_-]+)\s*-->)'
+    r'|(?P<cend><!--\s*/c:(?P<cend_id>[A-Za-z0-9_-]+)\s*-->)'
     r'|(?P<anchor>\[@(?:anchor|def):\s*(?P<anchor_lbl>[^\]\n]+)\])'
     r'|(?P<ref>\[@(?!(?:anchor|def):)(?P<ref_lbl>[^\]\n]+)\])'
     r'|(?P<fn>\[\^(?P<fn_lbl>[^\]\n]+)\])'
@@ -1832,6 +1865,7 @@ def _add_inline_formatting(
     color_rgb=None,
     font_name: Optional[str] = None,
     font_size: Optional[int] = None,
+    comment_ctx: Optional[Dict[str, Any]] = None,
 ):
     """Recursively parse inline markdown/HTML formatting and add styled runs to a paragraph."""
     if not text:
@@ -1870,6 +1904,12 @@ def _add_inline_formatting(
                 font_name='Consolas',
                 font_size=9,
             )
+        elif kind == 'cstart':
+            if comment_ctx is not None and COMMENTS_EXPORT_AVAILABLE:
+                append_docx_comment_start(paragraph, match.group('cstart_id'), comment_ctx)
+        elif kind == 'cend':
+            if comment_ctx is not None and COMMENTS_EXPORT_AVAILABLE:
+                append_docx_comment_end(paragraph, match.group('cend_id'), comment_ctx)
         elif kind == 'anchor':
             anchor_raw = match.group('anchor_lbl').strip()
             bm_name = _clean_bookmark_name(anchor_raw)
@@ -1922,6 +1962,7 @@ def _add_inline_formatting(
                 color_rgb=parsed_rgb if parsed_rgb is not None else color_rgb,
                 font_name=props.get('font_family') or font_name,
                 font_size=props.get('font_size') or font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind == 'uline':
             _add_inline_formatting(
@@ -1936,6 +1977,7 @@ def _add_inline_formatting(
                 color_rgb=color_rgb,
                 font_name=font_name,
                 font_size=font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind in ('mark_html', 'mark_md'):
             body_key = 'mark_html_body' if kind == 'mark_html' else 'mark_md_body'
@@ -1951,6 +1993,7 @@ def _add_inline_formatting(
                 color_rgb=color_rgb,
                 font_name=font_name,
                 font_size=font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind == 'strike':
             _add_inline_formatting(
@@ -1965,6 +2008,7 @@ def _add_inline_formatting(
                 color_rgb=color_rgb,
                 font_name=font_name,
                 font_size=font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind in ('bi_star', 'bi_under'):
             body_key = f"{kind}_body"
@@ -1980,6 +2024,7 @@ def _add_inline_formatting(
                 color_rgb=color_rgb,
                 font_name=font_name,
                 font_size=font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind in ('b_star', 'b_under'):
             body_key = f"{kind}_body"
@@ -1995,6 +2040,7 @@ def _add_inline_formatting(
                 color_rgb=color_rgb,
                 font_name=font_name,
                 font_size=font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind in ('i_star', 'i_under'):
             body_key = f"{kind}_body"
@@ -2010,6 +2056,7 @@ def _add_inline_formatting(
                 color_rgb=color_rgb,
                 font_name=font_name,
                 font_size=font_size,
+                comment_ctx=comment_ctx,
             )
         elif kind == 'math':
             math_raw = match.group('math_body').strip()
@@ -2092,7 +2139,7 @@ def _parse_md_table_row(line: str) -> List[str]:
     return [c.strip().replace(r'\|', '|') for c in raw_cells]
 
 
-def _add_table(doc, table_lines: list, bm_counter: Optional[List[int]] = None, theme: Optional[Dict] = None):
+def _add_table(doc, table_lines: list, bm_counter: Optional[List[int]] = None, theme: Optional[Dict] = None, comment_ctx: Optional[Dict[str, Any]] = None):
     """Add a styled markdown table to the document"""
     if len(table_lines) < 2:
         return
@@ -2150,6 +2197,7 @@ def _add_table(doc, table_lines: list, bm_counter: Optional[List[int]] = None, t
             p, header, bm_counter,
             bold=hdr_bold,
             color_rgb=hdr_fg,
+            comment_ctx=comment_ctx,
         )
         # Add shading to header
         shd = cell._element.get_or_add_tcPr().makeelement(
@@ -2172,7 +2220,7 @@ def _add_table(doc, table_lines: list, bm_counter: Optional[List[int]] = None, t
             p.text = ''
             p.paragraph_format.space_before = Pt(3)
             p.paragraph_format.space_after = Pt(3)
-            _add_inline_formatting(p, cell_text, bm_counter, color_rgb=cell_fg)
+            _add_inline_formatting(p, cell_text, bm_counter, color_rgb=cell_fg, comment_ctx=comment_ctx)
             if fill_hex:
                 shd = cell._element.get_or_add_tcPr().makeelement(
                     qn('w:shd'), {

@@ -27,6 +27,7 @@ import queue
 import time
 import json
 import shutil
+import getpass
 import webbrowser
 from collections import OrderedDict
 from pathlib import Path
@@ -114,6 +115,29 @@ try:
 except ImportError:
     DIFF_PANEL_AVAILABLE = False
     print("Warning: diff_panel module not found. Diff panel disabled.")
+
+# Import comments manager
+try:
+    from comments_manager import (
+        CommentsPanel,
+        _DOC_COMMENTS_RE,
+        _INLINE_COMMENT_ANY_RE,
+        parse_document_comments,
+        serialize_document_comments_line,
+        update_document_comments_store,
+        strip_comment_markers,
+        extract_docx_comments,
+        integrate_docx_comments_into_markdown,
+        find_comment_anchor_line,
+        next_comment_id,
+        make_initials,
+        now_iso_utc,
+    )
+    COMMENTS_AVAILABLE = True
+except ImportError:
+    COMMENTS_AVAILABLE = False
+    _DOC_COMMENTS_RE = re.compile(r'^\s*<!--\s*doc-comments\s*:\s*(\{.*?\})\s*-->\s*$', re.IGNORECASE)
+    _INLINE_COMMENT_ANY_RE = re.compile(r'<!--\s*(/?)c:([A-Za-z0-9_-]+)\s*-->')
 
 # Import export manager
 try:
@@ -2106,15 +2130,19 @@ def _summarize_page_metadata(page_num: int, start_line: int, end_line: int,
         if re.search(r'!\[[^\]]*\]\([^)]+\)|<img\s+[^>]*src\s*=', line, re.IGNORECASE):
             has_image = True
 
-        if parse_pagebreak_directive(line) is None and not _DOC_LAYOUT_RE.match(line):
-            word_count += len(re.findall(r'\S+', line))
-            if not title and stripped:
-                hm = re.match(r'^#{1,6}\s+(.+)$', stripped)
+        if (parse_pagebreak_directive(line) is None
+                and not _DOC_LAYOUT_RE.match(line)
+                and not _DOC_COMMENTS_RE.match(line)):
+            clean_for_wc = _INLINE_COMMENT_ANY_RE.sub('', line)
+            word_count += len(re.findall(r'\S+', clean_for_wc))
+            stripped_clean = _INLINE_COMMENT_ANY_RE.sub('', stripped).strip()
+            if not title and stripped_clean:
+                hm = re.match(r'^#{1,6}\s+(.+)$', stripped_clean)
                 if hm:
                     clean_t = re.sub(r'[*_`~]+', '', hm.group(1)).strip()
                     title = clean_t[:48]
-                elif stripped not in ('---', '***', '___') and not stripped.startswith('<div'):
-                    clean_t = re.sub(r'[*_`~]+', '', stripped).strip()
+                elif stripped_clean not in ('---', '***', '___') and not stripped_clean.startswith('<div'):
+                    clean_t = re.sub(r'[*_`~]+', '', stripped_clean).strip()
                     if clean_t:
                         title = (clean_t[:45] + '…') if len(clean_t) > 48 else clean_t
 
@@ -6833,6 +6861,8 @@ class DocumentTab(ttk.Frame):
         math_font = "Cambria Math" if os.name == "nt" else font_family
         editor.tag_configure('syn_math', foreground='#5eead4' if dark else '#0f766e', background=code_bg, font=(math_font, px(sz), 'italic'))
         editor.tag_configure('syn_flash', background=hl_bg, foreground=hl_fg)
+        editor.tag_configure('syn_comment', background='#422006' if dark else '#fef3c7', underline=True)
+        editor.tag_configure('syn_comment_resolved', background='#1e293b' if dark else '#f1f5f9')
 
         self._style_tags_configured = set()
         # Raise active font color/style tags above inline/heading/blockquote tags, and keep sel on top
@@ -6861,6 +6891,7 @@ class DocumentTab(ttk.Frame):
             'syn_footnote', 'syn_math', 'syn_flash', 'syn_blockquote',
             'syn_list_marker', 'syn_hr', 'syn_delimiter', 'syn_fmt_elide',
             'syn_align_left', 'syn_align_center', 'syn_align_right', 'syn_align_tag',
+            'syn_comment', 'syn_comment_resolved',
         ]
         tags_to_clear.extend(list(getattr(self, '_color_tags', ())))
         tags_to_clear.extend(list(getattr(self, '_style_tags', ())))
@@ -6898,6 +6929,11 @@ class DocumentTab(ttk.Frame):
         has_line2 = int(editor.index('end-1c').split('.')[0]) > 1
         fence_state = None
         active_align = None
+        _comment_resolved_map = (
+            {t['id']: bool(t.get('resolved')) for t in parse_document_comments(content)}
+            if COMMENTS_AVAILABLE else {}
+        )
+        active_comments: Dict[str, bool] = {}
 
         for lineno, line in enumerate(lines, start=1):
             line_start = f'{lineno}.0'
@@ -6918,6 +6954,10 @@ class DocumentTab(ttk.Frame):
             if _DOC_LAYOUT_RE.match(line):
                 elide_end = '2.0' if (lineno == 1 and has_line2) else line_end
                 editor.tag_add('syn_fmt_elide', line_start, elide_end)
+                continue
+
+            if _DOC_COMMENTS_RE.match(line):
+                editor.tag_add('syn_fmt_elide' if is_visual else 'syn_delimiter', line_start, line_end)
                 continue
 
             if parse_pagebreak_directive(line) is not None:
@@ -7150,6 +7190,27 @@ class DocumentTab(ttk.Frame):
                 editor.tag_add('syn_fmt_elide', f'{lineno}.{col_off + m.start(1)}', f'{lineno}.{col_off + m.end(1)}')
                 editor.tag_add('syn_link', f'{lineno}.{col_off + m.start(2)}', f'{lineno}.{col_off + m.end(2)}')
                 editor.tag_add('syn_fmt_elide', f'{lineno}.{col_off + m.start(3)}', f'{lineno}.{col_off + m.end()}')
+
+            c_matches = [
+                m for m in _INLINE_COMMENT_ANY_RE.finditer(scan_line)
+                if not _overlaps(m.start(), m.end(), code_spans)
+            ]
+            if c_matches or active_comments:
+                c_tag_marker = 'syn_fmt_elide' if is_visual else 'syn_delimiter'
+                pos = 0
+                for m in c_matches:
+                    if m.start() > pos and active_comments:
+                        c_tag = 'syn_comment' if any(not res for res in active_comments.values()) else 'syn_comment_resolved'
+                        editor.tag_add(c_tag, f'{lineno}.{col_off + pos}', f'{lineno}.{col_off + m.start()}')
+                    editor.tag_add(c_tag_marker, f'{lineno}.{col_off + m.start()}', f'{lineno}.{col_off + m.end()}')
+                    if m.group(1):
+                        active_comments.pop(m.group(2), None)
+                    else:
+                        active_comments[m.group(2)] = _comment_resolved_map.get(m.group(2), False)
+                    pos = m.end()
+                if pos < len(scan_line) and active_comments:
+                    c_tag = 'syn_comment' if any(not res for res in active_comments.values()) else 'syn_comment_resolved'
+                    editor.tag_add(c_tag, f'{lineno}.{col_off + pos}', f'{lineno}.{col_off + len(scan_line)}')
 
         editor.tag_raise('sel')
 
@@ -9426,6 +9487,25 @@ class MarkdownNotepad(tk.Tk):
         self.page_nav_visible = False
         # page_nav_panel is NOT added to outer_paned until first toggle
 
+        if COMMENTS_AVAILABLE:
+            self.comments_panel = CommentsPanel(
+                self.outer_paned,
+                on_jump_to_comment=self._jump_to_comment,
+                on_add_comment=self.add_comment_to_selection,
+                on_reply_comment=self._on_reply_comment,
+                on_toggle_resolve=self._on_toggle_resolve_comment,
+                on_delete_thread=self._on_delete_comment_thread,
+                on_delete_reply=self._on_delete_comment_reply,
+                get_author_name=self._get_comment_author,
+                set_author_name=self._set_comment_author,
+                width=270,
+            )
+            self.comments_panel.apply_theme(self.theme)
+        else:
+            self.comments_panel = None
+        self.comments_visible = False
+        # comments_panel is NOT added to outer_paned until first toggle
+
         # Inner paned: editor | AI sidebar (unchanged)
         self.main_paned = ttk.PanedWindow(self.outer_paned, orient=tk.HORIZONTAL)
         self.outer_paned.add(self.main_paned, weight=1)
@@ -9665,6 +9745,9 @@ class MarkdownNotepad(tk.Tk):
         view_menu.add_command(label='Page Preview Navigator',
                               command=self._toggle_page_nav_panel,
                               accelerator='Ctrl+Shift+G')
+        view_menu.add_command(label='Comments Panel',
+                              command=self._toggle_comments_panel,
+                              accelerator='Ctrl+Alt+C')
         view_menu.add_separator()
         view_menu.add_checkbutton(
             label='Live Re-render in Visual Mode',
@@ -9758,6 +9841,7 @@ class MarkdownNotepad(tk.Tk):
         format_menu.add_command(label="Link", command=lambda: self._insert_format("[", "](url)"), accelerator="Ctrl+K")
         format_menu.add_command(label="Insert Reference / Anchor [@...]", command=lambda: self._insert_format("[@", "]"), accelerator="Ctrl+Shift+M")
         format_menu.add_command(label="Insert Footnote", command=self.insert_footnote, accelerator="Ctrl+Shift+F")
+        format_menu.add_command(label="Add Comment...", command=self.add_comment_to_selection, accelerator="Ctrl+Alt+M")
         format_menu.add_command(label="Math & Symbols...", command=self.open_math_symbol_picker, accelerator="Ctrl+Shift+Y")
         format_menu.add_separator()
         format_menu.add_command(label="Insert Image...", command=self.insert_image, accelerator="Ctrl+Shift+I")
@@ -9876,6 +9960,10 @@ class MarkdownNotepad(tk.Tk):
         self.page_nav_btn = ttk.Button(top, text="\u25e7 Pages", command=self._toggle_page_nav_panel, style="Toolbar.TButton")
         self.page_nav_btn.pack(side=tk.LEFT, padx=1)
         ToolTip(self.page_nav_btn, "Toggle the Page Preview Navigator sidebar (Ctrl+Shift+G) to preview, jump, and re-orient pages.")
+
+        self.comments_btn = ttk.Button(top, text="💬 Comments", command=self._toggle_comments_panel, style="Toolbar.TButton")
+        self.comments_btn.pack(side=tk.LEFT, padx=1)
+        ToolTip(self.comments_btn, "Toggle the Comments sidebar (Ctrl+Alt+C) to view, add, reply to, and resolve document comments.")
 
         # Right-aligned controls in Deck 1
         self.ai_sidebar_btn = ttk.Button(top, text="\U0001f4ac AI Chat", command=self._toggle_ai_sidebar, style="Toolbar.TButton")
@@ -10267,6 +10355,12 @@ class MarkdownNotepad(tk.Tk):
         # Dictation toggle shortcut
         self.bind("<Control-Alt-d>", lambda e: (self.toggle_dictation_read(), "break")[1])
         self.bind("<Control-Alt-D>", lambda e: (self.toggle_dictation_read(), "break")[1])
+
+        # Comments shortcuts (Ctrl+Alt+C to toggle panel, Ctrl+Alt+M to add comment)
+        self.bind("<Control-Alt-c>", lambda e: (self._toggle_comments_panel(), "break")[1])
+        self.bind("<Control-Alt-C>", lambda e: (self._toggle_comments_panel(), "break")[1])
+        self.bind("<Control-Alt-m>", self._doc_shortcut(lambda: (self.add_comment_to_selection(), "break")[1]))
+        self.bind("<Control-Alt-M>", self._doc_shortcut(lambda: (self.add_comment_to_selection(), "break")[1]))
         
         # Focus mode toggle
         self.bind("<F11>", lambda e: self._toggle_focus_mode())
@@ -10344,6 +10438,7 @@ class MarkdownNotepad(tk.Tk):
         if self.outline_visible and self.current_tab:
             self.outline_panel.schedule_update(self.current_tab.get_content())
         self._schedule_page_nav_update()
+        self._schedule_comments_update()
 
     def _toggle_page_nav_panel(self):
         """Toggle the Page Preview Navigator sidebar inside outer_paned."""
@@ -10376,6 +10471,373 @@ class MarkdownNotepad(tk.Tk):
                 self.page_nav_panel.schedule_update(
                     self.current_tab.get_content(), self.theme, active_line=cur_line
                 )
+
+    # === Comments Sidebar & Thread Handlers ===
+
+    def _get_comment_author(self) -> str:
+        """Return configured comment author name or current OS username."""
+        author = (self.theme.get('comment_author') or '').strip()
+        if author:
+            return author
+        try:
+            return getpass.getuser() or "User"
+        except Exception:
+            return "User"
+
+    def _set_comment_author(self, name: str):
+        """Persist preferred comment author name and refresh comments sidebar."""
+        cleaned = (name or '').strip()
+        if cleaned:
+            self.theme['comment_author'] = cleaned
+        else:
+            self.theme.pop('comment_author', None)
+        self._save_theme()
+        self._schedule_comments_update()
+
+    def _toggle_comments_panel(self):
+        """Toggle the Comments sidebar on the right side of outer_paned."""
+        if not COMMENTS_AVAILABLE or getattr(self, 'comments_panel', None) is None:
+            messagebox.showwarning(
+                "Comments Unavailable",
+                "The comments_manager module is not available.",
+                parent=self,
+            )
+            return
+        if getattr(self, 'comments_visible', False):
+            try:
+                self.outer_paned.forget(self.comments_panel)
+            except Exception:
+                pass
+            self.comments_visible = False
+            self._set_status("Comments panel hidden")
+        else:
+            self.outer_paned.add(self.comments_panel, weight=0)
+            try:
+                self.outer_paned.paneconfig(self.comments_panel, minsize=230, width=285)
+            except Exception:
+                pass
+            self.comments_visible = True
+            self._schedule_comments_update()
+            self._set_status("Comments panel shown")
+
+    def _schedule_comments_update(self):
+        """Update toolbar comment badge and refresh CommentsPanel if visible."""
+        tab = getattr(self, 'current_tab', None)
+        is_doc = bool(tab and getattr(tab, 'tab_type', 'document') == 'document')
+        content = tab.get_content() if is_doc else ""
+
+        if COMMENTS_AVAILABLE and hasattr(self, 'comments_btn'):
+            open_cnt = 0
+            if content:
+                try:
+                    threads = parse_document_comments(content)
+                    open_cnt = sum(1 for t in threads if not t.get('resolved'))
+                except Exception:
+                    open_cnt = 0
+            lbl = f"\U0001f4ac Comments ({open_cnt})" if open_cnt > 0 else "\U0001f4ac Comments"
+            try:
+                self.comments_btn.config(text=lbl)
+            except Exception:
+                pass
+
+        if getattr(self, 'comments_visible', False) and getattr(self, 'comments_panel', None) is not None:
+            if hasattr(self.comments_panel, 'schedule_update'):
+                self.comments_panel.schedule_update(content)
+            elif hasattr(self.comments_panel, 'update'):
+                self.comments_panel.update(content)
+
+    @staticmethod
+    def _is_line_in_code_fence(content: str, target_line: int) -> bool:
+        """Return True if 1-indexed *target_line* is inside or on a fenced code block."""
+        fence_state: Optional[Tuple[str, int]] = None
+        for lineno, line in enumerate((content or '').split('\n'), start=1):
+            if fence_state is None:
+                mf = _FENCE_OPEN_RE.match(line)
+                if mf:
+                    fence_state = (mf.group(1)[0], len(mf.group(1)))
+                    if lineno == target_line:
+                        return True
+            else:
+                if lineno == target_line:
+                    return True
+                if _match_fence_close(line, fence_state[0], fence_state[1]):
+                    fence_state = None
+        return False
+
+    def _apply_comment_store_update(self, tab, threads, target_remove_id: Optional[str] = None):
+        """Surgically apply comment metadata and optional inline marker removal to *tab*."""
+        if not COMMENTS_AVAILABLE or not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        editor = getattr(tab, 'source_editor', None)
+        if not editor:
+            return
+        try:
+            ypos = editor.yview()[0]
+        except Exception:
+            ypos = None
+
+        old_content = tab.get_content()
+        updated = old_content
+        if target_remove_id:
+            updated = strip_comment_markers(updated, remove_store=False, target_id=target_remove_id)
+        updated = update_document_comments_store(updated, threads)
+
+        if updated != old_content:
+            old_lines = old_content.split('\n')
+            new_lines = updated.split('\n')
+            opcodes = difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes()
+            orig_auto = editor.cget('autoseparators')
+            editor.config(autoseparators=False)
+            try:
+                editor.edit_separator()
+                for tag, i1, i2, j1, j2 in reversed(opcodes):
+                    if tag == 'equal':
+                        continue
+                    if tag == 'replace':
+                        s_idx = editor.index(f"{i1 + 1}.0")
+                        e_idx = editor.index(f"{i2}.end")
+                        rep = "\n".join(new_lines[j1:j2])
+                        if editor.compare(s_idx, "<", e_idx):
+                            editor.delete(s_idx, e_idx)
+                        if rep:
+                            editor.insert(s_idx, rep)
+                    elif tag == 'delete':
+                        if i1 == 0:
+                            s_idx = editor.index("1.0")
+                            e_idx = editor.index(f"{i2 + 1}.0") if i2 < len(old_lines) else editor.index(f"{i2}.end")
+                        else:
+                            s_idx = editor.index(f"{i1}.end")
+                            e_idx = editor.index(f"{i2}.end")
+                        if editor.compare(s_idx, "<", e_idx):
+                            editor.delete(s_idx, e_idx)
+                    elif tag == 'insert':
+                        ins = "\n".join(new_lines[j1:j2])
+                        if i1 == 0:
+                            editor.insert("1.0", ins + ("\n" if old_lines else ""))
+                        else:
+                            editor.insert(f"{i1}.end", "\n" + ins)
+                editor.edit_separator()
+            finally:
+                editor.config(autoseparators=orig_auto)
+
+        if ypos is not None:
+            try:
+                editor.yview_moveto(ypos)
+            except Exception:
+                pass
+
+        tab.is_modified = True
+        self._update_tab_title(tab)
+        self._update_title()
+        tab._apply_syntax_highlighting()
+        self._schedule_comments_update()
+
+    def add_comment_to_selection(self, sel_range: Optional[Tuple[str, str]] = None):
+        """Prompt for a comment and attach it to the current selection or cursor context."""
+        if not COMMENTS_AVAILABLE:
+            messagebox.showwarning(
+                "Comments Unavailable",
+                "The comments_manager module is not available.",
+                parent=self,
+            )
+            return
+        tab = getattr(self, 'current_tab', None)
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            messagebox.showinfo("Add Comment", "Comments can only be added to document tabs.", parent=self)
+            return
+        editor = getattr(tab, 'source_editor', None)
+        if not editor:
+            return
+
+        # Resolve selection before modal dialog so focus loss cannot clear it
+        s_idx: Optional[str] = None
+        e_idx: Optional[str] = None
+        if sel_range is not None:
+            try:
+                rs = editor.index(sel_range[0])
+                re_ = editor.index(sel_range[1])
+                if editor.compare(rs, "<", re_):
+                    s_idx, e_idx = rs, re_
+            except tk.TclError:
+                pass
+        if s_idx is None:
+            cap = self._capture_doc_selection()
+            if cap is not None:
+                s_idx, e_idx = cap
+            else:
+                cur = editor.index(tk.INSERT)
+                w_start = editor.index(f"{cur} wordstart")
+                w_end = editor.index(f"{cur} wordend")
+                if not editor.get(w_start, w_end).strip():
+                    prev_pos = editor.index(f"{cur} - 1c")
+                    if editor.compare(prev_pos, "<", cur):
+                        pw_s = editor.index(f"{prev_pos} wordstart")
+                        pw_e = editor.index(f"{prev_pos} wordend")
+                        if editor.get(pw_s, pw_e).strip():
+                            w_start, w_end = pw_s, pw_e
+                if editor.get(w_start, w_end).strip():
+                    s_idx, e_idx = w_start, w_end
+                else:
+                    l_start = editor.index(f"{cur} linestart")
+                    l_end = editor.index(f"{cur} lineend")
+                    if editor.get(l_start, l_end).strip():
+                        s_idx, e_idx = l_start, l_end
+                    else:
+                        s_idx, e_idx = cur, cur
+
+        comment_text = simpledialog.askstring("Add Comment", "Enter comment:", parent=self)
+        if not comment_text or not comment_text.strip():
+            return
+        comment_text = comment_text.strip()
+
+        content = tab.get_content()
+        threads = parse_document_comments(content)
+        cid = next_comment_id(threads)
+        author = self._get_comment_author()
+
+        start_line = int(s_idx.split('.')[0])
+        end_line = int(e_idx.split('.')[0])
+        selected_raw = editor.get(s_idx, e_idx).replace('\ufffc', '') if editor.compare(s_idx, "<", e_idx) else ""
+        quote_text = strip_comment_markers(selected_raw, remove_store=True).strip()
+
+        line_str = editor.get(f"{start_line}.0", f"{start_line}.end").replace('\ufffc', '')
+        is_pipe_row = line_str.lstrip().startswith('|')
+        is_directive = bool(
+            _DOC_LAYOUT_RE.match(line_str)
+            or _DOC_COMMENTS_RE.match(line_str)
+            or parse_pagebreak_directive(line_str) is not None
+            or _ALIGN_OPEN_RE.match(line_str)
+            or _ALIGN_CLOSE_RE.match(line_str)
+        )
+        in_fence = self._is_line_in_code_fence(content, start_line)
+        safe_inline = (
+            start_line == end_line
+            and editor.compare(s_idx, "<", e_idx)
+            and bool(quote_text)
+            and not is_pipe_row
+            and not is_directive
+            and not in_fence
+        )
+
+        if safe_inline:
+            orig_auto = editor.cget('autoseparators')
+            editor.config(autoseparators=False)
+            try:
+                editor.edit_separator()
+                editor.insert(e_idx, f"<!-- /c:{cid} -->")
+                editor.insert(s_idx, f"<!-- c:{cid} -->")
+                editor.edit_separator()
+            finally:
+                editor.config(autoseparators=orig_auto)
+
+        threads.append({
+            'id': cid,
+            'author': author,
+            'initials': make_initials(author),
+            'date': now_iso_utc(),
+            'text': comment_text,
+            'quote': quote_text,
+            'resolved': False,
+            'in_table': bool(is_pipe_row) if not safe_inline else False,
+            'replies': [],
+        })
+
+        self._apply_comment_store_update(tab, threads)
+        if not getattr(self, 'comments_visible', False):
+            self._toggle_comments_panel()
+
+    def _on_reply_comment(self, thread_id: str, reply_text: str):
+        """Append a reply to comment thread *thread_id*."""
+        if not COMMENTS_AVAILABLE:
+            return
+        tab = getattr(self, 'current_tab', None)
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        cleaned = (reply_text or '').strip()
+        if not cleaned:
+            return
+        threads = parse_document_comments(tab.get_content())
+        author = self._get_comment_author()
+        updated = False
+        for t in threads:
+            if str(t.get('id')) == str(thread_id):
+                replies = t.setdefault('replies', [])
+                replies.append({
+                    'id': next_comment_id(replies, 'r'),
+                    'author': author,
+                    'initials': make_initials(author),
+                    'date': now_iso_utc(),
+                    'text': cleaned,
+                })
+                updated = True
+                break
+        if updated:
+            self._apply_comment_store_update(tab, threads)
+
+    def _on_toggle_resolve_comment(self, thread_id: str):
+        """Toggle the resolved state of comment thread *thread_id*."""
+        if not COMMENTS_AVAILABLE:
+            return
+        tab = getattr(self, 'current_tab', None)
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        threads = parse_document_comments(tab.get_content())
+        updated = False
+        for t in threads:
+            if str(t.get('id')) == str(thread_id):
+                t['resolved'] = not bool(t.get('resolved'))
+                updated = True
+                break
+        if updated:
+            self._apply_comment_store_update(tab, threads)
+
+    def _on_delete_comment_thread(self, thread_id: str):
+        """Delete comment thread *thread_id* and strip its inline markers."""
+        if not COMMENTS_AVAILABLE:
+            return
+        tab = getattr(self, 'current_tab', None)
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        threads = parse_document_comments(tab.get_content())
+        remaining = [t for t in threads if str(t.get('id')) != str(thread_id)]
+        self._apply_comment_store_update(tab, remaining, target_remove_id=str(thread_id))
+
+    def _on_delete_comment_reply(self, thread_id: str, reply_id: str):
+        """Delete reply *reply_id* from comment thread *thread_id*."""
+        if not COMMENTS_AVAILABLE:
+            return
+        tab = getattr(self, 'current_tab', None)
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        threads = parse_document_comments(tab.get_content())
+        updated = False
+        for t in threads:
+            if str(t.get('id')) == str(thread_id):
+                old_replies = t.get('replies', [])
+                new_replies = [r for r in old_replies if str(r.get('id')) != str(reply_id)]
+                if len(new_replies) != len(old_replies):
+                    t['replies'] = new_replies
+                    updated = True
+                break
+        if updated:
+            self._apply_comment_store_update(tab, threads)
+
+    def _jump_to_comment(self, thread: Dict[str, Any]):
+        """Jump cursor to the anchored line of *thread* and flash-highlight it."""
+        if not COMMENTS_AVAILABLE:
+            return
+        tab = getattr(self, 'current_tab', None)
+        if not tab or getattr(tab, 'tab_type', 'document') != 'document':
+            return
+        line = find_comment_anchor_line(tab.get_content(), thread)
+        if not line or line < 1:
+            self._set_status("Comment anchor not found in document")
+            return
+        self._jump_to_line(line)
+        try:
+            tab._flash_source_line(f"{line}.0")
+        except Exception:
+            pass
 
     def _jump_to_page(self, page_num: int):
         """Move cursor to the start of *page_num* in the active DocumentTab."""
@@ -11284,6 +11746,7 @@ class MarkdownNotepad(tk.Tk):
                 menu.add_command(label="Clear Font Style", command=lambda sr=ctx_sel: self.clear_document_selection_formatting(sel_range=sr))
 
         if self.current_tab and getattr(self.current_tab, 'tab_type', 'document') == 'document':
+            ctx_sel_comment = self._capture_doc_selection()
             align_ctx = tk.Menu(menu, tearoff=0)
             align_ctx.add_command(label="Left", command=lambda: self.set_document_alignment("left"))
             align_ctx.add_command(label="Center", command=lambda: self.set_document_alignment("center"))
@@ -11293,6 +11756,11 @@ class MarkdownNotepad(tk.Tk):
             if not has_selection:
                 menu.add_separator()
             menu.add_cascade(label="Alignment", menu=align_ctx)
+            menu.add_command(
+                label="💬 Add Comment...",
+                command=lambda sr=ctx_sel_comment: self.add_comment_to_selection(sel_range=sr),
+                accelerator="Ctrl+Alt+M",
+            )
 
         # AI-powered actions (only when text is selected and AI is available)
         if has_selection and AI_CHAT_AVAILABLE:
@@ -11979,6 +12447,8 @@ class MarkdownNotepad(tk.Tk):
         tab.source_editor.bind("<Control-Shift-X>", lambda e: self.toggle_document_strikethrough())
         tab.source_editor.bind("<Control-Shift-Key-X>", lambda e: self.toggle_document_strikethrough())
         tab.source_editor.bind("<Control-Return>", lambda e: self.insert_page_break())
+        tab.source_editor.bind("<Control-Alt-m>", lambda e: (self.add_comment_to_selection(), "break")[1])
+        tab.source_editor.bind("<Control-Alt-M>", lambda e: (self.add_comment_to_selection(), "break")[1])
     
     def close_tab(self, tab=None):
         """Close a tab"""
@@ -12054,6 +12524,7 @@ class MarkdownNotepad(tk.Tk):
                             self._do_syntax_highlight()
                             self._schedule_outline_update()
                             self._sync_active_page_ui(tab)
+                        self._schedule_comments_update()
                         if getattr(self, 'find_bar', None) and self.find_bar.is_visible:
                             self.find_bar._on_query_change()
                         break
@@ -12068,6 +12539,7 @@ class MarkdownNotepad(tk.Tk):
             self._update_tab_title(target)
             if target is self.current_tab:
                 self._update_title()
+                self._schedule_comments_update()
     
     def _update_tab_title(self, tab):
         """Update the tab title in the notebook"""
@@ -12515,6 +12987,7 @@ class MarkdownNotepad(tk.Tk):
             'state': self.state(),
             'outline': self.outline_visible,
             'page_nav': getattr(self, 'page_nav_visible', False),
+            'comments': getattr(self, 'comments_visible', False),
             'ai': self.ai_sidebar_visible,
         }
 
@@ -12523,6 +12996,8 @@ class MarkdownNotepad(tk.Tk):
             self._toggle_outline_panel()
         if getattr(self, 'page_nav_visible', False):
             self._toggle_page_nav_panel()
+        if getattr(self, 'comments_visible', False):
+            self._toggle_comments_panel()
         if self.ai_sidebar_visible:
             self._toggle_ai_sidebar()
         self.config(menu="")
@@ -12606,6 +13081,8 @@ class MarkdownNotepad(tk.Tk):
             self._toggle_outline_panel()
         if pre.get('page_nav') and not getattr(self, 'page_nav_visible', False):
             self._toggle_page_nav_panel()
+        if pre.get('comments') and not getattr(self, 'comments_visible', False):
+            self._toggle_comments_panel()
         if pre.get('ai') and not self.ai_sidebar_visible:
             self._toggle_ai_sidebar()
         self._pre_fs = None
@@ -12774,6 +13251,11 @@ class MarkdownNotepad(tk.Tk):
                     else:
                         content = _sanitize_markdown_tables_fallback(raw_content)
 
+                if COMMENTS_AVAILABLE and Path(filepath).suffix.lower() == '.docx':
+                    docx_threads = extract_docx_comments(filepath)
+                    if docx_threads:
+                        content = integrate_docx_comments_into_markdown(content, docx_threads)
+
                 conv_queue.put(('success', content, extracted, output_dir if extract_images else None, filepath))
             except Exception as e:
                 conv_queue.put(('error', str(e), filepath))
@@ -12801,17 +13283,24 @@ class MarkdownNotepad(tk.Tk):
                     self._update_title()
 
                     self._add_to_recent_files(fpath)
-                    
+
+                    imported_comments = parse_document_comments(content) if COMMENTS_AVAILABLE else []
+                    comment_suffix = f" ({len(imported_comments)} comment thread(s))" if imported_comments else ""
+
                     img_count = len(extracted)
                     if img_count > 0:
-                        self._set_status(f"Converted: {os.path.basename(fpath)} ({img_count} images extracted)")
+                        self._set_status(f"Converted: {os.path.basename(fpath)} ({img_count} images extracted){comment_suffix}")
                         messagebox.showinfo(
                             "Conversion Complete",
                             f"Successfully converted '{os.path.basename(fpath)}' to Markdown.\n\n"
                             f"Extracted {img_count} image(s) to: {out_dir}"
                         )
                     else:
-                        self._set_status(f"Converted: {os.path.basename(fpath)}")
+                        self._set_status(f"Converted: {os.path.basename(fpath)}{comment_suffix}")
+
+                    self._schedule_comments_update()
+                    if imported_comments and not getattr(self, 'comments_visible', False):
+                        self._toggle_comments_panel()
                 elif msg_type == 'error':
                     err_msg, fpath = args
                     messagebox.showerror("Conversion Error", f"Could not convert '{os.path.basename(fpath)}':\n{err_msg}")
@@ -14471,6 +14960,11 @@ class MarkdownNotepad(tk.Tk):
         if getattr(self, 'page_nav_panel', None):
             try:
                 self.page_nav_panel.apply_theme(self.theme)
+            except Exception:
+                pass
+        if getattr(self, 'comments_panel', None):
+            try:
+                self.comments_panel.apply_theme(self.theme)
             except Exception:
                 pass
         if self.current_tab and getattr(self.current_tab, 'tab_type', 'document') == 'document':

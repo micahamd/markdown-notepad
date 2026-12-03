@@ -497,7 +497,7 @@ class TextCleaner:
                 continue
 
             blank_run = 0
-            if cls.RE_TABLE_ROW.match(line):
+            if cls.RE_TABLE_ROW.match(line) or re.match(r'^\s*<!--\s*doc-comments\s*:', line, re.IGNORECASE):
                 out_lines.append(line.rstrip())
             else:
                 m = re.match(r'^([ \t]*)(.*)$', line)
