@@ -1,0 +1,638 @@
+import { Editor, Extension, Mark, mergeAttributes } from '@tiptap/core';
+import { Mark as PMMark, Node as PMNode } from '@tiptap/pm/model';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export interface TrackChangeSummary {
+  changeId: string;
+  kind: 'insertion' | 'deletion';
+  author: string;
+  date: string;
+  text: string;
+  from: number;
+  to: number;
+}
+
+export interface SuggestionHunk {
+  op: 'equal' | 'delete' | 'insert';
+  text: string;
+  changeId?: string;
+  author?: string;
+  date?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+let _tcSeq = 1;
+
+function nextChangeId(prefix = 'tc'): string {
+  const id = `${prefix}-${Date.now().toString(36)}-${_tcSeq}`;
+  _tcSeq += 1;
+  return id;
+}
+
+function nowIsoUtc(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+// ---------------------------------------------------------------------------
+// InsertionMark & DeletionMark
+// ---------------------------------------------------------------------------
+
+export const InsertionMark = Mark.create({
+  name: 'insertion',
+  excludes: 'deletion',
+  inclusive: false,
+
+  addAttributes() {
+    return {
+      changeId: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-change-id') || '',
+        renderHTML: (attrs) => ({ 'data-change-id': attrs.changeId || '' }),
+      },
+      author: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-author') || '',
+        renderHTML: (attrs) => (attrs.author ? { 'data-author': attrs.author } : {}),
+      },
+      date: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-date') || '',
+        renderHTML: (attrs) => (attrs.date ? { 'data-date': attrs.date } : {}),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'ins.tc-ins' }, { tag: 'ins[data-change-id]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['ins', mergeAttributes(HTMLAttributes, { class: 'tc-ins' }), 0];
+  },
+});
+
+export const DeletionMark = Mark.create({
+  name: 'deletion',
+  excludes: 'insertion',
+  inclusive: false,
+
+  addAttributes() {
+    return {
+      changeId: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-change-id') || '',
+        renderHTML: (attrs) => ({ 'data-change-id': attrs.changeId || '' }),
+      },
+      author: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-author') || '',
+        renderHTML: (attrs) => (attrs.author ? { 'data-author': attrs.author } : {}),
+      },
+      date: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-date') || '',
+        renderHTML: (attrs) => (attrs.date ? { 'data-date': attrs.date } : {}),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'del.tc-del' }, { tag: 'del[data-change-id]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['del', mergeAttributes(HTMLAttributes, { class: 'tc-del' }), 0];
+  },
+});
+
+// ---------------------------------------------------------------------------
+// TrackChangesExtension
+// ---------------------------------------------------------------------------
+
+const trackChangesPluginKey = new PluginKey('trackChanges');
+
+export interface TrackChangesStorage {
+  enabled: boolean;
+  author: string;
+}
+
+export const TrackChangesExtension = Extension.create<Record<string, never>, TrackChangesStorage>({
+  name: 'trackChanges',
+
+  addStorage(): TrackChangesStorage {
+    return {
+      enabled: false,
+      author: 'User',
+    };
+  },
+
+  addProseMirrorPlugins() {
+    const storage = this.storage;
+
+    /**
+     * Mark non-insertion text inside [from, to] as deleted, and physically delete
+     * any ranges that are already tracked insertions. Returns mapped `insertAt` pos.
+     */
+    const markRangeDeletedOrRemoveInsertions = (
+      doc: PMNode,
+      tr: any,
+      from: number,
+      to: number,
+      delMark: PMMark,
+      insTypeName: string,
+      delTypeName: string
+    ): number => {
+      if (from >= to) return from;
+      const ops: Array<{ from: number; to: number; kind: 'delete-node' | 'mark-del' }> = [];
+      doc.nodesBetween(from, to, (node, pos) => {
+        if (!node.isText) return;
+        const s = Math.max(from, pos);
+        const e = Math.min(to, pos + node.nodeSize);
+        if (s >= e) return;
+        const hasIns = node.marks.some((m) => m.type.name === insTypeName);
+        if (hasIns) {
+          ops.push({ from: s, to: e, kind: 'delete-node' });
+        } else {
+          const hasDel = node.marks.some((m) => m.type.name === delTypeName);
+          if (!hasDel) {
+            ops.push({ from: s, to: e, kind: 'mark-del' });
+          }
+        }
+      });
+
+      // Apply in reverse document order so earlier positions stay exact
+      for (let i = ops.length - 1; i >= 0; i -= 1) {
+        const op = ops[i];
+        if (op.kind === 'delete-node') {
+          tr.delete(op.from, op.to);
+        } else {
+          tr.addMark(op.from, op.to, delMark);
+        }
+      }
+      return tr.mapping.map(to);
+    };
+
+    const resolveAdjacentInsertionChangeId = (doc: PMNode, pos: number, author: string): string | null => {
+      if (pos <= 1) return null;
+      const $pos = doc.resolve(pos);
+      const before = $pos.nodeBefore;
+      if (before && before.isText) {
+        const ins = before.marks.find((m) => m.type.name === 'insertion');
+        if (ins && (ins.attrs.author || '') === author && ins.attrs.changeId) {
+          return String(ins.attrs.changeId);
+        }
+      }
+      return null;
+    };
+
+    return [
+      new Plugin({
+        key: trackChangesPluginKey,
+        props: {
+          handleTextInput(view, from, to, text) {
+            if (!storage.enabled) return false;
+            const { state } = view;
+            const insType = state.schema.marks.insertion;
+            const delType = state.schema.marks.deletion;
+            if (!insType || !delType) return false;
+
+            const author = storage.author || 'User';
+            const date = nowIsoUtc();
+            const tr = state.tr;
+
+            let insertPos = from;
+            if (from < to) {
+              const delMark = delType.create({
+                changeId: nextChangeId('del'),
+                author,
+                date,
+              });
+              insertPos = markRangeDeletedOrRemoveInsertions(
+                state.doc,
+                tr,
+                from,
+                to,
+                delMark,
+                'insertion',
+                'deletion'
+              );
+            }
+
+            const reusedCid = from === to ? resolveAdjacentInsertionChangeId(state.doc, from, author) : null;
+            const insMark = insType.create({
+              changeId: reusedCid || nextChangeId('ins'),
+              author,
+              date,
+            });
+
+            // Inherit inline formatting marks at cursor (excluding insertion/deletion)
+            const baseMarks = state.doc
+              .resolve(from)
+              .marks()
+              .filter((m) => m.type !== insType && m.type !== delType);
+
+            const textNode = state.schema.text(text, [...baseMarks, insMark]);
+            tr.insert(insertPos, textNode);
+            tr.setSelection(TextSelection.create(tr.doc, insertPos + text.length));
+            view.dispatch(tr);
+            return true;
+          },
+
+          handleKeyDown(view, event) {
+            if (!storage.enabled) return false;
+            if (event.key !== 'Backspace' && event.key !== 'Delete') return false;
+            if (event.ctrlKey || event.metaKey || event.altKey) return false;
+
+            const { state } = view;
+            const insType = state.schema.marks.insertion;
+            const delType = state.schema.marks.deletion;
+            if (!insType || !delType) return false;
+
+            const { from, to, empty } = state.selection;
+            const author = storage.author || 'User';
+            const date = nowIsoUtc();
+
+            if (!empty) {
+              const tr = state.tr;
+              const delMark = delType.create({
+                changeId: nextChangeId('del'),
+                author,
+                date,
+              });
+              const mappedEnd = markRangeDeletedOrRemoveInsertions(
+                state.doc,
+                tr,
+                from,
+                to,
+                delMark,
+                'insertion',
+                'deletion'
+              );
+              const targetPos = event.key === 'Backspace' ? Math.min(from, tr.doc.content.size) : mappedEnd;
+              tr.setSelection(TextSelection.create(tr.doc, Math.max(0, Math.min(targetPos, tr.doc.content.size))));
+              view.dispatch(tr);
+              return true;
+            }
+
+            const $from = state.selection.$from;
+            if (event.key === 'Backspace') {
+              if ($from.parentOffset <= 0) return false;
+              const delFrom = from - 1;
+              const delTo = from;
+
+              let isIns = false;
+              let isAlreadyDel = false;
+              state.doc.nodesBetween(delFrom, delTo, (node) => {
+                if (!node.isText) return;
+                if (node.marks.some((m) => m.type === insType)) isIns = true;
+                if (node.marks.some((m) => m.type === delType)) isAlreadyDel = true;
+              });
+
+              const tr = state.tr;
+              if (isIns) {
+                tr.delete(delFrom, delTo);
+                tr.setSelection(TextSelection.create(tr.doc, delFrom));
+              } else if (isAlreadyDel) {
+                tr.setSelection(TextSelection.create(tr.doc, delFrom));
+              } else {
+                // Reuse adjacent deletion ID if stepping backward across contiguous text
+                let delCid: string | null = null;
+                const afterNode = state.doc.resolve(delTo).nodeAfter;
+                if (afterNode && afterNode.isText) {
+                  const dm = afterNode.marks.find((m) => m.type === delType);
+                  if (dm && (dm.attrs.author || '') === author && dm.attrs.changeId) {
+                    delCid = String(dm.attrs.changeId);
+                  }
+                }
+                const delMark = delType.create({
+                  changeId: delCid || nextChangeId('del'),
+                  author,
+                  date,
+                });
+                tr.addMark(delFrom, delTo, delMark);
+                tr.setSelection(TextSelection.create(tr.doc, delFrom));
+              }
+              view.dispatch(tr);
+              return true;
+            }
+
+            // Delete key
+            if ($from.parentOffset >= $from.parent.content.size) return false;
+            const delFrom = from;
+            const delTo = from + 1;
+
+            let isIns = false;
+            let isAlreadyDel = false;
+            state.doc.nodesBetween(delFrom, delTo, (node) => {
+              if (!node.isText) return;
+              if (node.marks.some((m) => m.type === insType)) isIns = true;
+              if (node.marks.some((m) => m.type === delType)) isAlreadyDel = true;
+            });
+
+            const tr = state.tr;
+            if (isIns) {
+              tr.delete(delFrom, delTo);
+              tr.setSelection(TextSelection.create(tr.doc, delFrom));
+            } else if (isAlreadyDel) {
+              tr.setSelection(TextSelection.create(tr.doc, delTo));
+            } else {
+              let delCid: string | null = null;
+              const beforeNode = state.doc.resolve(delFrom).nodeBefore;
+              if (beforeNode && beforeNode.isText) {
+                const dm = beforeNode.marks.find((m) => m.type === delType);
+                if (dm && (dm.attrs.author || '') === author && dm.attrs.changeId) {
+                  delCid = String(dm.attrs.changeId);
+                }
+              }
+              const delMark = delType.create({
+                changeId: delCid || nextChangeId('del'),
+                author,
+                date,
+              });
+              tr.addMark(delFrom, delTo, delMark);
+              tr.setSelection(TextSelection.create(tr.doc, delTo));
+            }
+            view.dispatch(tr);
+            return true;
+          },
+
+          handlePaste(view, event) {
+            if (!storage.enabled) return false;
+            const plain = event.clipboardData?.getData('text/plain');
+            if (!plain) return false;
+            event.preventDefault();
+
+            const { state } = view;
+            const insType = state.schema.marks.insertion;
+            const delType = state.schema.marks.deletion;
+            if (!insType || !delType) return false;
+
+            const author = storage.author || 'User';
+            const date = nowIsoUtc();
+            const tr = state.tr;
+            const { from, to } = state.selection;
+
+            let insertPos = from;
+            if (from < to) {
+              const delMark = delType.create({
+                changeId: nextChangeId('del'),
+                author,
+                date,
+              });
+              insertPos = markRangeDeletedOrRemoveInsertions(
+                state.doc,
+                tr,
+                from,
+                to,
+                delMark,
+                'insertion',
+                'deletion'
+              );
+            }
+
+            const insMark = insType.create({
+              changeId: nextChangeId('ins'),
+              author,
+              date,
+            });
+            const baseMarks = state.doc
+              .resolve(from)
+              .marks()
+              .filter((m) => m.type !== insType && m.type !== delType);
+            const lines = plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+            const hardBreakType = state.schema.nodes.hardBreak;
+            const inlineNodes: PMNode[] = [];
+            lines.forEach((line, idx) => {
+              if (line) {
+                inlineNodes.push(state.schema.text(line, [...baseMarks, insMark]));
+              }
+              if (idx < lines.length - 1 && hardBreakType) {
+                inlineNodes.push(hardBreakType.create());
+              }
+            });
+            if (inlineNodes.length > 0) {
+              tr.insert(insertPos, inlineNodes);
+            }
+            view.dispatch(tr);
+            return true;
+          },
+        },
+      }),
+    ];
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Public Track Change Commands & Helpers
+// ---------------------------------------------------------------------------
+
+function applyChangeDecision(editor: Editor, targetChangeId: string | null, mode: 'accept' | 'reject'): boolean {
+  const { state, view } = editor;
+  const insType = state.schema.marks.insertion;
+  const delType = state.schema.marks.deletion;
+  if (!insType || !delType) return false;
+
+  const actions: Array<{ from: number; to: number; action: 'delete' | 'unmark-ins' | 'unmark-del'; mark: PMMark }> = [];
+
+  state.doc.descendants((node, pos) => {
+    if (!node.isText) return;
+    for (const mark of node.marks) {
+      if (mark.type !== insType && mark.type !== delType) continue;
+      const cid = String(mark.attrs.changeId || '');
+      if (targetChangeId !== null && cid !== targetChangeId) continue;
+
+      if (mark.type === insType) {
+        actions.push({
+          from: pos,
+          to: pos + node.nodeSize,
+          action: mode === 'accept' ? 'unmark-ins' : 'delete',
+          mark,
+        });
+      } else {
+        actions.push({
+          from: pos,
+          to: pos + node.nodeSize,
+          action: mode === 'accept' ? 'delete' : 'unmark-del',
+          mark,
+        });
+      }
+    }
+  });
+
+  if (actions.length === 0) return false;
+
+  const tr = state.tr;
+  for (let i = actions.length - 1; i >= 0; i -= 1) {
+    const item = actions[i];
+    if (item.action === 'delete') {
+      tr.delete(item.from, item.to);
+    } else {
+      tr.removeMark(item.from, item.to, item.mark);
+    }
+  }
+
+  if (tr.docChanged) {
+    view.dispatch(tr);
+    return true;
+  }
+  return false;
+}
+
+export function acceptChange(editor: Editor, changeId: string): boolean {
+  if (!changeId) return false;
+  return applyChangeDecision(editor, changeId, 'accept');
+}
+
+export function rejectChange(editor: Editor, changeId: string): boolean {
+  if (!changeId) return false;
+  return applyChangeDecision(editor, changeId, 'reject');
+}
+
+export function acceptAllChanges(editor: Editor): boolean {
+  return applyChangeDecision(editor, null, 'accept');
+}
+
+export function rejectAllChanges(editor: Editor): boolean {
+  return applyChangeDecision(editor, null, 'reject');
+}
+
+export function listTrackChanges(editor: Editor): TrackChangeSummary[] {
+  const { doc, schema } = editor.state;
+  const insType = schema.marks.insertion;
+  const delType = schema.marks.deletion;
+  if (!insType || !delType) return [];
+
+  const byKey = new Map<string, TrackChangeSummary>();
+  const ordered: TrackChangeSummary[] = [];
+
+  doc.descendants((node, pos) => {
+    if (!node.isText) return;
+    for (const mark of node.marks) {
+      if (mark.type !== insType && mark.type !== delType) continue;
+      const kind: 'insertion' | 'deletion' = mark.type === insType ? 'insertion' : 'deletion';
+      const cid = String(mark.attrs.changeId || `${kind}-${pos}`);
+      const mapKey = `${kind}:${cid}`;
+      const existing = byKey.get(mapKey);
+      if (existing) {
+        existing.text += node.text || '';
+        existing.to = pos + node.nodeSize;
+      } else {
+        const entry: TrackChangeSummary = {
+          changeId: cid,
+          kind,
+          author: String(mark.attrs.author || 'Reviewer'),
+          date: String(mark.attrs.date || ''),
+          text: node.text || '',
+          from: pos,
+          to: pos + node.nodeSize,
+        };
+        byKey.set(mapKey, entry);
+        ordered.push(entry);
+      }
+    }
+  });
+
+  return ordered;
+}
+
+export function applySuggestionHunks(
+  editor: Editor,
+  hunks: SuggestionHunk[],
+  replaceSelection = true
+): boolean {
+  if (!Array.isArray(hunks) || hunks.length === 0) return false;
+  const { state, view } = editor;
+  const { schema, selection } = state;
+  const insType = schema.marks.insertion;
+  const delType = schema.marks.deletion;
+  const paraType = schema.nodes.paragraph;
+  const hardBreakType = schema.nodes.hardBreak;
+  if (!insType || !delType || !paraType) return false;
+
+  const isSelectionReplace = replaceSelection && !selection.empty;
+  const from = isSelectionReplace ? selection.from : 0;
+  const to = isSelectionReplace ? selection.to : state.doc.content.size;
+
+  const makeMarkForHunk = (hunk: SuggestionHunk): PMMark[] => {
+    if (hunk.op === 'delete') {
+      return [
+        delType.create({
+          changeId: hunk.changeId || nextChangeId('ai-del'),
+          author: hunk.author || 'AI Assistant',
+          date: hunk.date || nowIsoUtc(),
+        }),
+      ];
+    }
+    if (hunk.op === 'insert') {
+      return [
+        insType.create({
+          changeId: hunk.changeId || nextChangeId('ai-ins'),
+          author: hunk.author || 'AI Assistant',
+          date: hunk.date || nowIsoUtc(),
+        }),
+      ];
+    }
+    return [];
+  };
+
+  const tr = state.tr;
+
+  if (isSelectionReplace && selection.$from.sameParent(selection.$to)) {
+    // Inline replacement inside the same block: use hardBreak for newlines
+    const inlineNodes: PMNode[] = [];
+    for (const h of hunks) {
+      const txt = String(h.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (!txt) continue;
+      const marks = makeMarkForHunk(h);
+      const parts = txt.split('\n');
+      parts.forEach((part, idx) => {
+        if (part) {
+          inlineNodes.push(schema.text(part, marks));
+        }
+        if (idx < parts.length - 1 && hardBreakType) {
+          inlineNodes.push(hardBreakType.create());
+        }
+      });
+    }
+    if (inlineNodes.length > 0) {
+      tr.replaceWith(from, to, inlineNodes);
+    } else {
+      tr.delete(from, to);
+    }
+  } else {
+    // Whole-document or multi-block replacement: split on \n into paragraphs
+    const paragraphs: PMNode[] = [];
+    let currentInline: PMNode[] = [];
+
+    for (const h of hunks) {
+      const txt = String(h.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (!txt) continue;
+      const marks = makeMarkForHunk(h);
+      const parts = txt.split('\n');
+      parts.forEach((part, idx) => {
+        if (part) {
+          currentInline.push(schema.text(part, marks));
+        }
+        if (idx < parts.length - 1) {
+          paragraphs.push(paraType.create(null, currentInline));
+          currentInline = [];
+        }
+      });
+    }
+    if (currentInline.length > 0 || paragraphs.length === 0) {
+      paragraphs.push(paraType.create(null, currentInline));
+    }
+
+    tr.replaceWith(from, to, paragraphs);
+  }
+
+  view.dispatch(tr);
+  return true;
+}

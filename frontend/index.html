@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Document Editor</title>
+    <script src="app://editor/qwebchannel.js" onerror="window.__noQtWebChannel=true"></script>
+  </head>
+  <body data-theme="light">
+    <div id="desk">
+      <div id="page-zoom-wrapper">
+        <div id="page-sheet" data-size="Letter" data-orientation="portrait" data-margin="Normal">
+          <div id="page-header-strip">
+            <div
+              id="page-header"
+              contenteditable="true"
+              spellcheck="false"
+              data-placeholder="Header"
+              aria-label="Document header"
+            ></div>
+            <span id="page-metrics-badge" title="Current page setup">Letter · Normal</span>
+          </div>
+
+          <div id="editor"></div>
+
+          <div id="page-footer-strip">
+            <div
+              id="page-footer"
+              contenteditable="true"
+              spellcheck="false"
+              data-placeholder="Footer"
+              aria-label="Document footer"
+            ></div>
+            <span id="page-number-indicator">Page 1</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="floating-review-bar" class="hidden" role="toolbar" aria-label="Review actions">
+      <span id="review-bar-label"></span>
+      <button id="review-btn-accept" type="button" class="review-btn accept" title="Accept change">
+        Accept
+      </button>
+      <button id="review-btn-reject" type="button" class="review-btn reject" title="Reject change">
+        Reject
+      </button>
+      <button id="review-btn-comment" type="button" class="review-btn comment" title="Open comment thread">
+        Open Comment
+      </button>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

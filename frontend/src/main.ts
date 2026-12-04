@@ -1,0 +1,1076 @@
+import { Editor } from '@tiptap/core';
+import Color from '@tiptap/extension-color';
+import FontFamily from '@tiptap/extension-font-family';
+import Highlight from '@tiptap/extension-highlight';
+import Link from '@tiptap/extension-link';
+import Placeholder from '@tiptap/extension-placeholder';
+import Subscript from '@tiptap/extension-subscript';
+import Superscript from '@tiptap/extension-superscript';
+import Table from '@tiptap/extension-table';
+import TableRow from '@tiptap/extension-table-row';
+import TaskItem from '@tiptap/extension-task-item';
+import TaskList from '@tiptap/extension-task-list';
+import TextAlign from '@tiptap/extension-text-align';
+import TextStyle from '@tiptap/extension-text-style';
+import Underline from '@tiptap/extension-underline';
+import { TextSelection } from '@tiptap/pm/state';
+import StarterKit from '@tiptap/starter-kit';
+
+import {
+  initQtBridge,
+  notifyCommentClicked,
+  notifyContentChanged,
+  notifyOutline,
+  notifySelectionState,
+  notifyStats,
+  notifyTrackChanges,
+} from './bridge';
+import {
+  CommentMark,
+  CustomTableCell,
+  CustomTableHeader,
+  FontSize,
+  MathBlock,
+  MathInline,
+  PageBreak,
+  ParagraphLayout,
+  ResizableImage,
+  setResolvedComments,
+  syncResolvedCommentDOM,
+} from './extensions';
+import './styles.css';
+import {
+  DeletionMark,
+  InsertionMark,
+  SuggestionHunk,
+  TrackChangesExtension,
+  acceptAllChanges,
+  acceptChange,
+  applySuggestionHunks,
+  listTrackChanges,
+  rejectAllChanges,
+  rejectChange,
+} from './trackChanges';
+
+// ---------------------------------------------------------------------------
+// State & Page Setup
+// ---------------------------------------------------------------------------
+
+interface PageSetup {
+  page_size: string;
+  orientation: 'portrait' | 'landscape';
+  margin: string;
+  header_text: string;
+  footer_text: string;
+  show_page_numbers: boolean;
+  [key: string]: unknown;
+}
+
+const DEFAULT_PAGE_SETUP: PageSetup = {
+  page_size: 'Letter',
+  orientation: 'portrait',
+  margin: 'Normal',
+  header_text: '',
+  footer_text: '',
+  show_page_numbers: true,
+};
+
+let currentPageSetup: PageSetup = { ...DEFAULT_PAGE_SETUP };
+let currentComments: Array<Record<string, unknown>> = [];
+let currentZoom = 1;
+let isDirty = false;
+let suppressDirty = false;
+
+const VALID_PAGE_SIZES = new Set(['Letter', 'A4', 'Legal', 'Executive', 'Narrow', 'Wide']);
+const VALID_MARGINS = new Set(['Normal', 'Narrow', 'Wide']);
+
+const pageSheetEl = document.getElementById('page-sheet') as HTMLDivElement;
+const pageHeaderEl = document.getElementById('page-header') as HTMLDivElement;
+const pageFooterEl = document.getElementById('page-footer') as HTMLDivElement;
+const pageMetricsBadgeEl = document.getElementById('page-metrics-badge') as HTMLSpanElement;
+const pageNumberIndicatorEl = document.getElementById('page-number-indicator') as HTMLSpanElement;
+
+const reviewBarEl = document.getElementById('floating-review-bar') as HTMLDivElement;
+const reviewLabelEl = document.getElementById('review-bar-label') as HTMLSpanElement;
+const reviewAcceptBtn = document.getElementById('review-btn-accept') as HTMLButtonElement;
+const reviewRejectBtn = document.getElementById('review-btn-reject') as HTMLButtonElement;
+const reviewCommentBtn = document.getElementById('review-btn-comment') as HTMLButtonElement;
+
+let activeReviewChangeId: string | null = null;
+let activeReviewCommentId: string | null = null;
+
+// ---------------------------------------------------------------------------
+// Document Sanitization (aligns Python AST output with TipTap leaf atoms)
+// ---------------------------------------------------------------------------
+
+function sanitizeProseMirrorNode(node: any): any {
+  if (!node || typeof node !== 'object') return null;
+  const copy: any = { ...node };
+
+  if (copy.type === 'text') {
+    if (typeof copy.text !== 'string' || copy.text.length === 0) {
+      return null;
+    }
+    return copy;
+  }
+
+  if (copy.type === 'mathBlock' || copy.type === 'mathInline') {
+    const fallbackText = Array.isArray(copy.content)
+      ? copy.content.map((c: any) => (c && typeof c.text === 'string' ? c.text : '')).join('')
+      : '';
+    const latex = (copy.attrs && typeof copy.attrs.latex === 'string' ? copy.attrs.latex : '') || fallbackText;
+    copy.attrs = { ...(copy.attrs || {}), latex };
+    delete copy.content;
+    return copy;
+  }
+
+  if (Array.isArray(copy.content)) {
+    const cleaned = copy.content.map(sanitizeProseMirrorNode).filter(Boolean);
+    if (copy.type === 'doc' && cleaned.length === 0) {
+      copy.content = [{ type: 'paragraph' }];
+    } else if (cleaned.length > 0) {
+      copy.content = cleaned;
+    } else {
+      delete copy.content;
+    }
+  } else if (copy.type === 'doc') {
+    copy.content = [{ type: 'paragraph' }];
+  }
+
+  return copy;
+}
+
+// ---------------------------------------------------------------------------
+// Editor Initialization
+// ---------------------------------------------------------------------------
+
+const editor = new Editor({
+  element: document.getElementById('editor') as HTMLElement,
+  extensions: [
+    StarterKit.configure({
+      history: {
+        depth: 200,
+      },
+    }),
+    Underline,
+    TextAlign.configure({
+      types: ['heading', 'paragraph'],
+    }),
+    TextStyle,
+    FontFamily,
+    FontSize,
+    Color,
+    Highlight.configure({
+      multicolor: true,
+    }),
+    Link.configure({
+      openOnClick: false,
+      autolink: true,
+      linkOnPaste: true,
+    }),
+    ResizableImage.configure({
+      inline: false,
+      allowBase64: true,
+    }),
+    Table.configure({
+      resizable: true,
+    }),
+    TableRow,
+    CustomTableHeader,
+    CustomTableCell,
+    TaskList,
+    TaskItem.configure({
+      nested: true,
+    }),
+    Subscript,
+    Superscript,
+    Placeholder.configure({
+      placeholder: 'Start writing your document...',
+    }),
+    ParagraphLayout,
+    PageBreak,
+    MathInline,
+    MathBlock,
+    CommentMark,
+    InsertionMark,
+    DeletionMark,
+    TrackChangesExtension,
+  ],
+  content: {
+    type: 'doc',
+    content: [{ type: 'paragraph' }],
+  },
+  onUpdate: () => {
+    syncResolvedCommentDOM();
+    if (!suppressDirty) {
+      isDirty = true;
+      notifyContentChanged();
+    }
+    emitDocumentDerivedUpdates();
+  },
+  onSelectionUpdate: () => {
+    emitSelectionState();
+    updateFloatingReviewBar();
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Page Setup, Header/Footer, Zoom, and Theme Helpers
+// ---------------------------------------------------------------------------
+
+function normalizePageSize(val: unknown): string {
+  const s = String(val || 'Letter').trim().toLowerCase();
+  for (const cand of VALID_PAGE_SIZES) {
+    if (cand.toLowerCase() === s) return cand;
+  }
+  return 'Letter';
+}
+
+function normalizeMargin(val: unknown): string {
+  const s = String(val || 'Normal').trim().toLowerCase();
+  for (const cand of VALID_MARGINS) {
+    if (cand.toLowerCase() === s) return cand;
+  }
+  return 'Normal';
+}
+
+function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
+  const merged: PageSetup = {
+    ...currentPageSetup,
+    ...(setup || {}),
+  };
+  merged.page_size = normalizePageSize(merged.page_size);
+  merged.orientation = String(merged.orientation || '').toLowerCase() === 'landscape' ? 'landscape' : 'portrait';
+  merged.margin = normalizeMargin(merged.margin);
+  merged.header_text = String(merged.header_text ?? '');
+  merged.footer_text = String(merged.footer_text ?? '');
+  merged.show_page_numbers = merged.show_page_numbers !== false;
+
+  currentPageSetup = merged;
+
+  if (pageSheetEl) {
+    pageSheetEl.setAttribute('data-size', merged.page_size);
+    pageSheetEl.setAttribute('data-orientation', merged.orientation);
+    pageSheetEl.setAttribute('data-margin', merged.margin);
+  }
+
+  if (pageHeaderEl && pageHeaderEl.textContent !== merged.header_text) {
+    pageHeaderEl.textContent = merged.header_text;
+  }
+  if (pageFooterEl && pageFooterEl.textContent !== merged.footer_text) {
+    pageFooterEl.textContent = merged.footer_text;
+  }
+  if (pageMetricsBadgeEl) {
+    const oriLabel = merged.orientation === 'landscape' ? 'Landscape' : 'Portrait';
+    pageMetricsBadgeEl.textContent = `${merged.page_size} · ${oriLabel} · ${merged.margin}`;
+  }
+  updatePageCountEstimate();
+}
+
+function updatePageCountEstimate(): void {
+  if (!pageNumberIndicatorEl) return;
+  if (!currentPageSetup.show_page_numbers) {
+    pageNumberIndicatorEl.style.display = 'none';
+    return;
+  }
+  pageNumberIndicatorEl.style.display = '';
+  let pageBreaks = 0;
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === 'pageBreak') pageBreaks += 1;
+  });
+  const totalPages = Math.max(1, pageBreaks + 1);
+  pageNumberIndicatorEl.textContent = totalPages > 1 ? `Page 1 of ${totalPages}` : 'Page 1';
+}
+
+function setZoom(pct: number): number {
+  const raw = Number(pct);
+  if (!Number.isFinite(raw) || raw <= 0) return Math.round(currentZoom * 100);
+  const scale = raw >= 10 ? raw / 100 : raw;
+  currentZoom = Math.min(3.0, Math.max(0.25, scale));
+  document.documentElement.style.setProperty('--zoom', String(currentZoom));
+  if (pageSheetEl) {
+    pageSheetEl.style.zoom = String(currentZoom);
+  }
+  return Math.round(currentZoom * 100);
+}
+
+function setTheme(themeObj: string | Record<string, unknown>): void {
+  let mode: 'light' | 'dark' = 'light';
+  const rootStyle = document.documentElement.style;
+
+  if (typeof themeObj === 'string') {
+    mode = themeObj.toLowerCase() === 'dark' ? 'dark' : 'light';
+  } else if (themeObj && typeof themeObj === 'object') {
+    const rawMode = String(themeObj.mode || themeObj.theme || themeObj.name || '').toLowerCase();
+    if (rawMode === 'dark') mode = 'dark';
+
+    const tokenMap: Record<string, string> = {
+      deskBg: '--desk-bg',
+      desk_bg: '--desk-bg',
+      pageBg: '--page-bg',
+      page_bg: '--page-bg',
+      bg: '--page-bg',
+      pageFg: '--page-fg',
+      page_fg: '--page-fg',
+      fg: '--page-fg',
+      muted: '--page-muted',
+      accent: '--accent',
+      border: '--border-subtle',
+    };
+
+    for (const [key, cssVar] of Object.entries(tokenMap)) {
+      const val = themeObj[key];
+      if (typeof val === 'string' && val.trim()) {
+        rootStyle.setProperty(cssVar, val.trim());
+      }
+    }
+  }
+
+  document.body.setAttribute('data-theme', mode);
+}
+
+pageHeaderEl?.addEventListener('input', () => {
+  currentPageSetup.header_text = pageHeaderEl.textContent || '';
+  if (!suppressDirty) {
+    isDirty = true;
+    notifyContentChanged();
+  }
+});
+
+pageFooterEl?.addEventListener('input', () => {
+  currentPageSetup.footer_text = pageFooterEl.textContent || '';
+  if (!suppressDirty) {
+    isDirty = true;
+    notifyContentChanged();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Outline, Stats, Selection State & Track Changes Emissions
+// ---------------------------------------------------------------------------
+
+function extractOutline(): Array<{ index: number; level: number; text: string; pos: number }> {
+  const headings: Array<{ index: number; level: number; text: string; pos: number }> = [];
+  let idx = 0;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name === 'heading') {
+      headings.push({
+        index: idx,
+        level: Number(node.attrs.level || 1),
+        text: node.textContent.trim() || `(Heading ${node.attrs.level || 1})`,
+        pos,
+      });
+      idx += 1;
+    }
+  });
+  return headings;
+}
+
+function extractStats(): { words: number; chars: number; charsNoSpaces: number; paragraphs: number; pages: number } {
+  const fullText = editor.state.doc.textBetween(0, editor.state.doc.content.size, '\n', ' ');
+  const trimmed = fullText.trim();
+  const words = trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
+  const chars = fullText.length;
+  const charsNoSpaces = fullText.replace(/\s+/g, '').length;
+  let paragraphs = 0;
+  let pageBreaks = 0;
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === 'paragraph' || node.type.name === 'heading') paragraphs += 1;
+    if (node.type.name === 'pageBreak') pageBreaks += 1;
+  });
+  return {
+    words,
+    chars,
+    charsNoSpaces,
+    paragraphs,
+    pages: Math.max(1, pageBreaks + 1),
+  };
+}
+
+function emitSelectionState(): void {
+  const tsAttrs = editor.getAttributes('textStyle') || {};
+  const paraAttrs = editor.isActive('heading')
+    ? editor.getAttributes('heading')
+    : editor.getAttributes('paragraph');
+
+  const headingLevel = [1, 2, 3, 4, 5, 6].find((lvl) => editor.isActive('heading', { level: lvl })) || 0;
+  const textAlign =
+    ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) || 'left';
+
+  notifySelectionState({
+    bold: editor.isActive('bold'),
+    italic: editor.isActive('italic'),
+    underline: editor.isActive('underline'),
+    strike: editor.isActive('strike'),
+    code: editor.isActive('code'),
+    superscript: editor.isActive('superscript'),
+    subscript: editor.isActive('subscript'),
+    link: editor.isActive('link'),
+    bulletList: editor.isActive('bulletList'),
+    orderedList: editor.isActive('orderedList'),
+    taskList: editor.isActive('taskList'),
+    blockquote: editor.isActive('blockquote'),
+    codeBlock: editor.isActive('codeBlock'),
+    inTable: editor.isActive('table'),
+    headingLevel,
+    textAlign,
+    color: tsAttrs.color || null,
+    fontFamily: tsAttrs.fontFamily || null,
+    fontSize: tsAttrs.fontSize || null,
+    highlight: editor.getAttributes('highlight')?.color || null,
+    lineHeight: paraAttrs?.lineHeight ?? null,
+    trackChangesEnabled: Boolean(editor.storage.trackChanges?.enabled),
+    canUndo: editor.can().undo(),
+    canRedo: editor.can().redo(),
+    hasSelection: !editor.state.selection.empty,
+  });
+}
+
+function emitDocumentDerivedUpdates(): void {
+  updatePageCountEstimate();
+  notifyOutline(extractOutline());
+  notifyStats(extractStats());
+  notifyTrackChanges(listTrackChanges(editor) as unknown as Array<Record<string, unknown>>);
+  emitSelectionState();
+  updateFloatingReviewBar();
+}
+
+// ---------------------------------------------------------------------------
+// Floating Review Bar (Track Changes + Comments)
+// ---------------------------------------------------------------------------
+
+function inspectMarksAtCursor(): {
+  changeId: string | null;
+  changeKind: 'insertion' | 'deletion' | null;
+  changeAuthor: string;
+  commentId: string | null;
+} {
+  const { state } = editor;
+  const { $from } = state.selection;
+  const candidates = [
+    ...$from.marks(),
+    ...($from.nodeBefore?.marks || []),
+    ...($from.nodeAfter?.marks || []),
+  ];
+
+  let changeId: string | null = null;
+  let changeKind: 'insertion' | 'deletion' | null = null;
+  let changeAuthor = '';
+  let commentId: string | null = null;
+
+  for (const m of candidates) {
+    if (!changeId && (m.type.name === 'insertion' || m.type.name === 'deletion')) {
+      changeId = String(m.attrs.changeId || '');
+      changeKind = m.type.name as 'insertion' | 'deletion';
+      changeAuthor = String(m.attrs.author || '');
+    }
+    if (!commentId && m.type.name === 'comment') {
+      commentId = String(m.attrs.commentId || '');
+    }
+  }
+
+  return { changeId: changeId || null, changeKind, changeAuthor, commentId: commentId || null };
+}
+
+function updateFloatingReviewBar(): void {
+  if (!reviewBarEl) return;
+  const info = inspectMarksAtCursor();
+  activeReviewChangeId = info.changeId;
+  activeReviewCommentId = info.commentId;
+
+  if (!info.changeId && !info.commentId) {
+    reviewBarEl.classList.add('hidden');
+    return;
+  }
+
+  const parts: string[] = [];
+  if (info.changeId) {
+    const tag = info.changeKind === 'deletion' ? 'Deleted' : 'Inserted';
+    parts.push(info.changeAuthor ? `${tag} · ${info.changeAuthor}` : tag);
+  }
+  if (info.commentId) {
+    parts.push(`Comment ${info.commentId}`);
+  }
+  reviewLabelEl.textContent = parts.join(' | ');
+
+  reviewAcceptBtn.classList.toggle('hidden', !info.changeId);
+  reviewRejectBtn.classList.toggle('hidden', !info.changeId);
+  reviewCommentBtn.classList.toggle('hidden', !info.commentId);
+
+  reviewBarEl.classList.remove('hidden');
+
+  try {
+    const coords = editor.view.coordsAtPos(editor.state.selection.from);
+    const barRect = reviewBarEl.getBoundingClientRect();
+    const topAbove = coords.top - barRect.height - 10;
+    const top = topAbove >= 8 ? topAbove : Math.min(window.innerHeight - barRect.height - 8, coords.bottom + 10);
+    const left = Math.max(8, Math.min(window.innerWidth - barRect.width - 8, coords.left));
+    reviewBarEl.style.top = `${Math.round(top)}px`;
+    reviewBarEl.style.left = `${Math.round(left)}px`;
+  } catch {
+    reviewBarEl.style.top = '16px';
+    reviewBarEl.style.left = '16px';
+  }
+}
+
+reviewAcceptBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  if (activeReviewChangeId) {
+    acceptChange(editor, activeReviewChangeId);
+    emitDocumentDerivedUpdates();
+  }
+});
+
+reviewRejectBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  if (activeReviewChangeId) {
+    rejectChange(editor, activeReviewChangeId);
+    emitDocumentDerivedUpdates();
+  }
+});
+
+reviewCommentBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  if (activeReviewCommentId) {
+    notifyCommentClicked(activeReviewCommentId);
+  }
+});
+
+document.getElementById('editor')?.addEventListener('click', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  const anchor = target?.closest?.('.comment-anchor[data-comment-id]') as HTMLElement | null;
+  if (anchor) {
+    const cid = anchor.getAttribute('data-comment-id') || '';
+    if (cid) notifyCommentClicked(cid);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Find & Replace Helpers
+// ---------------------------------------------------------------------------
+
+interface TextChunk {
+  pos: number;
+  text: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+function buildSearchIndex(): { fullText: string; chunks: TextChunk[] } {
+  const chunks: TextChunk[] = [];
+  let fullText = '';
+
+  editor.state.doc.descendants((node, pos) => {
+    if (node.isTextblock) {
+      if (chunks.length > 0 && fullText.length > 0 && !fullText.endsWith('\n')) {
+        fullText += '\n';
+      }
+      return true;
+    }
+    if (node.isText && node.text) {
+      const startOffset = fullText.length;
+      fullText += node.text;
+      const endOffset = fullText.length;
+      chunks.push({ pos, text: node.text, startOffset, endOffset });
+    }
+    return true;
+  });
+
+  return { fullText, chunks };
+}
+
+function linearOffsetToDocPos(chunks: TextChunk[], offset: number): number {
+  for (const c of chunks) {
+    if (offset >= c.startOffset && offset <= c.endOffset) {
+      return c.pos + (offset - c.startOffset);
+    }
+  }
+  return 1;
+}
+
+function docPosToLinearOffset(chunks: TextChunk[], docPos: number): number {
+  for (const c of chunks) {
+    const chunkEnd = c.pos + c.text.length;
+    if (docPos >= c.pos && docPos <= chunkEnd) {
+      return c.startOffset + (docPos - c.pos);
+    }
+  }
+  return 0;
+}
+
+function findMatches(query: string, caseSensitive: boolean): Array<{ from: number; to: number; startOffset: number }> {
+  if (!query) return [];
+  const { fullText, chunks } = buildSearchIndex();
+  const hay = caseSensitive ? fullText : fullText.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const results: Array<{ from: number; to: number; startOffset: number }> = [];
+
+  let idx = 0;
+  while (idx <= hay.length - needle.length) {
+    const foundIdx = hay.indexOf(needle, idx);
+    if (foundIdx === -1) break;
+    const from = linearOffsetToDocPos(chunks, foundIdx);
+    const to = linearOffsetToDocPos(chunks, foundIdx + needle.length);
+    results.push({ from, to, startOffset: foundIdx });
+    idx = foundIdx + Math.max(1, needle.length);
+  }
+  return results;
+}
+
+function scrollSelectionIntoView(from: number, to: number): void {
+  const tr = editor.state.tr.setSelection(TextSelection.create(editor.state.doc, from, to));
+  editor.view.dispatch(tr.scrollIntoView());
+  editor.commands.focus();
+}
+
+function findNext(query: string, caseSensitive = false, forward = true): { found: boolean; index: number; total: number } {
+  const matches = findMatches(query, caseSensitive);
+  if (matches.length === 0) return { found: false, index: -1, total: 0 };
+
+  const { chunks } = buildSearchIndex();
+  const curFromOffset = docPosToLinearOffset(chunks, editor.state.selection.from);
+  const curToOffset = docPosToLinearOffset(chunks, editor.state.selection.to);
+
+  let chosenIdx = 0;
+  if (forward) {
+    const nextIdx = matches.findIndex((m) => m.startOffset >= curToOffset);
+    chosenIdx = nextIdx >= 0 ? nextIdx : 0;
+  } else {
+    let prevIdx = -1;
+    for (let i = matches.length - 1; i >= 0; i -= 1) {
+      if (matches[i].startOffset < curFromOffset) {
+        prevIdx = i;
+        break;
+      }
+    }
+    chosenIdx = prevIdx >= 0 ? prevIdx : matches.length - 1;
+  }
+
+  const target = matches[chosenIdx];
+  scrollSelectionIntoView(target.from, target.to);
+  return { found: true, index: chosenIdx, total: matches.length };
+}
+
+function replaceCurrent(
+  query: string,
+  replacement: string,
+  caseSensitive = false
+): { replaced: boolean; total: number } {
+  if (!query) return { replaced: false, total: 0 };
+  const { from, to } = editor.state.selection;
+  const selected = editor.state.doc.textBetween(from, to, '\n', '');
+  const matchesCur = caseSensitive ? selected === query : selected.toLowerCase() === query.toLowerCase();
+
+  if (matchesCur && from < to) {
+    const tr = editor.state.tr.insertText(replacement, from, to);
+    editor.view.dispatch(tr);
+    const after = findNext(query, caseSensitive, true);
+    return { replaced: true, total: after.total };
+  }
+
+  const next = findNext(query, caseSensitive, true);
+  return { replaced: false, total: next.total };
+}
+
+function replaceAll(query: string, replacement: string, caseSensitive = false): { count: number } {
+  const matches = findMatches(query, caseSensitive);
+  if (matches.length === 0) return { count: 0 };
+
+  const tr = editor.state.tr;
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const m = matches[i];
+    tr.insertText(replacement, m.from, m.to);
+  }
+  editor.view.dispatch(tr);
+  return { count: matches.length };
+}
+
+// ---------------------------------------------------------------------------
+// Command Dispatcher
+// ---------------------------------------------------------------------------
+
+function extractArg<T = any>(args: any, key?: string): T {
+  if (args && typeof args === 'object' && !Array.isArray(args) && key && key in args) {
+    return args[key] as T;
+  }
+  return args as T;
+}
+
+function execCommand(cmd: string, args?: any): boolean {
+  const c = editor.chain().focus();
+
+  switch (cmd) {
+    case 'undo':
+      return editor.commands.undo();
+    case 'redo':
+      return editor.commands.redo();
+    case 'toggleBold':
+      return c.toggleBold().run();
+    case 'toggleItalic':
+      return c.toggleItalic().run();
+    case 'toggleUnderline':
+      return c.toggleUnderline().run();
+    case 'toggleStrike':
+      return c.toggleStrike().run();
+    case 'toggleCode':
+      return c.toggleCode().run();
+    case 'toggleSuperscript':
+      return c.toggleSuperscript().run();
+    case 'toggleSubscript':
+      return c.toggleSubscript().run();
+    case 'setColor': {
+      const color = String(extractArg(args, 'color') || '');
+      return color ? c.setColor(color).run() : c.unsetColor().run();
+    }
+    case 'unsetColor':
+      return c.unsetColor().run();
+    case 'setHighlight': {
+      const color = extractArg<string>(args, 'color');
+      return color ? c.setHighlight({ color }).run() : c.toggleHighlight().run();
+    }
+    case 'unsetHighlight':
+      return c.unsetHighlight().run();
+    case 'setFontFamily': {
+      const fam = String(extractArg(args, 'fontFamily') || '');
+      return fam ? c.setFontFamily(fam).run() : c.unsetFontFamily().run();
+    }
+    case 'setFontSize': {
+      const size = String(extractArg(args, 'fontSize') || '');
+      return size ? c.setFontSize(size).run() : c.unsetFontSize().run();
+    }
+    case 'setTextAlign': {
+      const align = String(extractArg(args, 'align') || 'left');
+      return c.setTextAlign(align).run();
+    }
+    case 'setHeading': {
+      const level = Number(extractArg(args, 'level') || 1) as 1 | 2 | 3 | 4 | 5 | 6;
+      return c.toggleHeading({ level }).run();
+    }
+    case 'setParagraph':
+      return c.setParagraph().run();
+    case 'setLineHeight': {
+      const lh = extractArg(args, 'lineHeight');
+      return c.setLineHeight(lh).run();
+    }
+    case 'toggleBulletList':
+      return c.toggleBulletList().run();
+    case 'toggleOrderedList':
+      return c.toggleOrderedList().run();
+    case 'toggleTaskList':
+      return c.toggleTaskList().run();
+    case 'toggleBlockquote':
+      return c.toggleBlockquote().run();
+    case 'toggleCodeBlock':
+      return c.toggleCodeBlock().run();
+    case 'setHorizontalRule':
+      return c.setHorizontalRule().run();
+    case 'setLink': {
+      const href = String(extractArg(args, 'href') || '').trim();
+      if (!href) return c.unsetLink().run();
+      return c.extendMarkRange('link').setLink({ href }).run();
+    }
+    case 'unsetLink':
+      return c.unsetLink().run();
+    case 'clearFormatting':
+      return c.unsetAllMarks().clearNodes().run();
+    case 'tableAddRowAfter':
+      return c.addRowAfter().run();
+    case 'tableAddRowBefore':
+      return c.addRowBefore().run();
+    case 'tableDeleteRow':
+      return c.deleteRow().run();
+    case 'tableAddColAfter':
+      return c.addColumnAfter().run();
+    case 'tableAddColBefore':
+      return c.addColumnBefore().run();
+    case 'tableDeleteCol':
+      return c.deleteColumn().run();
+    case 'tableMergeCells':
+      return c.mergeCells().run();
+    case 'tableSplitCell':
+      return c.splitCell().run();
+    case 'tableToggleHeaderRow':
+      return c.toggleHeaderRow().run();
+    case 'tableSetCellBg': {
+      const bg = extractArg<string | null>(args, 'color') ?? extractArg<string | null>(args, 'backgroundColor');
+      return c.setCellAttribute('backgroundColor', bg || null).run();
+    }
+    default:
+      console.warn(`[editorAPI] Unknown command: ${cmd}`);
+      return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public window.editorAPI
+// ---------------------------------------------------------------------------
+
+const editorAPI = {
+  loadPayload(payload: any): boolean {
+    const data = typeof payload === 'string' ? JSON.parse(payload) : payload || {};
+    const rawDoc = data.doc && typeof data.doc === 'object' ? data.doc : { type: 'doc', content: [{ type: 'paragraph' }] };
+    const cleanDoc = sanitizeProseMirrorNode(rawDoc) || { type: 'doc', content: [{ type: 'paragraph' }] };
+
+    currentComments = Array.isArray(data.comments) ? data.comments : [];
+    const resolvedIds = currentComments
+      .filter((c) => c && c.resolved)
+      .map((c) => String(c.id || '').trim())
+      .filter(Boolean);
+
+    suppressDirty = true;
+    try {
+      applyPageSetupToDOM(data.page_setup || DEFAULT_PAGE_SETUP);
+      setResolvedComments(resolvedIds);
+      editor.commands.setContent(cleanDoc, false);
+      syncResolvedCommentDOM();
+      isDirty = false;
+    } finally {
+      suppressDirty = false;
+    }
+
+    emitDocumentDerivedUpdates();
+    return true;
+  },
+
+  getPayload(): { doc: Record<string, unknown>; comments: Array<Record<string, unknown>>; page_setup: PageSetup } {
+    currentPageSetup.header_text = pageHeaderEl?.textContent || '';
+    currentPageSetup.footer_text = pageFooterEl?.textContent || '';
+    return {
+      doc: editor.getJSON() as Record<string, unknown>,
+      comments: currentComments,
+      page_setup: { ...currentPageSetup },
+    };
+  },
+
+  isDirty(): boolean {
+    return isDirty;
+  },
+
+  clearDirty(): void {
+    isDirty = false;
+  },
+
+  execCommand,
+
+  insertTable(rows = 3, cols = 3): boolean {
+    return editor
+      .chain()
+      .focus()
+      .insertTable({
+        rows: Math.max(1, Number(rows) || 3),
+        cols: Math.max(1, Number(cols) || 3),
+        withHeaderRow: true,
+      })
+      .run();
+  },
+
+  insertImage(attrs: Record<string, unknown>): boolean {
+    if (!attrs || !attrs.src) return false;
+    return editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: 'image',
+        attrs: {
+          src: String(attrs.src),
+          alt: attrs.alt ? String(attrs.alt) : '',
+          width: attrs.width ?? null,
+          height: attrs.height ?? null,
+          align: attrs.align ? String(attrs.align) : 'center',
+          wrap: attrs.wrap ? String(attrs.wrap) : 'block',
+          caption: attrs.caption ? String(attrs.caption) : null,
+        },
+      })
+      .run();
+  },
+
+  insertPageBreak(orientation: 'portrait' | 'landscape' | null = null): boolean {
+    return editor.chain().focus().setPageBreak(orientation ?? null).run();
+  },
+
+  insertMath(latex = '', block = false): boolean {
+    if (block) {
+      return editor.chain().focus().setMathBlock(String(latex || '')).run();
+    }
+    return editor.chain().focus().setMathInline(String(latex || '')).run();
+  },
+
+  insertTextAtCursor(text: string): boolean {
+    return editor.chain().focus().insertContent(String(text ?? '')).run();
+  },
+
+  getSelectedText(): string {
+    const { from, to } = editor.state.selection;
+    if (from === to) return '';
+    return editor.state.doc.textBetween(from, to, '\n', ' ');
+  },
+
+  setZoom,
+  setTheme,
+
+  setPageSetup(setup: Partial<PageSetup>): PageSetup {
+    applyPageSetupToDOM(setup);
+    isDirty = true;
+    notifyContentChanged();
+    return { ...currentPageSetup };
+  },
+
+  setTrackChanges(enabled: boolean): boolean {
+    editor.storage.trackChanges.enabled = Boolean(enabled);
+    emitSelectionState();
+    return editor.storage.trackChanges.enabled;
+  },
+
+  setAuthor(author: string): string {
+    editor.storage.trackChanges.author = String(author || 'User');
+    return editor.storage.trackChanges.author;
+  },
+
+  applyAISuggestion(hunks: SuggestionHunk[], replaceSelection = true): boolean {
+    const ok = applySuggestionHunks(editor, hunks, replaceSelection);
+    if (ok) emitDocumentDerivedUpdates();
+    return ok;
+  },
+
+  acceptChange(changeId: string): boolean {
+    const ok = acceptChange(editor, changeId);
+    if (ok) emitDocumentDerivedUpdates();
+    return ok;
+  },
+
+  rejectChange(changeId: string): boolean {
+    const ok = rejectChange(editor, changeId);
+    if (ok) emitDocumentDerivedUpdates();
+    return ok;
+  },
+
+  acceptAllChanges(): boolean {
+    const ok = acceptAllChanges(editor);
+    if (ok) emitDocumentDerivedUpdates();
+    return ok;
+  },
+
+  rejectAllChanges(): boolean {
+    const ok = rejectAllChanges(editor);
+    if (ok) emitDocumentDerivedUpdates();
+    return ok;
+  },
+
+  addCommentOnSelection(commentId: string): { ok: boolean; commentId: string; quote: string } {
+    const cid = String(commentId || '').trim();
+    if (!cid) return { ok: false, commentId: '', quote: '' };
+
+    let { from, to } = editor.state.selection;
+    if (from === to) {
+      // Expand empty caret to surrounding word if possible
+      const $pos = editor.state.selection.$from;
+      const parentText = $pos.parent.textBetween(0, $pos.parent.content.size, '', '');
+      const offset = $pos.parentOffset;
+      let start = offset;
+      let end = offset;
+      while (start > 0 && /\w/.test(parentText[start - 1])) start -= 1;
+      while (end < parentText.length && /\w/.test(parentText[end])) end += 1;
+      if (end > start) {
+        const blockStart = $pos.start();
+        from = blockStart + start;
+        to = blockStart + end;
+        editor.commands.setTextSelection({ from, to });
+      }
+    }
+
+    const quote = from < to ? editor.state.doc.textBetween(from, to, ' ', ' ') : '';
+    const ok = from < to ? editor.chain().focus().setComment(cid).run() : false;
+    if (ok) {
+      syncResolvedCommentDOM();
+      updateFloatingReviewBar();
+    }
+    return { ok, commentId: cid, quote };
+  },
+
+  removeCommentMark(commentId: string): boolean {
+    const ok = editor.commands.unsetComment(String(commentId || ''));
+    if (ok) {
+      syncResolvedCommentDOM();
+      updateFloatingReviewBar();
+    }
+    return ok;
+  },
+
+  setCommentsMeta(comments: Array<Record<string, unknown>>): void {
+    currentComments = Array.isArray(comments) ? comments : [];
+    const resolvedIds = currentComments
+      .filter((c) => c && c.resolved)
+      .map((c) => String(c.id || '').trim())
+      .filter(Boolean);
+    setResolvedComments(resolvedIds);
+  },
+
+  scrollToComment(commentId: string): boolean {
+    const cid = String(commentId || '').trim();
+    if (!cid) return false;
+
+    const markType = editor.state.schema.marks.comment;
+    if (markType) {
+      let targetFrom = -1;
+      let targetTo = -1;
+      editor.state.doc.descendants((node, pos) => {
+        if (targetFrom !== -1 || !node.isText) return;
+        const found = node.marks.find((m) => m.type === markType && m.attrs.commentId === cid);
+        if (found) {
+          targetFrom = pos;
+          targetTo = pos + node.nodeSize;
+        }
+      });
+      if (targetFrom !== -1) {
+        scrollSelectionIntoView(targetFrom, targetTo);
+      }
+    }
+
+    const el = document.querySelector<HTMLElement>(`.comment-anchor[data-comment-id="${CSS.escape(cid)}"]`);
+    if (!el) return false;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('comment-flash');
+    window.setTimeout(() => el.classList.remove('comment-flash'), 1200);
+    return true;
+  },
+
+  scrollToHeading(index: number): boolean {
+    const outline = extractOutline();
+    const item = outline[Number(index)];
+    if (!item) return false;
+    scrollSelectionIntoView(item.pos + 1, item.pos + 1);
+    const domHeadings = document.querySelectorAll<HTMLElement>('#editor .ProseMirror h1, #editor .ProseMirror h2, #editor .ProseMirror h3, #editor .ProseMirror h4, #editor .ProseMirror h5, #editor .ProseMirror h6');
+    const targetEl = domHeadings[Number(index)];
+    targetEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return true;
+  },
+
+  scrollToChange(changeId: string): boolean {
+    const cid = String(changeId || '').trim();
+    if (!cid) return false;
+    const changes = listTrackChanges(editor);
+    const hit = changes.find((c) => c.changeId === cid);
+    if (!hit) return false;
+    scrollSelectionIntoView(hit.from, hit.to);
+    const el = document.querySelector<HTMLElement>(`[data-change-id="${CSS.escape(cid)}"]`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return true;
+  },
+
+  findNext,
+  replaceCurrent,
+  replaceAll,
+};
+
+window.editorAPI = editorAPI;
+
+// ---------------------------------------------------------------------------
+// Connect QWebChannel & Emit Initial State
+// ---------------------------------------------------------------------------
+
+initQtBridge(() => {
+  emitDocumentDerivedUpdates();
+});
+
+// Emit initial outline/stats/selection even in standalone browser mode
+emitDocumentDerivedUpdates();
