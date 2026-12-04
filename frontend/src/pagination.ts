@@ -1,0 +1,433 @@
+import { Extension } from '@tiptap/core';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet, EditorView } from '@tiptap/pm/view';
+
+// ---------------------------------------------------------------------------
+// Types & Constants
+// ---------------------------------------------------------------------------
+
+export interface PageSetupLike {
+  page_size: string;
+  orientation: 'portrait' | 'landscape';
+  margin: string;
+  header_text: string;
+  footer_text: string;
+  show_page_numbers: boolean;
+}
+
+export interface PaginationInfo {
+  pageCount: number;
+  currentPage: number;
+  viewMode: 'print' | 'continuous';
+}
+
+export interface PaginationOptions {
+  getPageSetup: () => PageSetupLike;
+  onPaginationChanged?: (info: PaginationInfo) => void;
+}
+
+interface PageRange {
+  page: number;
+  from: number;
+  to: number;
+}
+
+interface AutoBreakSpec {
+  pos: number;
+  endingPage: number;
+  startingPage: number;
+  fillerPx: number;
+  headerText: string;
+  footerText: string;
+  showPageNumbers: boolean;
+}
+
+interface PaginationPluginState {
+  decorations: DecorationSet;
+  breaks: AutoBreakSpec[];
+  pageRanges: PageRange[];
+  pageCount: number;
+}
+
+const PAGE_DIMENSIONS: Record<string, { width: number; height: number }> = {
+  letter: { width: 816, height: 1056 },
+  a4: { width: 794, height: 1122 },
+  legal: { width: 816, height: 1344 },
+  executive: { width: 696, height: 1008 },
+  narrow: { width: 672, height: 1056 },
+  wide: { width: 960, height: 1056 },
+};
+
+const MARGIN_PAD_Y: Record<string, number> = {
+  normal: 72,
+  narrow: 48,
+  wide: 96,
+};
+
+export const paginationPluginKey = new PluginKey<PaginationPluginState>('pagination');
+
+// ---------------------------------------------------------------------------
+// Module-level State & Accessors
+// ---------------------------------------------------------------------------
+
+let currentViewMode: 'print' | 'continuous' = 'print';
+let currentPageCount = 1;
+let currentPageRanges: PageRange[] = [{ page: 1, from: 0, to: 0 }];
+let activeEditorView: EditorView | null = null;
+let activeOptions: PaginationOptions | null = null;
+let pendingRafId: number | null = null;
+let lastSignature = '';
+
+export function setViewMode(mode: 'print' | 'continuous'): void {
+  currentViewMode = mode === 'continuous' ? 'continuous' : 'print';
+}
+
+export function getViewMode(): 'print' | 'continuous' {
+  return currentViewMode;
+}
+
+export function getPageCount(): number {
+  return currentPageCount;
+}
+
+export function getCurrentPage(selectionPos: number): number {
+  if (!currentPageRanges.length) return 1;
+  const pos = Math.max(0, Number(selectionPos) || 0);
+  for (let i = currentPageRanges.length - 1; i >= 0; i -= 1) {
+    const r = currentPageRanges[i];
+    if (pos >= r.from && pos < r.to) {
+      return r.page;
+    }
+  }
+  const last = currentPageRanges[currentPageRanges.length - 1];
+  if (pos >= last.from) return last.page;
+  return currentPageRanges[0].page;
+}
+
+export function refreshPagination(view?: EditorView): void {
+  const target = view || activeEditorView;
+  if (!target || (target as unknown as { isDestroyed?: boolean }).isDestroyed) return;
+  scheduleMeasure(target);
+}
+
+// ---------------------------------------------------------------------------
+// Height & DOM Helpers
+// ---------------------------------------------------------------------------
+
+function computeBodyHeight(
+  pageSize: string,
+  orientation: 'portrait' | 'landscape',
+  margin: string
+): number {
+  const dims = PAGE_DIMENSIONS[String(pageSize || 'letter').toLowerCase()] || PAGE_DIMENSIONS.letter;
+  const pageHeight = orientation === 'landscape' ? dims.width : dims.height;
+  const padY = MARGIN_PAD_Y[String(margin || 'normal').toLowerCase()] ?? 72;
+  return Math.max(320, pageHeight - (110 + padY));
+}
+
+function createAutoBreakDOM(spec: AutoBreakSpec): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'auto-page-break-gap sheet-break-gap';
+  wrap.contentEditable = 'false';
+  wrap.setAttribute('data-pagination-widget', 'true');
+
+  const filler = document.createElement('div');
+  filler.className = 'auto-page-filler';
+  filler.style.height = `${Math.round(spec.fillerPx)}px`;
+
+  const footer = document.createElement('div');
+  footer.className = 'sheet-break-footer';
+  const footerText = document.createElement('span');
+  footerText.className = 'sheet-break-footer-text';
+  footerText.textContent = spec.footerText;
+  const pageNum = document.createElement('span');
+  pageNum.className = 'sheet-break-page-num';
+  pageNum.textContent = spec.showPageNumbers ? `Page ${spec.endingPage}` : '';
+  footer.appendChild(footerText);
+  footer.appendChild(pageNum);
+
+  const band = document.createElement('div');
+  band.className = 'sheet-break-band';
+
+  const header = document.createElement('div');
+  header.className = 'sheet-break-header';
+  const headerText = document.createElement('span');
+  headerText.className = 'sheet-break-header-text';
+  headerText.textContent = spec.headerText;
+  header.appendChild(headerText);
+
+  wrap.appendChild(filler);
+  wrap.appendChild(footer);
+  wrap.appendChild(band);
+  wrap.appendChild(header);
+  return wrap;
+}
+
+function updateExplicitBreakDOM(
+  domNode: Node | null,
+  headerText: string,
+  footerText: string,
+  pageNum: number,
+  showPageNumbers: boolean
+): void {
+  if (!(domNode instanceof HTMLElement)) return;
+  const footerEl = domNode.querySelector<HTMLElement>('.sheet-break-footer-text');
+  if (footerEl && footerEl.textContent !== footerText) {
+    footerEl.textContent = footerText;
+  }
+  const headerEl = domNode.querySelector<HTMLElement>('.sheet-break-header-text');
+  if (headerEl && headerEl.textContent !== headerText) {
+    headerEl.textContent = headerText;
+  }
+  const pageNumEl = domNode.querySelector<HTMLElement>('.sheet-break-page-num');
+  const expectedPageLabel = showPageNumbers ? `Page ${pageNum}` : '';
+  if (pageNumEl && pageNumEl.textContent !== expectedPageLabel) {
+    pageNumEl.textContent = expectedPageLabel;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Measurement & Decoration Update
+// ---------------------------------------------------------------------------
+
+function measureAndUpdate(view: EditorView): void {
+  if (!view || (view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
+  const opts = activeOptions;
+  if (!opts) return;
+
+  const setup = opts.getPageSetup();
+  const pageSize = String(setup.page_size || 'Letter');
+  const baseOrientation: 'portrait' | 'landscape' =
+    setup.orientation === 'landscape' ? 'landscape' : 'portrait';
+  const margin = String(setup.margin || 'Normal');
+  const headerText = String(setup.header_text ?? '');
+  const footerText = String(setup.footer_text ?? '');
+  const showPageNumbers = setup.show_page_numbers !== false;
+
+  let activeOrientation: 'portrait' | 'landscape' = baseOrientation;
+  let bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin);
+
+  const breaks: AutoBreakSpec[] = [];
+  const pageRanges: PageRange[] = [];
+
+  let pageNum = 1;
+  let acc = 0;
+  let currentPageStart = 0;
+  const { doc } = view.state;
+
+  doc.forEach((node, offset) => {
+    const typeName = node.type.name;
+
+    if (typeName === 'pageBreak' || typeName === 'sectionBreak') {
+      const domNode = view.nodeDOM(offset);
+      updateExplicitBreakDOM(domNode, headerText, footerText, pageNum, showPageNumbers);
+
+      const nodeOri = node.attrs?.orientation;
+      if (nodeOri === 'portrait' || nodeOri === 'landscape') {
+        activeOrientation = nodeOri;
+        bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin);
+      }
+
+      const nextPos = offset + node.nodeSize;
+      pageRanges.push({ page: pageNum, from: currentPageStart, to: nextPos });
+      pageNum += 1;
+      currentPageStart = nextPos;
+      acc = 0;
+      return;
+    }
+
+    let blockH = 0;
+    const domNode = view.nodeDOM(offset);
+    if (domNode instanceof HTMLElement) {
+      const cs = window.getComputedStyle(domNode);
+      const mt = parseFloat(cs.marginTop || '0') || 0;
+      const mb = parseFloat(cs.marginBottom || '0') || 0;
+      blockH = domNode.offsetHeight + mt + mb;
+    }
+
+    if (currentViewMode === 'print') {
+      if (acc > 0 && acc + blockH > bodyHeight) {
+        const fillerPx = Math.max(0, Math.min(bodyHeight - acc, bodyHeight * 0.85));
+        breaks.push({
+          pos: offset,
+          endingPage: pageNum,
+          startingPage: pageNum + 1,
+          fillerPx,
+          headerText,
+          footerText,
+          showPageNumbers,
+        });
+        pageRanges.push({ page: pageNum, from: currentPageStart, to: offset });
+        pageNum += 1;
+        currentPageStart = offset;
+        acc = blockH > bodyHeight ? blockH % bodyHeight : blockH;
+      } else {
+        acc += blockH;
+        if (acc > bodyHeight) {
+          acc = acc % bodyHeight;
+        }
+      }
+    }
+  });
+
+  pageRanges.push({ page: pageNum, from: currentPageStart, to: doc.content.size });
+  const pageCount = Math.max(1, pageNum);
+
+  currentPageCount = pageCount;
+  currentPageRanges = pageRanges;
+
+  const breaksSig = breaks
+    .map((b) => `${b.pos}:${b.endingPage}:${Math.round(b.fillerPx)}`)
+    .join(',');
+  const signature = [
+    currentViewMode,
+    pageSize,
+    baseOrientation,
+    margin,
+    headerText,
+    footerText,
+    showPageNumbers ? '1' : '0',
+    String(pageCount),
+    breaksSig,
+  ].join('|');
+
+  if (signature === lastSignature) {
+    return;
+  }
+  lastSignature = signature;
+
+  const decos = breaks.map((b) =>
+    Decoration.widget(b.pos, () => createAutoBreakDOM(b), {
+      side: -1,
+      ignoreSelection: true,
+      key: `auto-break-${b.endingPage}-${b.pos}-${Math.round(b.fillerPx)}-${showPageNumbers ? 1 : 0}`,
+    })
+  );
+  const decorations = DecorationSet.create(doc, decos);
+
+  const tr = view.state.tr
+    .setMeta(paginationPluginKey, {
+      decorations,
+      breaks,
+      pageRanges,
+      pageCount,
+    })
+    .setMeta('addToHistory', false);
+  view.dispatch(tr);
+
+  opts.onPaginationChanged?.({
+    pageCount,
+    currentPage: getCurrentPage(view.state.selection.from),
+    viewMode: currentViewMode,
+  });
+}
+
+function scheduleMeasure(view: EditorView): void {
+  if (pendingRafId !== null) return;
+  pendingRafId = window.requestAnimationFrame(() => {
+    pendingRafId = null;
+    measureAndUpdate(view);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// TipTap PaginationExtension
+// ---------------------------------------------------------------------------
+
+export const PaginationExtension = Extension.create<PaginationOptions>({
+  name: 'pagination',
+
+  addOptions() {
+    return {
+      getPageSetup: () => ({
+        page_size: 'Letter',
+        orientation: 'portrait',
+        margin: 'Normal',
+        header_text: '',
+        footer_text: '',
+        show_page_numbers: true,
+      }),
+      onPaginationChanged: undefined,
+    };
+  },
+
+  addProseMirrorPlugins() {
+    activeOptions = this.options;
+
+    return [
+      new Plugin<PaginationPluginState>({
+        key: paginationPluginKey,
+
+        state: {
+          init() {
+            return {
+              decorations: DecorationSet.empty,
+              breaks: [],
+              pageRanges: [{ page: 1, from: 0, to: 0 }],
+              pageCount: 1,
+            };
+          },
+          apply(tr, prev) {
+            const meta = tr.getMeta(paginationPluginKey) as PaginationPluginState | undefined;
+            if (meta) {
+              return meta;
+            }
+            if (tr.docChanged) {
+              return {
+                ...prev,
+                decorations: prev.decorations.map(tr.mapping, tr.doc),
+              };
+            }
+            return prev;
+          },
+        },
+
+        props: {
+          decorations(state) {
+            return paginationPluginKey.getState(state)?.decorations ?? DecorationSet.empty;
+          },
+        },
+
+        view(editorView) {
+          activeEditorView = editorView;
+          lastSignature = '';
+
+          let resizeObserver: ResizeObserver | null = null;
+          if (typeof ResizeObserver !== 'undefined') {
+            resizeObserver = new ResizeObserver((entries) => {
+              for (const entry of entries) {
+                const target = entry.target as HTMLElement | null;
+                if (target && target.closest?.('[data-pagination-widget="true"]')) {
+                  continue;
+                }
+                scheduleMeasure(editorView);
+                break;
+              }
+            });
+            resizeObserver.observe(editorView.dom);
+          }
+
+          scheduleMeasure(editorView);
+
+          return {
+            update(view, prevState) {
+              if (!view.state.doc.eq(prevState.doc)) {
+                scheduleMeasure(view);
+              }
+            },
+            destroy() {
+              if (pendingRafId !== null) {
+                window.cancelAnimationFrame(pendingRafId);
+                pendingRafId = null;
+              }
+              resizeObserver?.disconnect();
+              if (activeEditorView === editorView) {
+                activeEditorView = null;
+              }
+            },
+          };
+        },
+      }),
+    ];
+  },
+});

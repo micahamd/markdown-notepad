@@ -667,6 +667,7 @@ class QtSpreadsheetTab(QWidget):
         self.meta: Dict[str, Any] = {}
         self._modified: bool = False
         self._is_dark: bool = False
+        self._accent: Optional[str] = None
         self._separators: List[QLabel] = []
 
         self.model = FormulaTableModel(rows=200, cols=26, parent=self)
@@ -823,23 +824,43 @@ class QtSpreadsheetTab(QWidget):
             btn.setFont(f)
         return btn
 
-    def apply_theme(self, dark: bool) -> None:
+    def apply_theme(self, dark: bool, accent: Optional[str] = None) -> None:
         """Apply light or dark theme styling to spreadsheet formula bar and separators."""
         self._is_dark = bool(dark)
+        self._accent = (accent or "").strip() or None
+        acc = self._accent
         if self._is_dark:
+            ref_border = acc or "#334155"
+            ref_fg = (
+                acc
+                if (acc and QColor(acc).isValid() and QColor(acc).lightness() >= 110)
+                else "#e2e8f0"
+            )
             self.cell_ref_label.setStyleSheet(
-                "QLabel { border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; "
-                "font-weight: bold; background: #1e293b; color: #e2e8f0; }"
+                f"QLabel {{ border: 1px solid {ref_border}; border-radius: 3px; padding: 2px 6px; "
+                f"font-weight: bold; background: #1e293b; color: {ref_fg}; }}"
             )
             self._fx_badge.setStyleSheet("color: #94a3b8; font-style: italic; font-weight: bold;")
             sep_style = "color: #475569; padding: 0px 2px;"
         else:
+            ref_border = acc or "#cbd5e1"
+            ref_fg = (
+                acc
+                if (acc and QColor(acc).isValid() and QColor(acc).lightness() <= 145)
+                else "#0f172a"
+            )
             self.cell_ref_label.setStyleSheet(
-                "QLabel { border: 1px solid #cbd5e1; border-radius: 3px; padding: 2px 6px; "
-                "font-weight: bold; background: #f8fafc; color: #0f172a; }"
+                f"QLabel {{ border: 1px solid {ref_border}; border-radius: 3px; padding: 2px 6px; "
+                f"font-weight: bold; background: #f8fafc; color: {ref_fg}; }}"
             )
             self._fx_badge.setStyleSheet("color: #64748b; font-style: italic; font-weight: bold;")
             sep_style = "color: #cbd5e1; padding: 0px 2px;"
+        if acc:
+            self.formula_edit.setStyleSheet(
+                f"QLineEdit:focus {{ border: 1px solid {acc}; }}"
+            )
+        else:
+            self.formula_edit.setStyleSheet("")
         for sep in self._separators:
             sep.setStyleSheet(sep_style)
 

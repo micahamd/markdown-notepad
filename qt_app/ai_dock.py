@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QSize, QThread, Signal, QTimer
-from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap, QTextCursor
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -29,9 +29,12 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLayout,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -118,6 +121,26 @@ def _format_timestamp(ts: str) -> str:
         return ""
 
 
+def _blend_hex(base_hex: str, overlay_hex: str, weight: float) -> str:
+    base = QColor(base_hex)
+    over = QColor(overlay_hex)
+    if not base.isValid() or not over.isValid():
+        return base_hex
+    w = max(0.0, min(1.0, float(weight)))
+    r = round(base.red() * (1.0 - w) + over.red() * w)
+    g = round(base.green() * (1.0 - w) + over.green() * w)
+    b = round(base.blue() * (1.0 - w) + over.blue() * w)
+    return QColor(r, g, b).name()
+
+
+def _contrast_fg(bg_hex: str) -> str:
+    c = QColor(bg_hex)
+    if not c.isValid():
+        return "#ffffff"
+    lum = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255.0
+    return "#0f172a" if lum > 0.62 else "#ffffff"
+
+
 # =============================================================================
 # Background Streaming Worker
 # =============================================================================
@@ -202,15 +225,22 @@ class AISettingsQtDialog(QDialog):
         self,
         parent: Optional[QWidget] = None,
         settings: Optional[AISettings] = None,
+        initial_tab: int = 0,
     ):
         super().__init__(parent)
         self.settings = settings if settings is not None else get_ai_settings()
+        self._harnesses: List[Dict[str, str]] = []
+        self._active_harness: str = ""
+        self._context_actions: List[Dict[str, Any]] = []
+        self._ctx_syncing: bool = False
         self.setWindowTitle("AI Assistant Settings")
-        self.setMinimumSize(560, 520)
-        self.resize(600, 560)
+        self.setMinimumSize(620, 540)
+        self.resize(660, 580)
 
         self._setup_ui()
         self._load_from_settings()
+        if 0 <= int(initial_tab) < self.tabs.count():
+            self.tabs.setCurrentIndex(int(initial_tab))
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -364,9 +394,28 @@ class AISettingsQtDialog(QDialog):
         self.history_limit_spin.setToolTip("Number of trailing messages included as context (0 = All)")
         gen_form.addRow("History Limit (0 = All):", self.history_limit_spin)
 
+        harness_row = QHBoxLayout()
+        harness_row.setSpacing(4)
         self.harness_combo = QComboBox(gen_tab)
         self.harness_combo.currentTextChanged.connect(self._on_harness_changed)
-        gen_form.addRow("Instruction Preset:", self.harness_combo)
+        harness_row.addWidget(self.harness_combo, 1)
+
+        self.new_harness_btn = QPushButton("+ New", gen_tab)
+        self.new_harness_btn.setToolTip("Create a new assistant preset")
+        self.new_harness_btn.clicked.connect(self._new_harness)
+        harness_row.addWidget(self.new_harness_btn)
+
+        self.rename_harness_btn = QPushButton("Rename", gen_tab)
+        self.rename_harness_btn.setToolTip("Rename the selected assistant preset")
+        self.rename_harness_btn.clicked.connect(self._rename_harness)
+        harness_row.addWidget(self.rename_harness_btn)
+
+        self.delete_harness_btn = QPushButton("Delete", gen_tab)
+        self.delete_harness_btn.setToolTip("Delete the selected assistant preset")
+        self.delete_harness_btn.clicked.connect(self._delete_harness)
+        harness_row.addWidget(self.delete_harness_btn)
+
+        gen_form.addRow("Instruction Preset:", harness_row)
 
         gen_layout.addWidget(QLabel("System Prompt:", gen_tab))
         self.system_prompt_edit = QPlainTextEdit(gen_tab)
@@ -374,6 +423,73 @@ class AISettingsQtDialog(QDialog):
         gen_layout.addWidget(self.system_prompt_edit, 1)
 
         self.tabs.addTab(gen_tab, "Generation && Prompt")
+
+        # ---- Tab 3: Context Actions -------------------------------------
+        ctx_tab = QWidget(self.tabs)
+        ctx_layout = QHBoxLayout(ctx_tab)
+        ctx_layout.setSpacing(10)
+
+        ctx_left = QVBoxLayout()
+        ctx_left.setSpacing(6)
+        ctx_left.addWidget(QLabel("Actions:", ctx_tab))
+        self.ctx_list = QListWidget(ctx_tab)
+        self.ctx_list.currentRowChanged.connect(self._on_ctx_selection_changed)
+        ctx_left.addWidget(self.ctx_list, 1)
+
+        ctx_list_btns1 = QHBoxLayout()
+        ctx_list_btns1.setSpacing(4)
+        self.ctx_add_btn = QPushButton("+ Add Action", ctx_tab)
+        self.ctx_add_btn.clicked.connect(self._add_ctx_action)
+        ctx_list_btns1.addWidget(self.ctx_add_btn)
+        self.ctx_remove_btn = QPushButton("Remove Action", ctx_tab)
+        self.ctx_remove_btn.clicked.connect(self._remove_ctx_action)
+        ctx_list_btns1.addWidget(self.ctx_remove_btn)
+        ctx_left.addLayout(ctx_list_btns1)
+
+        ctx_list_btns2 = QHBoxLayout()
+        ctx_list_btns2.setSpacing(4)
+        self.ctx_up_btn = QPushButton("Move Up", ctx_tab)
+        self.ctx_up_btn.clicked.connect(lambda: self._move_ctx_action(-1))
+        ctx_list_btns2.addWidget(self.ctx_up_btn)
+        self.ctx_down_btn = QPushButton("Move Down", ctx_tab)
+        self.ctx_down_btn.clicked.connect(lambda: self._move_ctx_action(1))
+        ctx_list_btns2.addWidget(self.ctx_down_btn)
+        ctx_left.addLayout(ctx_list_btns2)
+
+        self.ctx_reset_btn = QPushButton("Reset Defaults", ctx_tab)
+        self.ctx_reset_btn.clicked.connect(self._reset_ctx_actions)
+        ctx_left.addWidget(self.ctx_reset_btn)
+
+        ctx_layout.addLayout(ctx_left, 2)
+
+        ctx_right = QVBoxLayout()
+        ctx_right.setSpacing(8)
+        ctx_form = QFormLayout()
+        ctx_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.ctx_enabled_cb = QCheckBox("Enabled", ctx_tab)
+        self.ctx_enabled_cb.toggled.connect(self._on_ctx_editor_changed)
+        ctx_form.addRow("", self.ctx_enabled_cb)
+
+        self.ctx_name_edit = QLineEdit(ctx_tab)
+        self.ctx_name_edit.textChanged.connect(self._on_ctx_editor_changed)
+        ctx_form.addRow("Name:", self.ctx_name_edit)
+
+        ctx_right.addLayout(ctx_form)
+
+        ctx_right.addWidget(QLabel("Prompt Template:", ctx_tab))
+        self.ctx_prompt_edit = QPlainTextEdit(ctx_tab)
+        self.ctx_prompt_edit.textChanged.connect(self._on_ctx_editor_changed)
+        ctx_right.addWidget(self.ctx_prompt_edit, 1)
+
+        ctx_hint = QLabel("Use {selection} (or {text}) where selected text should be inserted.", ctx_tab)
+        ctx_hint.setWordWrap(True)
+        ctx_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        ctx_right.addWidget(ctx_hint)
+
+        ctx_layout.addLayout(ctx_right, 3)
+
+        self.tabs.addTab(ctx_tab, "Context Actions")
 
         # ---- Footer Buttons ---------------------------------------------
         btn_box = QDialogButtonBox(
@@ -438,15 +554,12 @@ class AISettingsQtDialog(QDialog):
         self.top_k_spin.setValue(int(s.top_k))
         self.history_limit_spin.setValue(int(s.history_limit))
 
-        self.harness_combo.blockSignals(True)
-        self.harness_combo.clear()
-        self.harness_combo.addItems(s.get_harness_names())
-        h_idx = self.harness_combo.findText(s.active_harness)
-        if h_idx >= 0:
-            self.harness_combo.setCurrentIndex(h_idx)
-        self.harness_combo.blockSignals(False)
+        self._harnesses = [dict(h) for h in s.prompt_harnesses]
+        self._active_harness = s.active_harness
+        self._refresh_harness_combo()
 
         self.system_prompt_edit.setPlainText(s.system_prompt or "")
+        self._load_context_actions(s.context_menu_actions)
 
     def _on_provider_changed(self) -> None:
         prov = self._current_provider()
@@ -469,10 +582,216 @@ class AISettingsQtDialog(QDialog):
             elif models:
                 self.model_combo.setCurrentIndex(0)
 
+    def _refresh_harness_combo(self) -> None:
+        self.harness_combo.blockSignals(True)
+        self.harness_combo.clear()
+        names = [h["name"] for h in self._harnesses]
+        self.harness_combo.addItems(names)
+        h_idx = self.harness_combo.findText(self._active_harness)
+        if h_idx >= 0:
+            self.harness_combo.setCurrentIndex(h_idx)
+        elif names:
+            self.harness_combo.setCurrentIndex(0)
+            self._active_harness = names[0]
+        self.harness_combo.blockSignals(False)
+
+    def _sync_current_harness_prompt(self) -> None:
+        if not self._active_harness:
+            return
+        prompt_text = self.system_prompt_edit.toPlainText()
+        for h in self._harnesses:
+            if h["name"] == self._active_harness:
+                h["prompt"] = prompt_text
+                break
+
     def _on_harness_changed(self, name: str) -> None:
-        prompt = self.settings.get_harness_prompt(name)
+        clean = (name or "").strip()
+        if not clean:
+            return
+        if clean != self._active_harness:
+            self._sync_current_harness_prompt()
+        self._active_harness = clean
+        for h in self._harnesses:
+            if h["name"] == clean:
+                self.system_prompt_edit.setPlainText(h.get("prompt", ""))
+                return
+        prompt = self.settings.get_harness_prompt(clean)
         if prompt is not None:
             self.system_prompt_edit.setPlainText(prompt)
+
+    def _new_harness(self) -> None:
+        self._sync_current_harness_prompt()
+        new_name, ok = QInputDialog.getText(
+            self,
+            "New Assistant Preset",
+            "Enter a name for the new assistant preset:",
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name:
+            return
+        if any(h["name"] == new_name for h in self._harnesses):
+            QMessageBox.warning(
+                self,
+                "Duplicate Preset",
+                f"An assistant preset named '{new_name}' already exists.",
+            )
+            return
+        self._harnesses.append({
+            "name": new_name,
+            "prompt": self.system_prompt_edit.toPlainText().strip(),
+        })
+        self._active_harness = new_name
+        self._refresh_harness_combo()
+
+    def _rename_harness(self) -> None:
+        old_name = self.harness_combo.currentText().strip()
+        if not old_name:
+            return
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Assistant Preset",
+            f"Rename '{old_name}' to:",
+            QLineEdit.EchoMode.Normal,
+            old_name,
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == old_name:
+            return
+        if any(h["name"] == new_name for h in self._harnesses):
+            QMessageBox.warning(
+                self,
+                "Duplicate Preset",
+                f"An assistant preset named '{new_name}' already exists.",
+            )
+            return
+        for h in self._harnesses:
+            if h["name"] == old_name:
+                h["name"] = new_name
+                break
+        self._active_harness = new_name
+        self._refresh_harness_combo()
+
+    def _delete_harness(self) -> None:
+        target = self.harness_combo.currentText().strip()
+        if not target:
+            return
+        if target == "Default Assistant":
+            QMessageBox.warning(
+                self,
+                "Delete Preset",
+                "'Default Assistant' cannot be deleted.",
+            )
+            return
+        if len(self._harnesses) <= 1:
+            QMessageBox.warning(
+                self,
+                "Delete Preset",
+                "At least one instruction preset must remain.",
+            )
+            return
+        self._harnesses = [h for h in self._harnesses if h["name"] != target]
+        self._active_harness = self._harnesses[0]["name"]
+        self._refresh_harness_combo()
+        self.system_prompt_edit.setPlainText(self._harnesses[0].get("prompt", ""))
+
+    # ---- Context Actions Tab Helpers -----------------------------------
+
+    @staticmethod
+    def _format_ctx_label(action: Dict[str, Any]) -> str:
+        name = str(action.get("name", "")).strip() or "(Unnamed)"
+        if not action.get("enabled", True):
+            return f"{name} (disabled)"
+        return name
+
+    def _load_context_actions(self, actions: List[Dict[str, Any]]) -> None:
+        self._context_actions = [
+            {
+                "name": str(a.get("name", "")),
+                "prompt": str(a.get("prompt", "")),
+                "enabled": bool(a.get("enabled", True)),
+            }
+            for a in (actions or [])
+            if isinstance(a, dict)
+        ]
+        self._refresh_ctx_list(select_row=0 if self._context_actions else -1)
+
+    def _refresh_ctx_list(self, select_row: int = -1) -> None:
+        self._ctx_syncing = True
+        self.ctx_list.clear()
+        for act in self._context_actions:
+            self.ctx_list.addItem(QListWidgetItem(self._format_ctx_label(act)))
+        if 0 <= select_row < len(self._context_actions):
+            self.ctx_list.setCurrentRow(select_row)
+        self._ctx_syncing = False
+        self._on_ctx_selection_changed(self.ctx_list.currentRow())
+
+    def _on_ctx_selection_changed(self, row: int) -> None:
+        self._ctx_syncing = True
+        valid = 0 <= row < len(self._context_actions)
+        self.ctx_enabled_cb.setEnabled(valid)
+        self.ctx_name_edit.setEnabled(valid)
+        self.ctx_prompt_edit.setEnabled(valid)
+        if valid:
+            act = self._context_actions[row]
+            self.ctx_enabled_cb.setChecked(bool(act.get("enabled", True)))
+            self.ctx_name_edit.setText(str(act.get("name", "")))
+            self.ctx_prompt_edit.setPlainText(str(act.get("prompt", "")))
+        else:
+            self.ctx_enabled_cb.setChecked(False)
+            self.ctx_name_edit.clear()
+            self.ctx_prompt_edit.clear()
+        self._ctx_syncing = False
+
+    def _on_ctx_editor_changed(self) -> None:
+        if self._ctx_syncing:
+            return
+        row = self.ctx_list.currentRow()
+        if not (0 <= row < len(self._context_actions)):
+            return
+        act = self._context_actions[row]
+        act["enabled"] = self.ctx_enabled_cb.isChecked()
+        act["name"] = self.ctx_name_edit.text()
+        act["prompt"] = self.ctx_prompt_edit.toPlainText()
+        item = self.ctx_list.item(row)
+        if item is not None:
+            item.setText(self._format_ctx_label(act))
+
+    def _add_ctx_action(self) -> None:
+        self._context_actions.append({
+            "name": "New Action",
+            "prompt": "Instruction for AI:\n\n{selection}",
+            "enabled": True,
+        })
+        self._refresh_ctx_list(select_row=len(self._context_actions) - 1)
+        self.ctx_name_edit.setFocus()
+        self.ctx_name_edit.selectAll()
+
+    def _remove_ctx_action(self) -> None:
+        row = self.ctx_list.currentRow()
+        if not (0 <= row < len(self._context_actions)):
+            return
+        self._context_actions.pop(row)
+        next_row = min(row, len(self._context_actions) - 1) if self._context_actions else -1
+        self._refresh_ctx_list(select_row=next_row)
+
+    def _move_ctx_action(self, delta: int) -> None:
+        row = self.ctx_list.currentRow()
+        target = row + delta
+        if not (0 <= row < len(self._context_actions)) or not (0 <= target < len(self._context_actions)):
+            return
+        self._context_actions[row], self._context_actions[target] = (
+            self._context_actions[target],
+            self._context_actions[row],
+        )
+        self._refresh_ctx_list(select_row=target)
+
+    def _reset_ctx_actions(self) -> None:
+        defaults = AISettings.DEFAULT_SETTINGS.get("context_menu_actions", [])
+        self._load_context_actions([dict(a) for a in defaults])
 
     def _browse_agy_path(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select AGY CLI Executable")
@@ -565,12 +884,25 @@ class AISettingsQtDialog(QDialog):
         prompt_text = self.system_prompt_edit.toPlainText().strip()
         active_h = self.harness_combo.currentText().strip()
         if active_h:
-            s.active_harness = active_h
-            for h in s.prompt_harnesses:
+            for h in self._harnesses:
                 if h["name"] == active_h:
                     h["prompt"] = prompt_text
                     break
+            s.active_harness = active_h
+        s.prompt_harnesses = [dict(h) for h in self._harnesses]
         s.system_prompt = prompt_text
+
+        cleaned_actions: List[Dict[str, Any]] = []
+        for act in self._context_actions:
+            name = str(act.get("name", "")).strip()
+            if not name:
+                continue
+            cleaned_actions.append({
+                "name": name,
+                "prompt": str(act.get("prompt", "")),
+                "enabled": bool(act.get("enabled", True)),
+            })
+        s.context_menu_actions = cleaned_actions
 
         if not s.save():
             QMessageBox.critical(self, "Error", "Failed to save AI settings.")
@@ -760,6 +1092,7 @@ class _MessageCard(QFrame):
         is_spreadsheet: bool = False,
         streaming: bool = False,
         dark: bool = False,
+        accent: str = "#5b21b6",
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -769,16 +1102,17 @@ class _MessageCard(QFrame):
         self._role = message.role
         self._streaming = streaming
         self._dark = bool(dark)
+        self._accent = str(accent or "#5b21b6").strip() or "#5b21b6"
 
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
         if self._dark:
             if self._role == "user":
-                bg = "#1e293b"
-                border = "#334155"
+                bg = _blend_hex("#1e293b", self._accent, 0.22)
+                border = _blend_hex("#334155", self._accent, 0.50)
                 role_label = "You"
-                role_color = "#93c5fd"
+                role_color = _blend_hex(self._accent, "#ffffff", 0.55)
             elif self._role == "assistant":
                 bg = "#0f172a"
                 border = "#334155"
@@ -794,10 +1128,10 @@ class _MessageCard(QFrame):
             body_color = "#e2e8f0"
         else:
             if self._role == "user":
-                bg = "#eef4ff"
-                border = "#c7d8f8"
+                bg = _blend_hex("#ffffff", self._accent, 0.08)
+                border = _blend_hex("#cbd5e1", self._accent, 0.35)
                 role_label = "You"
-                role_color = "#1d4ed8"
+                role_color = _blend_hex(self._accent, "#0f172a", 0.25)
             elif self._role == "assistant":
                 bg = "#f8fafc"
                 border = "#cbd5e1"
@@ -958,10 +1292,13 @@ class _MessageCard(QFrame):
         btn.setToolTip(tooltip)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         if accent:
-            bg = "#0f766e"
-            fg = "#ffffff"
-            border = "#14b8a6" if self._dark else "#0f766e"
-            hover = "#115e59"
+            ac = QColor(self._accent)
+            if not ac.isValid():
+                ac = QColor("#5b21b6")
+            bg = ac.name()
+            fg = _contrast_fg(bg)
+            border = ac.lighter(125).name() if self._dark else ac.darker(115).name()
+            hover = ac.lighter(115).name() if self._dark else ac.darker(112).name()
         elif self._dark:
             bg = "#1e293b"
             fg = "#e2e8f0"
@@ -1073,6 +1410,7 @@ class AIChatDock(QDockWidget):
         self._current_doc_key: Optional[str] = None
         self._is_spreadsheet: bool = False
         self._is_dark: bool = False
+        self._accent: str = "#5b21b6"
         self._active_branch_id: str = "b_main"
         self._messages: List[ChatMessage] = []
         self._attachments: List[Dict[str, Any]] = []
@@ -1149,6 +1487,16 @@ class AIChatDock(QDockWidget):
 
         root.addLayout(hdr_row)
 
+        # ---- Header Row 1b: Assistant / Harness Selector ---------------
+        hdr_harness_row = QHBoxLayout()
+        hdr_harness_row.setSpacing(4)
+        hdr_harness_row.addWidget(QLabel("Assistant:", container))
+        self.harness_combo = QComboBox(container)
+        self.harness_combo.addItems(self.settings.get_harness_names())
+        self.harness_combo.currentTextChanged.connect(self._on_header_harness_changed)
+        hdr_harness_row.addWidget(self.harness_combo, 1)
+        root.addLayout(hdr_harness_row)
+
         # ---- Header Row 2: New Chat, Settings, Token Meter -------------
         hdr_row2 = QHBoxLayout()
         hdr_row2.setSpacing(4)
@@ -1170,13 +1518,21 @@ class AIChatDock(QDockWidget):
 
         root.addLayout(hdr_row2)
 
-        # ---- Header Row 3: Active Document Context Checkbox ------------
+        # ---- Header Row 3: Context Inclusion Checkboxes ----------------
         ctx_row = QHBoxLayout()
-        ctx_row.setSpacing(6)
-        self.include_doc_cb = QCheckBox("Include active document context", container)
+        ctx_row.setSpacing(8)
+        self.include_doc_cb = QCheckBox("Include Document", container)
         self.include_doc_cb.setChecked(True)
+        self.include_doc_cb.setToolTip("Include active document/spreadsheet content in AI prompts")
         self.include_doc_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
-        ctx_row.addWidget(self.include_doc_cb, 1)
+        ctx_row.addWidget(self.include_doc_cb)
+
+        self.include_history_cb = QCheckBox("Include Chat History", container)
+        self.include_history_cb.setChecked(True)
+        self.include_history_cb.setToolTip("Include prior messages in this chat branch as conversation history")
+        self.include_history_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
+        ctx_row.addWidget(self.include_history_cb)
+        ctx_row.addStretch(1)
         root.addLayout(ctx_row)
 
         # ---- Branch bar (shown when >1 branches exist) -----------------
@@ -1268,14 +1624,70 @@ class AIChatDock(QDockWidget):
         self._size_provider = fn
         self._schedule_context_refresh(10)
 
-    def apply_theme(self, dark: bool) -> None:
+    def apply_theme(self, dark: bool, accent: Optional[str] = None) -> None:
         """Apply light or dark theme styling to the AI dock and message feed."""
         self._is_dark = bool(dark)
+        if accent:
+            self._accent = str(accent).strip() or "#5b21b6"
         muted = "#94a3b8" if self._is_dark else "#64748b"
         self.status_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
+        ac = QColor(self._accent)
+        if not ac.isValid():
+            ac = QColor("#5b21b6")
+        btn_bg = ac.name()
+        btn_fg = _contrast_fg(btn_bg)
+        btn_border = ac.lighter(125).name() if self._is_dark else ac.darker(115).name()
+        btn_hover = ac.lighter(115).name() if self._is_dark else ac.darker(112).name()
+        self.send_btn.setStyleSheet(
+            f"QPushButton {{ background: {btn_bg}; color: {btn_fg}; border: 1px solid {btn_border}; "
+            f"border-radius: 4px; padding: 4px 10px; font-weight: bold; }}"
+            f"QPushButton:hover {{ background: {btn_hover}; }}"
+        )
         self._refresh_context_meter()
         self._rebuild_attachment_pills()
         self._render_messages()
+
+    def stage_quoted_selection(self, selected_text: str) -> None:
+        """Format selected text as a markdown blockquote in the chat input box."""
+        text = (selected_text or "").strip()
+        if not text:
+            return
+        quoted = "\n".join(f"> {ln}" for ln in text.splitlines())
+        existing = self.input_edit.toPlainText().rstrip()
+        combined = f"{existing}\n\n{quoted}\n\n" if existing else f"{quoted}\n\n"
+        self.input_edit.setPlainText(combined)
+        self.input_edit.setFocus()
+        cursor = self.input_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.input_edit.setTextCursor(cursor)
+        self._schedule_context_refresh(10)
+
+    def run_context_action(self, action_name: str, prompt_template: str, selected_text: str) -> None:
+        """Format and immediately dispatch a context-menu AI action for selected text."""
+        sel = (selected_text or "").strip("\r\n")
+        if not sel.strip():
+            return
+        tpl = (prompt_template or "").strip()
+        if not tpl:
+            self.stage_quoted_selection(sel)
+            return
+        if "{selection}" in tpl or "{text}" in tpl:
+            formatted_prompt = tpl.replace("{selection}", sel).replace("{text}", sel)
+        else:
+            formatted_prompt = f"{tpl}\n\n{sel}"
+        if self._is_generating:
+            self.status_label.setText("Wait for current generation to finish")
+            return
+        if not self._provider_ready():
+            return
+        self.status_label.setText(f"Running: {action_name}")
+        self._dispatch_message(formatted_prompt)
+
+    def open_settings(self, tab_index: int = 0) -> None:
+        """Open the AI settings dialog positioned at *tab_index*."""
+        dlg = AISettingsQtDialog(self, self.settings, initial_tab=tab_index)
+        dlg.settingsSaved.connect(self._on_settings_saved)
+        dlg.exec()
 
     def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
         """Switch active document history and refresh sheet/doc context."""
@@ -1345,6 +1757,27 @@ class AIChatDock(QDockWidget):
                 self.model_combo.lineEdit().deselect()
         self.model_combo.blockSignals(False)
 
+        self.harness_combo.blockSignals(True)
+        self.harness_combo.clear()
+        self.harness_combo.addItems(self.settings.get_harness_names())
+        h_idx = self.harness_combo.findText(self.settings.active_harness)
+        if h_idx >= 0:
+            self.harness_combo.setCurrentIndex(h_idx)
+        self.harness_combo.blockSignals(False)
+
+    def _on_header_harness_changed(self, name: str) -> None:
+        clean = (name or "").strip()
+        if not clean:
+            return
+        prompt = self.settings.get_harness_prompt(clean)
+        if prompt is None:
+            return
+        self.settings.active_harness = clean
+        self.settings.system_prompt = prompt
+        self.settings.save()
+        self._schedule_context_refresh(10)
+        self.status_label.setText(f"Assistant: {clean}")
+
     def _on_header_provider_changed(self) -> None:
         prov = str(self.provider_combo.currentData() or "agy")
         self.settings.provider = prov
@@ -1372,9 +1805,7 @@ class AIChatDock(QDockWidget):
             self.llm_client.model = clean
 
     def _open_settings(self) -> None:
-        dlg = AISettingsQtDialog(self, self.settings)
-        dlg.settingsSaved.connect(self._on_settings_saved)
-        dlg.exec()
+        self.open_settings(0)
 
     def _on_settings_saved(self) -> None:
         self._init_llm_client()
@@ -1431,8 +1862,11 @@ class AIChatDock(QDockWidget):
                 _, _, ctx_text, _ = self._read_doc_context()
                 doc_tokens = _tok(ctx_text)
 
-        hist_msgs = self._history_for_api()
-        history_tokens = sum(_tok(m.get("content", "")) for m in hist_msgs)
+        if self.include_history_cb.isChecked():
+            hist_msgs = self._history_for_api()
+            history_tokens = sum(_tok(m.get("content", "")) for m in hist_msgs)
+        else:
+            history_tokens = 0
 
         att_tokens = 0
         img_count = 0
@@ -1467,10 +1901,12 @@ class AIChatDock(QDockWidget):
             color = "#94a3b8" if self._is_dark else "#64748b"
         self.token_meter_label.setText(text)
         self.token_meter_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        doc_suffix = "" if self.include_doc_cb.isChecked() else " (off)"
+        hist_suffix = "" if self.include_history_cb.isChecked() else " (off)"
         self.token_meter_label.setToolTip(
             f"System: ~{est['system']:,}\n"
-            f"Active Document: ~{est['doc']:,}\n"
-            f"History: ~{est['history']:,}\n"
+            f"Active Document{doc_suffix}: ~{est['doc']:,}\n"
+            f"History{hist_suffix}: ~{est['history']:,}\n"
             f"Attachments: ~{est['attachments']:,}\n"
             f"Images: ~{est['images']:,}\n"
             f"Draft: ~{est['draft']:,}\n"
@@ -1681,6 +2117,7 @@ class AIChatDock(QDockWidget):
             is_spreadsheet=self._is_spreadsheet,
             streaming=streaming,
             dark=self._is_dark,
+            accent=self._accent,
             parent=self.feed_widget,
         )
         card.copyRequested.connect(self._copy_text)
@@ -1848,7 +2285,7 @@ class AIChatDock(QDockWidget):
         if self._is_generating or self.llm_client is None:
             return
 
-        api_history = self._history_for_api()
+        api_history = self._history_for_api() if self.include_history_cb.isChecked() else []
         msg_images: List[str] = list(images) if images else []
         prompt_parts: List[str] = []
 

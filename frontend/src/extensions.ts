@@ -1,8 +1,11 @@
 import { Extension, Mark, Node, mergeAttributes } from '@tiptap/core';
 import Image from '@tiptap/extension-image';
+import Table from '@tiptap/extension-table';
 import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
 import katex from 'katex';
+
+export const TABLE_STYLES = ['modern', 'word-grid', 'apa', 'striped', 'accent-header'] as const;
 
 // ---------------------------------------------------------------------------
 // Module augmentation for custom TipTap commands
@@ -20,8 +23,14 @@ declare module '@tiptap/core' {
       setSpaceAfter: (spaceAfter: number | null) => ReturnType;
       setIndent: (indent: number | null) => ReturnType;
     };
+    customTable: {
+      setTableStyle: (tableStyle: string) => ReturnType;
+    };
     pageBreak: {
       setPageBreak: (orientation?: 'portrait' | 'landscape' | null) => ReturnType;
+    };
+    sectionBreak: {
+      setSectionBreak: (orientation?: 'portrait' | 'landscape') => ReturnType;
     };
     mathInline: {
       setMathInline: (latex: string) => ReturnType;
@@ -205,8 +214,32 @@ export const ParagraphLayout = Extension.create({
 });
 
 // ---------------------------------------------------------------------------
-// 3. CustomTableCell & CustomTableHeader (backgroundColor)
+// 3. CustomTable, CustomTableCell & CustomTableHeader
 // ---------------------------------------------------------------------------
+
+export const CustomTable = Table.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      tableStyle: {
+        default: 'modern',
+        parseHTML: (el) => el.getAttribute('data-table-style') || 'modern',
+        renderHTML: (attrs) => ({ 'data-table-style': attrs.tableStyle || 'modern' }),
+      },
+    };
+  },
+
+  addCommands() {
+    return {
+      ...this.parent?.(),
+      setTableStyle:
+        (tableStyle: string) =>
+        ({ commands }) => {
+          return commands.updateAttributes('table', { tableStyle: tableStyle || 'modern' });
+        },
+    };
+  },
+});
 
 export const CustomTableCell = TableCell.extend({
   addAttributes() {
@@ -450,7 +483,7 @@ export const ResizableImage = Image.extend({
 });
 
 // ---------------------------------------------------------------------------
-// 5. PageBreak (block atom node with portrait/landscape toggle pill)
+// 5. PageBreak & SectionBreak (sheet-break-gap NodeViews)
 // ---------------------------------------------------------------------------
 
 export const PageBreak = Node.create({
@@ -478,17 +511,141 @@ export const PageBreak = Node.create({
   },
 
   renderHTML({ HTMLAttributes }) {
-    return ['div', mergeAttributes(HTMLAttributes, { 'data-type': 'page-break', class: 'page-break-node' })];
+    return [
+      'div',
+      mergeAttributes(HTMLAttributes, { 'data-type': 'page-break', class: 'page-break-node sheet-break-gap' }),
+    ];
   },
 
   addCommands() {
     return {
       setPageBreak:
-        (orientation: 'portrait' | 'landscape' | null = null) =>
+        () =>
         ({ commands }) => {
           return commands.insertContent({
             type: this.name,
-            attrs: { orientation: orientation ?? null },
+            attrs: { orientation: null },
+          });
+        },
+    };
+  },
+
+  addNodeView() {
+    return ({ node }) => {
+      let currentNode = node;
+      const dom = document.createElement('div');
+      dom.className = 'page-break-node sheet-break-gap';
+      dom.setAttribute('data-type', 'page-break');
+      dom.contentEditable = 'false';
+
+      const footer = document.createElement('div');
+      footer.className = 'sheet-break-footer';
+      const footerText = document.createElement('span');
+      footerText.className = 'sheet-break-footer-text';
+      footerText.textContent = document.getElementById('page-footer')?.textContent || '';
+      const pageNumEl = document.createElement('span');
+      pageNumEl.className = 'sheet-break-page-num';
+      footer.appendChild(footerText);
+      footer.appendChild(pageNumEl);
+
+      const band = document.createElement('div');
+      band.className = 'sheet-break-band';
+      const badge = document.createElement('span');
+      badge.className = 'page-break-badge';
+      const label = document.createElement('span');
+      label.className = 'page-break-label';
+      label.textContent = 'Page Break';
+      badge.appendChild(label);
+      band.appendChild(badge);
+
+      const header = document.createElement('div');
+      header.className = 'sheet-break-header';
+      const headerText = document.createElement('span');
+      headerText.className = 'sheet-break-header-text';
+      headerText.textContent = document.getElementById('page-header')?.textContent || '';
+      header.appendChild(headerText);
+
+      dom.appendChild(footer);
+      dom.appendChild(band);
+      dom.appendChild(header);
+
+      const sync = (n: typeof node) => {
+        const ori = n.attrs.orientation;
+        if (ori === 'portrait' || ori === 'landscape') {
+          dom.setAttribute('data-orientation', ori);
+        } else {
+          dom.removeAttribute('data-orientation');
+        }
+      };
+
+      sync(currentNode);
+
+      return {
+        dom,
+        update(updatedNode) {
+          if (updatedNode.type !== currentNode.type) return false;
+          currentNode = updatedNode;
+          sync(currentNode);
+          return true;
+        },
+        selectNode() {
+          dom.classList.add('ProseMirror-selectednode');
+        },
+        deselectNode() {
+          dom.classList.remove('ProseMirror-selectednode');
+        },
+        ignoreMutation() {
+          return true;
+        },
+      };
+    };
+  },
+});
+
+export const SectionBreak = Node.create({
+  name: 'sectionBreak',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  draggable: false,
+
+  addAttributes() {
+    return {
+      orientation: {
+        default: 'landscape',
+        parseHTML: (el) => (el.getAttribute('data-orientation') === 'portrait' ? 'portrait' : 'landscape'),
+        renderHTML: (attrs) => ({ 'data-orientation': attrs.orientation === 'portrait' ? 'portrait' : 'landscape' }),
+      },
+      breakType: {
+        default: 'nextPage',
+        parseHTML: (el) => el.getAttribute('data-break-type') || 'nextPage',
+        renderHTML: (attrs) => ({ 'data-break-type': attrs.breakType || 'nextPage' }),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-type="section-break"]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return [
+      'div',
+      mergeAttributes(HTMLAttributes, { 'data-type': 'section-break', class: 'section-break-node sheet-break-gap' }),
+    ];
+  },
+
+  addCommands() {
+    return {
+      setSectionBreak:
+        (orientation: 'portrait' | 'landscape' = 'landscape') =>
+        ({ commands }) => {
+          return commands.insertContent({
+            type: this.name,
+            attrs: {
+              orientation: orientation === 'portrait' ? 'portrait' : 'landscape',
+              breakType: 'nextPage',
+            },
           });
         },
     };
@@ -498,47 +655,55 @@ export const PageBreak = Node.create({
     return ({ node, editor, getPos }) => {
       let currentNode = node;
       const dom = document.createElement('div');
-      dom.className = 'page-break-node';
-      dom.setAttribute('data-type', 'page-break');
+      dom.className = 'section-break-node sheet-break-gap';
+      dom.setAttribute('data-type', 'section-break');
       dom.contentEditable = 'false';
 
-      const lineLeft = document.createElement('span');
-      lineLeft.className = 'page-break-line';
+      const footer = document.createElement('div');
+      footer.className = 'sheet-break-footer';
+      const footerText = document.createElement('span');
+      footerText.className = 'sheet-break-footer-text';
+      footerText.textContent = document.getElementById('page-footer')?.textContent || '';
+      const pageNumEl = document.createElement('span');
+      pageNumEl.className = 'sheet-break-page-num';
+      footer.appendChild(footerText);
+      footer.appendChild(pageNumEl);
 
+      const band = document.createElement('div');
+      band.className = 'sheet-break-band';
       const badge = document.createElement('span');
-      badge.className = 'page-break-badge';
-
+      badge.className = 'section-break-badge';
       const label = document.createElement('span');
       label.className = 'page-break-label';
-      label.textContent = 'Page Break';
+      label.textContent = 'Section Break (Next Page)';
 
       const pill = document.createElement('button');
       pill.type = 'button';
       pill.className = 'page-break-pill';
       pill.title = 'Click to toggle section orientation (Portrait / Landscape)';
 
-      const lineRight = document.createElement('span');
-      lineRight.className = 'page-break-line';
-
       badge.appendChild(label);
       badge.appendChild(pill);
-      dom.appendChild(lineLeft);
-      dom.appendChild(badge);
-      dom.appendChild(lineRight);
+      band.appendChild(badge);
+
+      const header = document.createElement('div');
+      header.className = 'sheet-break-header';
+      const headerText = document.createElement('span');
+      headerText.className = 'sheet-break-header-text';
+      headerText.textContent = document.getElementById('page-header')?.textContent || '';
+      header.appendChild(headerText);
+
+      dom.appendChild(footer);
+      dom.appendChild(band);
+      dom.appendChild(header);
 
       const sync = (n: typeof node) => {
-        const ori = n.attrs.orientation;
-        dom.setAttribute('data-orientation', ori || '');
-        if (ori === 'landscape') {
-          pill.textContent = 'Landscape';
-          pill.dataset.orientation = 'landscape';
-        } else if (ori === 'portrait') {
-          pill.textContent = 'Portrait';
-          pill.dataset.orientation = 'portrait';
-        } else {
-          pill.textContent = 'Portrait';
-          pill.dataset.orientation = 'auto';
-        }
+        const ori = n.attrs.orientation === 'portrait' ? 'portrait' : 'landscape';
+        const breakType = String(n.attrs.breakType || 'nextPage');
+        dom.setAttribute('data-orientation', ori);
+        dom.setAttribute('data-break-type', breakType);
+        pill.textContent = ori === 'landscape' ? 'Landscape' : 'Portrait';
+        pill.dataset.orientation = ori;
       };
 
       sync(currentNode);
@@ -549,9 +714,12 @@ export const PageBreak = Node.create({
         if (typeof getPos !== 'function') return;
         const pos = getPos();
         if (typeof pos !== 'number') return;
-        const cur = currentNode.attrs.orientation;
-        const next = cur === 'landscape' ? 'portrait' : cur === 'portrait' ? null : 'landscape';
-        const tr = editor.view.state.tr.setNodeMarkup(pos, undefined, { orientation: next });
+        const cur = currentNode.attrs.orientation === 'portrait' ? 'portrait' : 'landscape';
+        const next: 'portrait' | 'landscape' = cur === 'landscape' ? 'portrait' : 'landscape';
+        const tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
+          ...currentNode.attrs,
+          orientation: next,
+        });
         editor.view.dispatch(tr);
       });
 

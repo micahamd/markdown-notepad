@@ -21,7 +21,10 @@ body[data-theme='light'] {
   --blockquote-bg: #f8fafc;
   --table-border: #cbd5e1;
   --table-header-bg: #f1f5f9;
+  --table-stripe-bg: #f8fafc;
   --table-selected-bg: rgba(37, 99, 235, 0.12);
+  --editor-font: 'Calibri', 'Segoe UI', Georgia, sans-serif;
+  --editor-font-size: 11.5pt;
   --tc-ins-fg: #065f46;
   --tc-ins-bg: #d1fae5;
   --tc-ins-line: #10b981;
@@ -59,6 +62,7 @@ body[data-theme='dark'] {
   --blockquote-bg: rgba(15, 23, 42, 0.45);
   --table-border: #3b4961;
   --table-header-bg: #243044;
+  --table-stripe-bg: rgba(255, 255, 255, 0.035);
   --table-selected-bg: rgba(96, 165, 250, 0.22);
   --tc-ins-fg: #6ee7b7;
   --tc-ins-bg: rgba(16, 185, 129, 0.18);
@@ -283,8 +287,8 @@ body {
 .ProseMirror {
   flex: 1 1 auto;
   outline: none;
-  font-family: 'Calibri', 'Segoe UI', Georgia, sans-serif;
-  font-size: 11.5pt;
+  font-family: var(--editor-font);
+  font-size: var(--editor-font-size);
   line-height: 1.5;
   color: var(--page-fg);
   word-wrap: break-word;
@@ -310,7 +314,7 @@ body {
 .ProseMirror h4,
 .ProseMirror h5,
 .ProseMirror h6 {
-  font-family: 'Calibri', 'Segoe UI', Georgia, sans-serif;
+  font-family: var(--editor-font);
   font-weight: 700;
   line-height: 1.25;
   color: var(--page-fg);
@@ -462,6 +466,77 @@ body {
   margin: 0;
 }
 
+/* Table style variants */
+.ProseMirror table[data-table-style='word-grid'] th,
+.ProseMirror table[data-table-style='word-grid'] td {
+  border: 1px solid var(--page-fg);
+}
+
+.ProseMirror table[data-table-style='word-grid'] th {
+  background-color: transparent;
+}
+
+.ProseMirror table[data-table-style='apa'] {
+  border-top: 2px solid var(--page-fg);
+  border-bottom: 2px solid var(--page-fg);
+}
+
+.ProseMirror table[data-table-style='apa'] th,
+.ProseMirror table[data-table-style='apa'] td {
+  border: none;
+  padding: 7px 12px;
+}
+
+.ProseMirror table[data-table-style='apa'] th {
+  background: transparent;
+  border-bottom: 1px solid var(--page-fg);
+  font-weight: 700;
+}
+
+.ProseMirror table[data-table-style='apa'] tr:first-child td {
+  border-bottom: 1px solid var(--page-fg);
+  font-weight: 700;
+}
+
+.ProseMirror table[data-table-style='striped'] {
+  border-top: 1.5px solid var(--table-border);
+  border-bottom: 1.5px solid var(--table-border);
+}
+
+.ProseMirror table[data-table-style='striped'] th,
+.ProseMirror table[data-table-style='striped'] td {
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid var(--table-border);
+}
+
+.ProseMirror table[data-table-style='striped'] th {
+  background: var(--table-header-bg);
+}
+
+.ProseMirror table[data-table-style='striped'] tr:nth-child(even) td {
+  background: var(--table-stripe-bg);
+}
+
+.ProseMirror table[data-table-style='accent-header'] th {
+  background-color: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+.ProseMirror table[data-table-style='accent-header'] th > p {
+  color: #ffffff;
+}
+
+.ProseMirror table[data-table-style='accent-header'] td {
+  border: 1px solid var(--table-border);
+}
+
+.ProseMirror table[data-table-style='accent-header'] tr:nth-child(even) td {
+  background: var(--table-stripe-bg);
+}
+
 .ProseMirror .selectedCell::after {
   content: '';
   position: absolute;
@@ -487,41 +562,124 @@ body {
 }
 
 /* -------------------------------------------------------------------------
-   Page Break Divider
+   Sheet Breaks, Auto Pagination Gaps & Section Breaks
    ------------------------------------------------------------------------- */
 
-.ProseMirror .page-break-node {
+.ProseMirror .sheet-break-gap {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 18pt calc(var(--page-pad-x) * -0.5);
-  padding: 4px 0;
+  flex-direction: column;
+  margin-left: calc(-1 * var(--page-pad-x));
+  margin-right: calc(-1 * var(--page-pad-x));
   user-select: none;
   cursor: default;
 }
 
-.ProseMirror .page-break-node.ProseMirror-selectednode .page-break-badge {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+.auto-page-filler {
+  width: 100%;
+  background: transparent;
+  pointer-events: none;
 }
 
-.page-break-line {
+.sheet-break-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px var(--page-pad-x) 18px;
+  min-height: 44px;
+  color: var(--page-muted);
+  font-size: 9.5pt;
+  background: var(--page-bg);
+  border-bottom: 1px solid var(--desk-border);
+  box-shadow: 0 3px 6px rgba(15, 23, 42, 0.08);
+}
+
+.sheet-break-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px var(--page-pad-x) 10px;
+  min-height: 44px;
+  color: var(--page-muted);
+  font-size: 9.5pt;
+  background: var(--page-bg);
+  border-top: 1px solid var(--desk-border);
+}
+
+.sheet-break-footer-text,
+.sheet-break-header-text {
   flex: 1 1 auto;
-  border-top: 2px dashed var(--border-subtle);
+  min-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.page-break-badge {
+.sheet-break-page-num {
+  flex: 0 0 auto;
+  font-size: 8.5pt;
+  color: var(--page-muted);
+  opacity: 0.78;
+  white-space: nowrap;
+}
+
+.sheet-break-band {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--desk-bg);
+  box-shadow: inset 0 3px 5px rgba(15, 23, 42, 0.08), inset 0 -2px 4px rgba(15, 23, 42, 0.06);
+  position: relative;
+}
+
+body[data-theme='dark'] .sheet-break-footer {
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.42);
+}
+
+body[data-theme='dark'] .sheet-break-band {
+  box-shadow: inset 0 4px 6px rgba(0, 0, 0, 0.45), inset 0 -3px 5px rgba(0, 0, 0, 0.34);
+}
+
+.page-break-badge,
+.section-break-badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 2px 9px;
   border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: var(--blockquote-bg);
-  color: var(--page-muted);
   font-size: 8.5pt;
   font-weight: 600;
   letter-spacing: 0.02em;
+  opacity: 0.55;
+  transition: opacity 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.page-break-badge {
+  border: 1px solid var(--border-subtle);
+  background: var(--page-bg);
+  color: var(--page-muted);
+}
+
+.section-break-node .section-break-badge {
+  border: 1px solid var(--accent);
+  background: var(--page-bg);
+  color: var(--page-fg);
+}
+
+.ProseMirror .sheet-break-gap:hover .page-break-badge,
+.ProseMirror .sheet-break-gap:hover .section-break-badge,
+.ProseMirror .sheet-break-gap.ProseMirror-selectednode .page-break-badge,
+.ProseMirror .sheet-break-gap.ProseMirror-selectednode .section-break-badge {
+  opacity: 1;
+}
+
+.ProseMirror .sheet-break-gap.ProseMirror-selectednode .page-break-badge,
+.ProseMirror .sheet-break-gap.ProseMirror-selectednode .section-break-badge {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .page-break-pill {
@@ -538,6 +696,34 @@ body {
 
 .page-break-pill:hover {
   background: var(--accent-soft);
+}
+
+/* Continuous View Mode */
+#page-sheet[data-view-mode='continuous'] .auto-page-break-gap {
+  display: none;
+}
+
+#page-sheet[data-view-mode='continuous'] .sheet-break-gap {
+  margin: 14pt 0;
+}
+
+#page-sheet[data-view-mode='continuous'] .sheet-break-footer,
+#page-sheet[data-view-mode='continuous'] .sheet-break-header {
+  display: none;
+}
+
+#page-sheet[data-view-mode='continuous'] .sheet-break-band {
+  height: auto;
+  background: transparent;
+  box-shadow: none;
+  padding: 4px 0;
+}
+
+#page-sheet[data-view-mode='continuous'] .sheet-break-band::before,
+#page-sheet[data-view-mode='continuous'] .sheet-break-band::after {
+  content: '';
+  flex: 1 1 auto;
+  border-top: 2px dashed var(--border-subtle);
 }
 
 /* -------------------------------------------------------------------------
@@ -801,11 +987,18 @@ body {
   #page-metrics-badge,
   #floating-review-bar,
   .resize-handle,
-  .page-break-badge {
+  .page-break-badge,
+  .section-break-badge,
+  .sheet-break-band,
+  .auto-page-filler,
+  .auto-page-break-gap,
+  .sheet-break-footer,
+  .sheet-break-header {
     display: none !important;
   }
 
-  .ProseMirror .page-break-node {
+  .ProseMirror .page-break-node,
+  .ProseMirror .section-break-node {
     break-after: page;
     page-break-after: always;
     height: 0;

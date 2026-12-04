@@ -17,9 +17,9 @@ _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
-from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressDialog,
+    QPushButton,
     QRadioButton,
     QSlider,
     QSpinBox,
@@ -57,6 +58,7 @@ from qt_app.ribbon import WordRibbon
 from qt_app.spreadsheet_view import QtSpreadsheetTab
 from qt_app.theme import (
     THEME_PALETTES,
+    ThemeCustomizerDialog,
     apply_palette,
     build_qt_stylesheet,
     build_web_theme_payload,
@@ -108,6 +110,13 @@ _DIRECT_DOC_EXTS = {".docx", ".md", ".markdown", ".txt"}
 _ALL_DOC_EXTS = _DIRECT_DOC_EXTS | {".pdf", ".epub", ".pptx", ".html", ".htm"}
 _RECENT_FILES_PATH = Path.home() / ".markitdown_recent_files.json"
 _ZOOM_PRESETS = ["50%", "75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%"]
+_TABLE_STYLE_PRESETS: Tuple[Tuple[str, str], ...] = (
+    ("Modern Styled", "modern"),
+    ("APA (Academic)", "apa"),
+    ("Standard Word Grid", "word-grid"),
+    ("Banded / Striped", "striped"),
+    ("Theme Accent Header", "accent-header"),
+)
 
 
 def _extract_ast_track_changes(doc_node: Any) -> List[dict]:
@@ -335,6 +344,9 @@ class NoteProcessorWindow(QMainWindow):
         self._build_menu_bar()
         self._build_status_bar()
         self._wire_signals()
+        init_view_mode = str(self.settings.get("view_mode") or "print")
+        self.ribbon.syncViewMode(init_view_mode)
+        self._sync_status_view_mode(init_view_mode)
         self._apply_theme_to_window(immediate=True)
 
     # ------------------------------------------------------------------ UI Setup
@@ -469,12 +481,25 @@ class NoteProcessorWindow(QMainWindow):
         # ---- Insert Menu ----
         insert_menu = mb.addMenu("&Insert")
         insert_menu.addAction("&Table...", lambda: self._handle_action("insert_table", None))
+        tbl_style_menu = insert_menu.addMenu("Table &Style")
+        for label, style_key in _TABLE_STYLE_PRESETS:
+            tbl_style_menu.addAction(
+                label,
+                lambda _chk=False, sk=style_key: self._handle_command(
+                    "setTableStyle", {"tableStyle": sk}
+                ),
+            )
         insert_menu.addAction("&Picture...", lambda: self._handle_action("insert_image", None))
         insert_menu.addSeparator()
         insert_menu.addAction("Page &Break", lambda: self._handle_action("insert_page_break", None))
-        insert_menu.addAction(
-            "&Landscape Section Break",
-            lambda: self._handle_action("insert_landscape_break", None),
+        sec_break_menu = insert_menu.addMenu("&Section Break")
+        sec_break_menu.addAction(
+            "Next Page (&Portrait)",
+            lambda: self._handle_action("insert_section_break", "portrait"),
+        )
+        sec_break_menu.addAction(
+            "Next Page (&Landscape)",
+            lambda: self._handle_action("insert_section_break", "landscape"),
         )
         insert_menu.addAction(
             "&Horizontal Rule",
@@ -502,6 +527,13 @@ class NoteProcessorWindow(QMainWindow):
         # ---- Review Menu ----
         review_menu = mb.addMenu("&Review")
         review_menu.addAction("New &Comment...", lambda: self._handle_action("add_comment", None))
+        review_menu.addAction("&Previous Comment", lambda: self._handle_action("prev_comment", None))
+        review_menu.addAction("&Next Comment", lambda: self._handle_action("next_comment", None))
+        review_menu.addAction(
+            "&Delete Active Comment",
+            lambda: self._handle_action("delete_active_comment", None),
+        )
+        review_menu.addSeparator()
 
         self.act_track_changes = QAction("&Track Changes", self)
         self.act_track_changes.setCheckable(True)
@@ -526,6 +558,22 @@ class NoteProcessorWindow(QMainWindow):
 
         # ---- View Menu ----
         view_menu = mb.addMenu("&View")
+
+        self.act_view_mode_print = QAction("&Print Layout (Paginated)", self)
+        self.act_view_mode_print.setCheckable(True)
+        self.act_view_mode_print.setToolTip(
+            "Toggle between Paginated Print Layout and Continuous View"
+        )
+        self.act_view_mode_print.setChecked(
+            str(self.settings.get("view_mode") or "print").strip().lower() != "continuous"
+        )
+        self.act_view_mode_print.toggled.connect(
+            lambda checked: self._handle_action(
+                "view_mode_changed", "print" if checked else "continuous"
+            )
+        )
+        view_menu.addAction(self.act_view_mode_print)
+        view_menu.addSeparator()
 
         self.act_view_navigator = QAction("&Navigator Pane", self)
         self.act_view_navigator.setCheckable(True)
@@ -554,11 +602,8 @@ class NoteProcessorWindow(QMainWindow):
         view_menu.addAction("Toggle &Light / Dark Theme", lambda: self._handle_action("toggle_theme", None))
 
         theme_sub = view_menu.addMenu("Theme &Preset")
-        for preset_name in THEME_PALETTES:
-            theme_sub.addAction(
-                preset_name,
-                lambda _chk=False, p=preset_name: self._apply_theme_preset(p),
-            )
+        self._theme_preset_menu = theme_sub
+        self._rebuild_theme_preset_menu()
 
         view_menu.addSeparator()
         view_menu.addAction("Zoom &In", lambda: self._step_zoom(10))
@@ -592,8 +637,29 @@ class NoteProcessorWindow(QMainWindow):
         sb = self.statusBar()
         sb.setSizeGripEnabled(True)
 
-        self.stats_label = QLabel("Words: 0 | Chars: 0", self)
+        self.stats_label = QLabel("Page 1 of 1 | Words: 0 | Chars: 0", self)
         sb.addPermanentWidget(self.stats_label)
+
+        self.view_mode_badge_btn = QPushButton("Print Layout", self)
+        self.view_mode_badge_btn.setFlat(True)
+        self.view_mode_badge_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_mode_badge_btn.setToolTip(
+            "Click to switch between Paginated Print Layout and Continuous View"
+        )
+        self.view_mode_badge_btn.setStyleSheet(
+            "QPushButton { border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; "
+            "padding: 1px 8px; background: transparent; color: inherit; } "
+            "QPushButton:hover { background: rgba(255,255,255,0.14); }"
+        )
+        self.view_mode_badge_btn.clicked.connect(
+            lambda: self._handle_action(
+                "view_mode_changed",
+                "continuous"
+                if str(self.settings.get("view_mode") or "print").strip().lower() != "continuous"
+                else "print",
+            )
+        )
+        sb.addPermanentWidget(self.view_mode_badge_btn)
 
         self.format_badge_label = QLabel(".docx", self)
         self.format_badge_label.setStyleSheet(
@@ -792,6 +858,15 @@ class NoteProcessorWindow(QMainWindow):
         self.act_track_changes.setChecked(bool(enabled))
         self.act_track_changes.blockSignals(False)
 
+    def _sync_status_view_mode(self, mode: str) -> None:
+        is_cont = str(mode or "print").strip().lower() == "continuous"
+        if hasattr(self, "view_mode_badge_btn"):
+            self.view_mode_badge_btn.setText("Continuous" if is_cont else "Print Layout")
+        if hasattr(self, "act_view_mode_print"):
+            self.act_view_mode_print.blockSignals(True)
+            self.act_view_mode_print.setChecked(not is_cont)
+            self.act_view_mode_print.blockSignals(False)
+
     # ------------------------------------------------------------------ Document / Sheet Creation
 
     def new_document_tab(self, title: Optional[str] = None) -> WordDocumentTab:
@@ -839,7 +914,7 @@ class NoteProcessorWindow(QMainWindow):
         tab = QtSpreadsheetTab(self)
         tab.tab_title = title  # type: ignore[attr-defined]
         if hasattr(tab, "apply_theme"):
-            tab.apply_theme(is_dark_theme(self.settings))
+            tab.apply_theme(is_dark_theme(self.settings), accent=self._active_accent())
         self._wire_sheet_tab(tab)
 
         idx = self.tab_widget.addTab(tab, title)
@@ -851,6 +926,7 @@ class NoteProcessorWindow(QMainWindow):
         tab.set_theme(build_web_theme_payload(self.settings))
         tab.set_zoom(int(self.settings.get("zoom_pct", 100)))
         tab.set_author(str(self.settings.get("comment_author") or "User"))
+        tab.set_view_mode(str(self.settings.get("view_mode") or "print"))
 
         tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
         tab.selectionStateChanged.connect(lambda st, t=tab: self._on_word_selection_state(t, st))
@@ -858,6 +934,9 @@ class NoteProcessorWindow(QMainWindow):
         tab.statsUpdated.connect(lambda st, t=tab: self._on_word_stats(t, st))
         tab.trackChangesUpdated.connect(lambda ch, t=tab: self._on_word_track_changes(t, ch))
         tab.commentClicked.connect(lambda cid, t=tab: self._on_word_comment_clicked(t, cid))
+        tab.contextMenuRequested.connect(
+            lambda pos, t=tab: self._show_word_context_menu(t, pos)
+        )
 
     def _wire_sheet_tab(self, tab: QtSpreadsheetTab) -> None:
         tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
@@ -905,7 +984,7 @@ class NoteProcessorWindow(QMainWindow):
         tab = QtSpreadsheetTab(self)
         tab.tab_title = os.path.basename(filepath)  # type: ignore[attr-defined]
         if hasattr(tab, "apply_theme"):
-            tab.apply_theme(is_dark_theme(self.settings))
+            tab.apply_theme(is_dark_theme(self.settings), accent=self._active_accent())
         if not tab.load_file(filepath):
             tab.deleteLater()
             return None
@@ -1121,6 +1200,7 @@ class NoteProcessorWindow(QMainWindow):
                 with open(out_path, "w", encoding="utf-8") as fh:
                     fh.write(md_text)
             else:
+                payload["theme_accent"] = self._active_accent()
                 prosemirror_to_docx(payload, out_path)
         except Exception as exc:
             QMessageBox.critical(self, "Save Failed", f"Could not save '{out_path}':\n{exc}")
@@ -1296,7 +1376,7 @@ class NoteProcessorWindow(QMainWindow):
         widget.deleteLater()
 
         if self.tab_widget.count() == 0:
-            self.stats_label.setText("Words: 0 | Chars: 0")
+            self.stats_label.setText("Page 1 of 1 | Words: 0 | Chars: 0")
             self.format_badge_label.setText("—")
             self._update_tc_badge(False, 0)
             self.navigator_dock.update_outline([])
@@ -1314,6 +1394,10 @@ class NoteProcessorWindow(QMainWindow):
 
         if isinstance(tab, WordDocumentTab):
             tab.flush_pending_theme()
+            view_mode = str(self.settings.get("view_mode") or "print")
+            tab.set_view_mode(view_mode)
+            self.ribbon.syncViewMode(view_mode)
+            self._sync_status_view_mode(view_mode)
             self.ribbon.syncPageSetup(tab._page_setup)
             self.ribbon.syncZoom(tab._zoom_pct)
             self._sync_status_zoom_widgets(tab._zoom_pct)
@@ -1331,13 +1415,13 @@ class NoteProcessorWindow(QMainWindow):
             if isinstance(cached_st, dict):
                 self._on_word_stats(tab, cached_st)
             else:
-                self.stats_label.setText("Words: 0 | Chars: 0 | Pages: 1")
+                self.stats_label.setText("Page 1 of 1 | Words: 0 | Chars: 0")
 
             doc_key = tab.file_path or tab.source_file_path or f"untitled:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=False)
         elif isinstance(tab, QtSpreadsheetTab):
             if hasattr(tab, "apply_theme"):
-                tab.apply_theme(is_dark_theme(self.settings))
+                tab.apply_theme(is_dark_theme(self.settings), accent=self._active_accent())
             self.stats_label.setText("Spreadsheet Ready")
             self._update_tc_badge(False, 0)
             self.navigator_dock.update_outline([])
@@ -1382,8 +1466,12 @@ class NoteProcessorWindow(QMainWindow):
         words = int(stats.get("words") or 0)
         chars = int(stats.get("chars") or 0)
         pages = max(1, int(stats.get("pages") or 1))
-        self.stats_label.setText(f"Words: {words:,} | Chars: {chars:,} | Pages: {pages}")
+        cur_page = max(1, min(pages, int(stats.get("currentPage") or 1)))
+        self.stats_label.setText(
+            f"Page {cur_page} of {pages} | Words: {words:,} | Chars: {chars:,}"
+        )
         merged_stats = {**dict(stats), **dict(tab._page_setup)}
+        merged_stats["pages"] = pages
         self.navigator_dock.update_stats(merged_stats)
 
     def _on_word_track_changes(self, tab: WordDocumentTab, changes: list) -> None:
@@ -1453,6 +1541,25 @@ class NoteProcessorWindow(QMainWindow):
             self._persist_settings()
             self._apply_theme_to_window()
             return
+        if action == "apply_theme_preset":
+            self._apply_theme_preset(str(payload))
+            return
+        if action == "customize_theme":
+            dlg = ThemeCustomizerDialog(self.settings, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.settings = dlg.updated_settings()
+                self._persist_settings()
+                self._apply_theme_to_window()
+            return
+        if action == "view_mode_changed":
+            norm = "continuous" if str(payload or "").strip().lower() == "continuous" else "print"
+            self.settings["view_mode"] = norm
+            self._persist_settings()
+            self.ribbon.syncViewMode(norm)
+            self._sync_status_view_mode(norm)
+            for wtab in self._iter_word_tabs():
+                wtab.set_view_mode(norm)
+            return
         if action == "toggle_navigator_dock":
             vis = bool(payload) if payload is not None else (not self.navigator_dock.isVisible())
             self.navigator_dock.setVisible(vis)
@@ -1478,7 +1585,8 @@ class NoteProcessorWindow(QMainWindow):
                 pass
             return
         if action == "ai_settings":
-            dlg = AISettingsQtDialog(self, self.ai_dock.settings)
+            tab_idx = int(payload.get("tab", 0)) if isinstance(payload, dict) else 0
+            dlg = AISettingsQtDialog(self, self.ai_dock.settings, initial_tab=tab_idx)
             dlg.settingsSaved.connect(self.ai_dock._on_settings_saved)
             dlg.exec()
             return
@@ -1517,8 +1625,10 @@ class NoteProcessorWindow(QMainWindow):
             self._insert_image_dialog(doc)
         elif action == "insert_page_break":
             doc.insert_page_break(None)
+        elif action == "insert_section_break":
+            doc.insert_section_break(str(payload or "landscape"))
         elif action == "insert_landscape_break":
-            doc.insert_page_break("landscape")
+            doc.insert_section_break("landscape")
         elif action == "insert_math":
             block = bool(payload.get("block")) if isinstance(payload, dict) else False
             dlg = _MathInputDialog(block=block, parent=self)
@@ -1540,6 +1650,19 @@ class NoteProcessorWindow(QMainWindow):
                     doc.exec_cmd("unsetLink", None)
         elif action == "add_comment":
             self._add_comment_to_word_tab(doc)
+        elif action == "prev_comment":
+            self._navigate_comment(doc, -1)
+        elif action == "next_comment":
+            self._navigate_comment(doc, 1)
+        elif action == "delete_active_comment":
+            cid = str(
+                getattr(self.comments_dock, "_highlighted_comment_id", None) or ""
+            ).strip()
+            if not cid and doc.is_ready:
+                snap = doc.get_context_snapshot_sync()
+                cid = str(snap.get("activeCommentId") or "").strip()
+            if cid:
+                self._on_comment_thread_deleted(cid)
         elif action == "toggle_track_changes":
             enabled = bool(payload)
             doc.set_track_changes(enabled)
@@ -1735,6 +1858,27 @@ class NoteProcessorWindow(QMainWindow):
         doc.set_dirty(True)
         self.comments_dock.update_comments(doc._comments)
 
+    def _navigate_comment(self, doc: WordDocumentTab, step: int) -> None:
+        comments = [
+            c
+            for c in (doc._comments or [])
+            if isinstance(c, dict) and str(c.get("id") or "").strip()
+        ]
+        if not comments:
+            self.statusBar().showMessage("No comments in document.", 2500)
+            return
+        ids = [str(c["id"]).strip() for c in comments]
+        cur_id = str(getattr(self.comments_dock, "_highlighted_comment_id", None) or "").strip()
+        if cur_id in ids:
+            idx = (ids.index(cur_id) + step) % len(ids)
+        else:
+            idx = (len(ids) - 1) if step < 0 else 0
+        target_id = ids[idx]
+        doc.scroll_to_comment(target_id)
+        self.comments_dock.show()
+        self.comments_dock.raise_()
+        self.comments_dock.highlight_comment(target_id)
+
     def _on_comment_thread_deleted(self, cid: str) -> None:
         doc = self._current_word_tab()
         if doc is None:
@@ -1742,6 +1886,8 @@ class NoteProcessorWindow(QMainWindow):
         doc._comments = [
             c for c in doc._comments if not (isinstance(c, dict) and str(c.get("id") or "") == cid)
         ]
+        if getattr(self.comments_dock, "_highlighted_comment_id", None) == cid:
+            self.comments_dock._highlighted_comment_id = None
         doc.remove_comment_mark(cid)
         doc.set_comments_meta(doc._comments)
         doc.set_dirty(True)
@@ -1777,6 +1923,176 @@ class NoteProcessorWindow(QMainWindow):
         doc = self._current_word_tab()
         if doc is not None:
             doc.reject_change(change_id)
+
+    # ------------------------------------------------------------------ Word Context Menu
+
+    def build_word_context_menu(
+        self,
+        doc: WordDocumentTab,
+        snapshot: Optional[dict] = None,
+    ) -> QMenu:
+        """Build the native right-click QMenu for a WordDocumentTab."""
+        snap = snapshot if isinstance(snapshot, dict) else doc.get_context_snapshot_sync()
+        sel_text = str(snap.get("selectedText") or "")
+        has_sel = bool(snap.get("hasSelection") and sel_text.strip())
+        in_table = bool(snap.get("inTable"))
+        table_style = str(snap.get("tableStyle") or "modern")
+        active_tc_id = str(snap.get("activeChangeId") or "").strip()
+
+        menu = QMenu(self)
+
+        # Clipboard actions
+        act_cut = menu.addAction(
+            "Cut",
+            lambda: doc.trigger_web_action(QWebEnginePage.WebAction.Cut),
+        )
+        act_cut.setEnabled(has_sel)
+        act_copy = menu.addAction(
+            "Copy",
+            lambda: doc.trigger_web_action(QWebEnginePage.WebAction.Copy),
+        )
+        act_copy.setEnabled(has_sel)
+        menu.addAction(
+            "Paste",
+            lambda: doc.trigger_web_action(QWebEnginePage.WebAction.Paste),
+        )
+        menu.addAction(
+            "Paste as Plain Text",
+            lambda: doc.trigger_web_action(QWebEnginePage.WebAction.PasteAndMatchStyle),
+        )
+        menu.addAction(
+            "Select All",
+            lambda: doc.trigger_web_action(QWebEnginePage.WebAction.SelectAll),
+        )
+
+        # Formatting submenu
+        menu.addSeparator()
+        fmt_menu = menu.addMenu("Formatting")
+        fmt_menu.addAction("Bold", lambda: doc.exec_cmd("toggleBold"))
+        fmt_menu.addAction("Italic", lambda: doc.exec_cmd("toggleItalic"))
+        fmt_menu.addAction("Underline", lambda: doc.exec_cmd("toggleUnderline"))
+        fmt_menu.addAction("Strikethrough", lambda: doc.exec_cmd("toggleStrike"))
+        fmt_menu.addAction("Highlight", lambda: doc.exec_cmd("setHighlight"))
+        fmt_menu.addSeparator()
+        fmt_menu.addAction("Clear Formatting", lambda: doc.exec_cmd("clearFormatting"))
+
+        # Table submenu (when cursor is inside a table)
+        if in_table:
+            tbl_menu = menu.addMenu("Table")
+            tbl_menu.addAction("Add Row Above", lambda: doc.exec_cmd("tableAddRowBefore"))
+            tbl_menu.addAction("Add Row Below", lambda: doc.exec_cmd("tableAddRowAfter"))
+            tbl_menu.addAction("Add Column Left", lambda: doc.exec_cmd("tableAddColBefore"))
+            tbl_menu.addAction("Add Column Right", lambda: doc.exec_cmd("tableAddColAfter"))
+            tbl_menu.addSeparator()
+            tbl_menu.addAction("Delete Row", lambda: doc.exec_cmd("tableDeleteRow"))
+            tbl_menu.addAction("Delete Column", lambda: doc.exec_cmd("tableDeleteCol"))
+            tbl_menu.addSeparator()
+            tbl_menu.addAction("Merge Cells", lambda: doc.exec_cmd("tableMergeCells"))
+            tbl_menu.addAction("Split Cell", lambda: doc.exec_cmd("tableSplitCell"))
+            tbl_menu.addAction("Toggle Header Row", lambda: doc.exec_cmd("tableToggleHeaderRow"))
+            tbl_menu.addSeparator()
+            style_menu = tbl_menu.addMenu("Table Style")
+            style_group = QActionGroup(style_menu)
+            style_group.setExclusive(True)
+            for label, key in _TABLE_STYLE_PRESETS:
+                st_act = QAction(label, style_menu)
+                st_act.setCheckable(True)
+                st_act.setChecked(table_style == key)
+                st_act.triggered.connect(
+                    lambda _chk=False, k=key: doc.exec_cmd("setTableStyle", {"tableStyle": k})
+                )
+                style_group.addAction(st_act)
+                style_menu.addAction(st_act)
+
+        # Review actions
+        menu.addSeparator()
+        menu.addAction("Add Comment...", lambda: self._add_comment_to_word_tab(doc))
+        if active_tc_id:
+            menu.addAction(
+                "Accept Change",
+                lambda _chk=False, cid=active_tc_id: doc.accept_change(cid),
+            )
+            menu.addAction(
+                "Reject Change",
+                lambda _chk=False, cid=active_tc_id: doc.reject_change(cid),
+            )
+
+        # AI Actions section
+        menu.addSeparator()
+        enabled_actions = list(self.ai_dock.settings.get_enabled_context_actions() or [])
+        has_transfer = any(
+            isinstance(a, dict)
+            and (
+                str(a.get("name") or "").strip().lower() == "transfer to chat"
+                or (
+                    not str(a.get("prompt") or "").strip()
+                    and "transfer" in str(a.get("name") or "").lower()
+                )
+            )
+            for a in enabled_actions
+        )
+        if not has_transfer:
+            act_transfer = menu.addAction(
+                "Transfer to Chat",
+                lambda _chk=False, t=sel_text: self._context_transfer_to_chat(t),
+            )
+            act_transfer.setEnabled(has_sel)
+
+        for action_item in enabled_actions:
+            if not isinstance(action_item, dict):
+                continue
+            name = str(action_item.get("name") or "AI Action").strip() or "AI Action"
+            prompt = str(action_item.get("prompt") or "")
+            if not prompt.strip() and "transfer" in name.lower():
+                act = menu.addAction(
+                    name,
+                    lambda _chk=False, t=sel_text: self._context_transfer_to_chat(t),
+                )
+            else:
+                act = menu.addAction(
+                    name,
+                    lambda _chk=False, a=dict(action_item), t=sel_text: self._context_run_ai_action(
+                        a, t
+                    ),
+                )
+            act.setEnabled(has_sel)
+
+        act_rewrite = menu.addAction(
+            "Suggest Rewrite (Track Changes)",
+            lambda: self._trigger_ai_rewrite_prompt(doc),
+        )
+        act_rewrite.setEnabled(bool(has_sel or doc is not None))
+        menu.addAction(
+            "Customize AI Actions...",
+            lambda: self._handle_action("ai_settings", {"tab": 2}),
+        )
+
+        # Dictation section
+        menu.addSeparator()
+        act_read_sel = menu.addAction("Read Selection Aloud", self._tts_read_selection)
+        act_read_sel.setEnabled(has_sel)
+        menu.addAction("Read Document Aloud", self._tts_read_document)
+        menu.addAction("Stop Reading", lambda: self._handle_action("tts_stop", None))
+
+        return menu
+
+    def _show_word_context_menu(self, doc: WordDocumentTab, global_pos: QPoint) -> None:
+        menu = self.build_word_context_menu(doc)
+        menu.exec(global_pos)
+
+    def _context_transfer_to_chat(self, selected_text: str) -> None:
+        self.ai_dock.show()
+        self.ai_dock.raise_()
+        self.ai_dock.stage_quoted_selection(selected_text)
+
+    def _context_run_ai_action(self, action_dict: dict, selected_text: str) -> None:
+        self.ai_dock.show()
+        self.ai_dock.raise_()
+        self.ai_dock.run_context_action(
+            str((action_dict or {}).get("name") or "AI Action"),
+            str((action_dict or {}).get("prompt") or ""),
+            selected_text,
+        )
 
     # ------------------------------------------------------------------ AI Integration
 
@@ -1974,6 +2290,31 @@ class NoteProcessorWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Theme & Zoom
 
+    def _active_accent(self) -> str:
+        return str(
+            self.settings.get("accent") or self.settings.get("accent_purple") or "#5b21b6"
+        )
+
+    def _rebuild_theme_preset_menu(self) -> None:
+        if not hasattr(self, "_theme_preset_menu"):
+            return
+        self._theme_preset_menu.clear()
+        active_name = str(self.settings.get("theme_name") or "").strip()
+        for preset_name in THEME_PALETTES:
+            act = self._theme_preset_menu.addAction(
+                preset_name,
+                lambda _chk=False, p=preset_name: self._handle_action(
+                    "apply_theme_preset", p
+                ),
+            )
+            act.setCheckable(True)
+            act.setChecked(preset_name == active_name)
+        self._theme_preset_menu.addSeparator()
+        self._theme_preset_menu.addAction(
+            "Customize Theme Colors...",
+            lambda: self._handle_action("customize_theme", None),
+        )
+
     def _apply_theme_preset(self, palette_name: str) -> None:
         self.settings = apply_palette(self.settings, palette_name)
         self._persist_settings()
@@ -2000,16 +2341,19 @@ class NoteProcessorWindow(QMainWindow):
             self.setStyleSheet(qss)
 
         dark = is_dark_theme(self.settings)
-        self.ribbon.syncTheme(dark)
+        accent = self._active_accent()
+        theme_name = str(self.settings.get("theme_name") or "")
+        self.ribbon.syncTheme(dark, theme_name=theme_name, accent=accent)
+        self._rebuild_theme_preset_menu()
         if hasattr(self.ai_dock, "apply_theme"):
-            self.ai_dock.apply_theme(dark)
+            self.ai_dock.apply_theme(dark, accent=accent)
         if hasattr(self.comments_dock, "apply_theme"):
-            self.comments_dock.apply_theme(dark)
+            self.comments_dock.apply_theme(dark, accent=accent)
 
         for idx in range(self.tab_widget.count()):
             w = self.tab_widget.widget(idx)
             if isinstance(w, QtSpreadsheetTab) and hasattr(w, "apply_theme"):
-                w.apply_theme(dark)
+                w.apply_theme(dark, accent=accent)
 
         web_theme = build_web_theme_payload(self.settings)
         for tab in self._iter_word_tabs():

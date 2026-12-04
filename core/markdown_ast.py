@@ -13,6 +13,8 @@ from core.docx_ast import (
     DEFAULT_PAGE_SETUP,
     MARGIN_INCHES,
     PAGE_DIMENSIONS,
+    VALID_TABLE_STYLES,
+    _normalize_table_style,
     docx_to_prosemirror,
 )
 
@@ -44,6 +46,8 @@ except ImportError:
 
 _DOC_LAYOUT_RE = re.compile(r'^\s*<!--\s*doc-layout\s*:\s*(.*?)\s*-->\s*$', re.IGNORECASE)
 _PAGEBREAK_RE = re.compile(r'^\s*<!--\s*page-?break(?:\s*[:\s]\s*(.*?))?\s*-->\s*$', re.IGNORECASE)
+_SECTIONBREAK_RE = re.compile(r'^\s*<!--\s*section-?break(?:\s*[:\s]\s*(.*?))?\s*-->\s*$', re.IGNORECASE)
+_TABLE_STYLE_RE = re.compile(r'^\s*<!--\s*table-style\s*:\s*([A-Za-z0-9_-]+)\s*-->\s*$', re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
 _PAGE_SIZE_CANON = {k.lower(): k for k in PAGE_DIMENSIONS}
@@ -140,23 +144,34 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
     return setup
 
 
+def _extract_break_orientation(arg_str: str) -> Optional[str]:
+    if not arg_str:
+        return None
+    om = re.search(r'orientation\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,;]+))', arg_str, re.IGNORECASE)
+    if om:
+        raw_ori = (om.group(1) or om.group(2) or om.group(3) or '').strip().lower()
+        if raw_ori in _ORIENT_CANON:
+            return _ORIENT_CANON[raw_ori]
+        return None
+    bm = re.search(r'\b(portrait|landscape)\b', arg_str, re.IGNORECASE)
+    if bm:
+        return _ORIENT_CANON[bm.group(1).lower()]
+    return None
+
+
 def _parse_pagebreak_directive(line: str) -> Optional[Dict[str, Any]]:
     m = _PAGEBREAK_RE.match(line or '')
     if not m:
         return None
-    arg_str = (m.group(1) or '').strip()
-    orientation: Optional[str] = None
-    if arg_str:
-        om = re.search(r'orientation\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,;]+))', arg_str, re.IGNORECASE)
-        if om:
-            raw_ori = (om.group(1) or om.group(2) or om.group(3) or '').strip().lower()
-            if raw_ori in _ORIENT_CANON:
-                orientation = _ORIENT_CANON[raw_ori]
-        else:
-            bm = re.search(r'\b(portrait|landscape)\b', arg_str, re.IGNORECASE)
-            if bm:
-                orientation = _ORIENT_CANON[bm.group(1).lower()]
-    return {'orientation': orientation}
+    return {'orientation': _extract_break_orientation((m.group(1) or '').strip())}
+
+
+def _parse_sectionbreak_directive(line: str) -> Optional[Dict[str, Any]]:
+    m = _SECTIONBREAK_RE.match(line or '')
+    if not m:
+        return None
+    orientation = _extract_break_orientation((m.group(1) or '').strip()) or 'portrait'
+    return {'orientation': orientation, 'breakType': 'nextPage'}
 
 
 def _parse_image_params(alt_text: str) -> Dict[str, Any]:
@@ -496,7 +511,11 @@ def _is_special_block_start(lines: List[str], idx: int) -> bool:
         return True
     if _DOC_LAYOUT_RE.match(line) or comments_manager._DOC_COMMENTS_RE.match(line):
         return True
-    if _parse_pagebreak_directive(line) is not None:
+    if (
+        _parse_pagebreak_directive(line) is not None
+        or _SECTIONBREAK_RE.match(line)
+        or _TABLE_STYLE_RE.match(line)
+    ):
         return True
     if _FENCE_OPEN_RE.match(line):
         return True
@@ -525,6 +544,7 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
     blocks: List[dict] = []
     i = 0
     n = len(lines)
+    pending_table_style: Optional[str] = None
 
     while i < n:
         line = lines[i]
@@ -534,15 +554,38 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
             i += 1
             continue
 
+        # Table style directive for the immediately following pipe table
+        m_ts = _TABLE_STYLE_RE.match(line)
+        if m_ts:
+            pending_table_style = _normalize_table_style(m_ts.group(1))
+            i += 1
+            continue
+
+        active_table_style = pending_table_style
+        pending_table_style = None
+
         # Metadata directives (already parsed)
         if _DOC_LAYOUT_RE.match(line) or comments_manager._DOC_COMMENTS_RE.match(line):
+            i += 1
+            continue
+
+        # Section break
+        sb = _parse_sectionbreak_directive(line)
+        if sb is not None:
+            blocks.append({'type': 'sectionBreak', 'attrs': sb})
             i += 1
             continue
 
         # Page break
         pb = _parse_pagebreak_directive(line)
         if pb is not None:
-            blocks.append({'type': 'pageBreak', 'attrs': {'orientation': pb['orientation']}})
+            if pb['orientation'] in ('portrait', 'landscape'):
+                blocks.append({
+                    'type': 'sectionBreak',
+                    'attrs': {'orientation': pb['orientation'], 'breakType': 'nextPage'},
+                })
+            else:
+                blocks.append({'type': 'pageBreak'})
             i += 1
             continue
 
@@ -699,7 +742,10 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
                         'type': 'tableRow',
                         'content': [_build_cell(padded[c], False, col_aligns_pad[c]) for c in range(num_cols)],
                     })
-                blocks.append({'type': 'table', 'content': pm_rows})
+                tbl_node: Dict[str, Any] = {'type': 'table', 'content': pm_rows}
+                if active_table_style is not None:
+                    tbl_node['attrs'] = {'tableStyle': active_table_style}
+                blocks.append(tbl_node)
                 continue
 
         # Lists (bullet, ordered, task)
@@ -1146,9 +1192,15 @@ def _serialize_blocks_md(
         elif ntype == 'pageBreak':
             ori = attrs.get('orientation')
             if ori in ('portrait', 'landscape'):
-                out_blocks.append(f'<!-- pagebreak orientation="{ori}" -->')
+                out_blocks.append(f'<!-- sectionbreak orientation="{ori}" -->')
             else:
                 out_blocks.append('<!-- pagebreak -->')
+
+        elif ntype == 'sectionBreak':
+            ori = attrs.get('orientation')
+            if ori not in ('portrait', 'landscape'):
+                ori = 'portrait'
+            out_blocks.append(f'<!-- sectionbreak orientation="{ori}" -->')
 
         elif ntype == 'image':
             out_blocks.append(_serialize_image_md(attrs))
@@ -1162,6 +1214,11 @@ def _serialize_blocks_md(
         elif ntype == 'table':
             tbl_md = _serialize_table_md(node, include_deleted, include_comments)
             if tbl_md:
+                t_style = attrs.get('tableStyle')
+                if isinstance(t_style, str):
+                    t_style_l = t_style.strip().lower()
+                    if t_style_l in VALID_TABLE_STYLES and t_style_l != 'modern':
+                        tbl_md = f'<!-- table-style: {t_style_l} -->\n{tbl_md}'
                 out_blocks.append(tbl_md)
 
     return out_blocks

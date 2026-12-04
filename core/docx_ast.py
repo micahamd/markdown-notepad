@@ -60,6 +60,8 @@ MARGIN_INCHES: Dict[str, float] = {
 _PAGE_SIZE_CANON = {k.lower(): k for k in PAGE_DIMENSIONS}
 _MARGIN_CANON = {k.lower(): k for k in MARGIN_INCHES}
 
+VALID_TABLE_STYLES = ('modern', 'word-grid', 'apa', 'striped', 'accent-header')
+
 W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
@@ -134,6 +136,38 @@ def _normalize_hex(val: Optional[str]) -> Optional[str]:
     if len(h) == 3:
         h = ''.join(ch * 2 for ch in h)
     return f'#{h}'
+
+
+def _normalize_table_style(val: Any) -> str:
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in VALID_TABLE_STYLES:
+            return s
+    return 'modern'
+
+
+def _hex_luma(hex_str: Optional[str]) -> float:
+    norm = _normalize_hex(hex_str)
+    if not norm:
+        return 255.0
+    h = norm[1:]
+    r = int(h[0:2], 16)
+    g = int(h[2:4], 16)
+    b = int(h[4:6], 16)
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _blend_hex_with_white(hex_str: str, white_ratio: float) -> str:
+    norm = _normalize_hex(hex_str) or '#5b21b6'
+    h = norm[1:]
+    r = int(h[0:2], 16)
+    g = int(h[2:4], 16)
+    b = int(h[4:6], 16)
+    wr = max(0.0, min(1.0, float(white_ratio)))
+    nr = int(round(r * (1.0 - wr) + 255.0 * wr))
+    ng = int(round(g * (1.0 - wr) + 255.0 * wr))
+    nb = int(round(b * (1.0 - wr) + 255.0 * wr))
+    return f'{nr:02X}{ng:02X}{nb:02X}'
 
 
 def _is_bool_prop_on(el: Optional[etree._Element]) -> bool:
@@ -1109,7 +1143,62 @@ def _parse_table_element(
         if pm_cells:
             pm_rows.append({'type': 'tableRow', 'content': pm_cells})
 
-    return {'type': 'table', 'content': pm_rows}
+    # Infer tableStyle from w:tblPr -> w:tblBorders and row 0 cell shading
+    tbl_pr = tbl_el.find(_wtag('tblPr'))
+    tbl_style_val = ''
+    tbl_borders = None
+    if tbl_pr is not None:
+        ts_el = tbl_pr.find(_wtag('tblStyle'))
+        if ts_el is not None:
+            tbl_style_val = (ts_el.get(_wtag('val')) or '').strip().lower()
+        tbl_borders = tbl_pr.find(_wtag('tblBorders'))
+
+    b_vals: Dict[str, str] = {}
+    b_colors: Dict[str, str] = {}
+    if tbl_borders is not None:
+        for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+            e_el = tbl_borders.find(_wtag(edge))
+            if e_el is not None:
+                b_vals[edge] = (e_el.get(_wtag('val')) or '').strip().lower()
+                b_colors[edge] = (e_el.get(_wtag('color')) or '').strip().lower()
+
+    row0_bgs = [c['bg'] for c in (row_grid_cells[0] if row_grid_cells else []) if c.get('bg')]
+    no_vert_borders = (
+        tbl_borders is not None
+        and all(b_vals.get(e) in ('none', 'nil') for e in ('left', 'right', 'insideV'))
+    )
+    active_colors = [
+        b_colors.get(e, '')
+        for e, v in b_vals.items()
+        if v and v not in ('none', 'nil')
+    ]
+
+    if no_vert_borders and (
+        b_vals.get('insideH') in ('none', 'nil')
+        or (
+            b_vals.get('insideH') is None
+            and b_vals.get('top') == 'single'
+            and b_vals.get('bottom') == 'single'
+        )
+    ):
+        inferred_style = 'apa'
+    elif row0_bgs and any(_hex_luma(bg) < 145.0 for bg in row0_bgs):
+        inferred_style = 'accent-header'
+    elif no_vert_borders and b_vals.get('insideH') == 'single':
+        inferred_style = 'striped'
+    elif not row0_bgs and (
+        (
+            tbl_borders is not None
+            and active_colors
+            and all(c in ('000000', 'auto', '') for c in active_colors)
+        )
+        or (tbl_borders is None and tbl_style_val in ('tablegrid', 'table grid'))
+    ):
+        inferred_style = 'word-grid'
+    else:
+        inferred_style = 'modern'
+
+    return {'type': 'table', 'attrs': {'tableStyle': inferred_style}, 'content': pm_rows}
 
 
 def _parse_block_children(
@@ -1218,7 +1307,7 @@ def _parse_block_children(
             for seg_idx, seg in enumerate(segments):
                 if seg_idx > 0:
                     _flush_lists()
-                    blocks.append({'type': 'pageBreak', 'attrs': {'orientation': None}})
+                    blocks.append({'type': 'pageBreak'})
                 p_blk: Dict[str, Any] = {'type': 'paragraph'}
                 if para_attrs:
                     p_blk['attrs'] = dict(para_attrs)
@@ -1230,7 +1319,10 @@ def _parse_block_children(
                     blocks.append(p_blk)
             if sect_break_orient is not None:
                 _flush_lists()
-                blocks.append({'type': 'pageBreak', 'attrs': {'orientation': _next_section_orient(sect_break_orient)}})
+                blocks.append({
+                    'type': 'sectionBreak',
+                    'attrs': {'orientation': _next_section_orient(sect_break_orient), 'breakType': 'nextPage'},
+                })
             continue
 
         _flush_lists()
@@ -1239,7 +1331,7 @@ def _parse_block_children(
             if seg_idx > 0:
                 _flush_bq()
                 _flush_code()
-                blocks.append({'type': 'pageBreak', 'attrs': {'orientation': None}})
+                blocks.append({'type': 'pageBreak'})
 
             # If this was an empty paragraph whose only purpose was a page break or sectPr break
             if not seg and (len(segments) > 1 or sect_break_orient is not None):
@@ -1272,7 +1364,10 @@ def _parse_block_children(
         if sect_break_orient is not None:
             _flush_bq()
             _flush_code()
-            blocks.append({'type': 'pageBreak', 'attrs': {'orientation': _next_section_orient(sect_break_orient)}})
+            blocks.append({
+                'type': 'sectionBreak',
+                'attrs': {'orientation': _next_section_orient(sect_break_orient), 'breakType': 'nextPage'},
+            })
 
     return blocks
 
@@ -1540,7 +1635,7 @@ def _apply_style_to_run(run, st: Dict[str, Any], defaults: Optional[Dict[str, An
         if pt is not None:
             run.font.size = Pt(pt)
 
-    rgb = _parse_rgb_color(st['color']) or defs.get('color_rgb')
+    rgb = _parse_rgb_color(st['color']) or defs.get('color_rgb') or _parse_rgb_color(defs.get('color'))
     if rgb is not None:
         run.font.color.rgb = rgb
 
@@ -1569,7 +1664,7 @@ def _build_ooxml_rpr(st: Dict[str, Any], defaults: Optional[Dict[str, Any]] = No
     if st['strike']:
         rpr.append(OxmlElement('w:strike'))
         has_any = True
-    norm_c = _normalize_hex(st['color'])
+    norm_c = _normalize_hex(st['color'] or defs.get('color'))
     if norm_c:
         c_el = OxmlElement('w:color')
         c_el.set(qn('w:val'), norm_c[1:].upper())
@@ -1830,12 +1925,55 @@ def _populate_list(
                 first_para = False
 
 
+def _set_xml_borders(parent_pr, tag_name: str, spec: Dict[str, Tuple[str, int, str]]):
+    existing = parent_pr.find(qn(f'w:{tag_name}'))
+    if existing is not None:
+        parent_pr.remove(existing)
+    bdr_el = OxmlElement(f'w:{tag_name}')
+    for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+        if edge not in spec:
+            continue
+        val, sz, color = spec[edge]
+        edge_el = OxmlElement(f'w:{edge}')
+        edge_el.set(qn('w:val'), str(val))
+        if val != 'none' and sz > 0:
+            edge_el.set(qn('w:sz'), str(int(sz)))
+        edge_el.set(qn('w:space'), '0')
+        if color:
+            edge_el.set(qn('w:color'), str(color))
+        bdr_el.append(edge_el)
+    if hasattr(parent_pr, 'insert_element_before'):
+        parent_pr.insert_element_before(
+            bdr_el, 'w:shd', 'w:tblLayout', 'w:tblCellMar', 'w:tblLook',
+            'w:noWrap', 'w:tcMar', 'w:textDirection', 'w:tcFitText', 'w:vAlign', 'w:hideMark',
+        )
+    else:
+        parent_pr.append(bdr_el)
+
+
+def _set_cell_shading(tc_pr, fill_hex_no_hash: str):
+    existing = tc_pr.find(qn('w:shd'))
+    if existing is not None:
+        tc_pr.remove(existing)
+    shd = OxmlElement('w:shd')
+    shd.set(qn('w:val'), 'clear')
+    shd.set(qn('w:color'), 'auto')
+    shd.set(qn('w:fill'), fill_hex_no_hash.upper())
+    if hasattr(tc_pr, 'insert_element_before'):
+        tc_pr.insert_element_before(
+            shd, 'w:noWrap', 'w:tcMar', 'w:textDirection', 'w:tcFitText', 'w:vAlign', 'w:hideMark',
+        )
+    else:
+        tc_pr.append(shd)
+
+
 def _populate_table(
     container,
     table_node: dict,
     comment_ctx: Optional[dict],
     tc_counter: List[int],
     max_width_in: float,
+    accent_hex: str = '#5b21b6',
 ):
     rows_pm = [r for r in (table_node.get('content') or []) if isinstance(r, dict) and r.get('type') == 'tableRow']
     if not rows_pm:
@@ -1870,16 +2008,66 @@ def _populate_table(
     if max_cols <= 0:
         return
 
+    table_style = _normalize_table_style((table_node.get('attrs') or {}).get('tableStyle'))
     tbl = container.add_table(rows=num_rows, cols=max_cols)
+    base_word_style = 'Normal Table' if table_style in ('apa', 'striped') else 'Table Grid'
     try:
-        tbl.style = 'Table Grid'
+        tbl.style = base_word_style
     except KeyError:
         pass
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
 
+    clean_accent = (_normalize_hex(accent_hex) or '#5b21b6')[1:].upper()
+    light_tint = _blend_hex_with_white(clean_accent, 0.90)
+    border_tint = _blend_hex_with_white(clean_accent, 0.70)
+
+    tbl_pr = tbl._tbl.tblPr
+    if table_style == 'apa':
+        border_spec = {
+            'top': ('single', 12, '000000'),
+            'bottom': ('single', 12, '000000'),
+            'left': ('none', 0, 'auto'),
+            'right': ('none', 0, 'auto'),
+            'insideH': ('none', 0, 'auto'),
+            'insideV': ('none', 0, 'auto'),
+        }
+    elif table_style == 'word-grid':
+        border_spec = {
+            e: ('single', 4, '000000')
+            for e in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')
+        }
+    elif table_style == 'striped':
+        border_spec = {
+            'top': ('single', 8, '94A3B8'),
+            'bottom': ('single', 8, '94A3B8'),
+            'insideH': ('single', 4, 'E2E8F0'),
+            'left': ('none', 0, 'auto'),
+            'right': ('none', 0, 'auto'),
+            'insideV': ('none', 0, 'auto'),
+        }
+    elif table_style == 'accent-header':
+        border_spec = {
+            e: ('single', 4, border_tint)
+            for e in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')
+        }
+    else:  # 'modern'
+        border_spec = {
+            e: ('single', 4, 'CBD5E1')
+            for e in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')
+        }
+    _set_xml_borders(tbl_pr, 'tblBorders', border_spec)
+
     for r_idx in sorted(header_rows):
         tr_pr = tbl.rows[r_idx]._tr.get_or_add_trPr()
         tr_pr.append(OxmlElement('w:tblHeader'))
+
+    apa_hdr_rows = header_rows if header_rows else {0}
+    body_row_ordinal: Dict[int, int] = {}
+    b_ord = 0
+    for r_i in range(num_rows):
+        if r_i not in header_rows:
+            body_row_ordinal[r_i] = b_ord
+            b_ord += 1
 
     for r_idx, c_idx, colspan, rowspan, cell_node in placements:
         docx_cell = tbl.cell(r_idx, c_idx)
@@ -1889,16 +2077,38 @@ def _populate_table(
 
         attrs = cell_node.get('attrs') or {}
         bg = _normalize_hex(attrs.get('backgroundColor'))
-        if bg:
-            tc_pr = docx_cell._tc.get_or_add_tcPr()
-            shd = OxmlElement('w:shd')
-            shd.set(qn('w:val'), 'clear')
-            shd.set(qn('w:color'), 'auto')
-            shd.set(qn('w:fill'), bg[1:].upper())
-            tc_pr.append(shd)
+        is_hdr = cell_node.get('type') == 'tableHeader' or r_idx in header_rows
+        if header_rows:
+            is_odd_body = (r_idx not in header_rows) and (body_row_ordinal.get(r_idx, 0) % 2 == 0)
+        else:
+            is_odd_body = (r_idx % 2 == 1)
 
-        is_hdr = cell_node.get('type') == 'tableHeader'
-        cell_defaults = {'bold': True} if is_hdr else None
+        tc_pr = docx_cell._tc.get_or_add_tcPr()
+        if table_style == 'apa' and r_idx in apa_hdr_rows:
+            _set_xml_borders(tc_pr, 'tcBorders', {'bottom': ('single', 6, '000000')})
+
+        if bg:
+            _set_cell_shading(tc_pr, bg[1:].upper())
+        elif table_style == 'modern' and is_hdr:
+            _set_cell_shading(tc_pr, 'F1F5F9')
+        elif table_style == 'striped':
+            if is_hdr:
+                _set_cell_shading(tc_pr, 'E2E8F0')
+            elif is_odd_body:
+                _set_cell_shading(tc_pr, 'F8FAFC')
+        elif table_style == 'accent-header':
+            if is_hdr:
+                _set_cell_shading(tc_pr, clean_accent)
+            elif is_odd_body:
+                _set_cell_shading(tc_pr, light_tint)
+
+        if table_style == 'accent-header' and is_hdr and (not bg or _hex_luma(bg) < 145.0):
+            cell_defaults: Optional[Dict[str, Any]] = {'bold': True, 'color': '#ffffff'}
+        elif is_hdr:
+            cell_defaults = {'bold': True}
+        else:
+            cell_defaults = None
+
         cell_blocks = cell_node.get('content') or [{'type': 'paragraph'}]
         first_p_used = False
 
@@ -1917,7 +2127,9 @@ def _populate_table(
                 _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, max_width_in / max_cols)
                 first_p_used = True
             elif btype == 'table':
-                _populate_table(docx_cell, blk, comment_ctx, tc_counter, max_width_in / max_cols)
+                _populate_table(
+                    docx_cell, blk, comment_ctx, tc_counter, max_width_in / max_cols, accent_hex=accent_hex
+                )
 
 
 def _populate_blocks(
@@ -1927,6 +2139,7 @@ def _populate_blocks(
     comment_ctx: Optional[dict],
     tc_counter: List[int],
     usable_width_in: float,
+    accent_hex: str = '#5b21b6',
 ):
     cur_orient = str(page_setup.get('orientation') or 'portrait').strip().lower()
     cur_width = usable_width_in
@@ -2009,6 +2222,13 @@ def _populate_blocks(
             p_bdr.append(bot)
             p_pr.append(p_bdr)
 
+        elif ntype == 'sectionBreak':
+            raw_req = attrs.get('orientation')
+            req_orient = raw_req if raw_req in ('portrait', 'landscape') else cur_orient
+            new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+            cur_width = _configure_docx_section(new_sec, page_setup, orientation_override=req_orient)
+            cur_orient = req_orient
+
         elif ntype == 'pageBreak':
             req_orient = attrs.get('orientation')
             if req_orient in ('portrait', 'landscape') and req_orient != cur_orient:
@@ -2040,7 +2260,7 @@ def _populate_blocks(
             run.italic = True
 
         elif ntype == 'table':
-            _populate_table(doc, node, comment_ctx, tc_counter, cur_width)
+            _populate_table(doc, node, comment_ctx, tc_counter, cur_width, accent_hex=accent_hex)
 
 
 def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
@@ -2074,8 +2294,13 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
     comment_ctx = comments_manager.prepare_docx_comment_context(comments) if comments else None
     tc_counter = [1]
 
+    accent_hex = _normalize_hex(
+        page_setup.get('accent_color')
+        or (payload.get('theme_accent') if isinstance(payload, dict) else None)
+    ) or '#5b21b6'
+
     blocks = doc_node.get('content') if isinstance(doc_node, dict) else []
-    _populate_blocks(doc, blocks or [], page_setup, comment_ctx, tc_counter, usable_width_in)
+    _populate_blocks(doc, blocks or [], page_setup, comment_ctx, tc_counter, usable_width_in, accent_hex=accent_hex)
 
     if comment_ctx is not None:
         comments_manager.attach_unanchored_docx_comments(doc, comment_ctx)

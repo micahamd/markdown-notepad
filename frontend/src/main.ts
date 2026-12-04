@@ -6,7 +6,6 @@ import Link from '@tiptap/extension-link';
 import Placeholder from '@tiptap/extension-placeholder';
 import Subscript from '@tiptap/extension-subscript';
 import Superscript from '@tiptap/extension-superscript';
-import Table from '@tiptap/extension-table';
 import TableRow from '@tiptap/extension-table-row';
 import TaskItem from '@tiptap/extension-task-item';
 import TaskList from '@tiptap/extension-task-list';
@@ -27,6 +26,7 @@ import {
 } from './bridge';
 import {
   CommentMark,
+  CustomTable,
   CustomTableCell,
   CustomTableHeader,
   FontSize,
@@ -35,9 +35,18 @@ import {
   PageBreak,
   ParagraphLayout,
   ResizableImage,
+  SectionBreak,
   setResolvedComments,
   syncResolvedCommentDOM,
 } from './extensions';
+import {
+  PaginationExtension,
+  getCurrentPage,
+  getPageCount,
+  getViewMode,
+  refreshPagination,
+  setViewMode as setPaginationViewMode,
+} from './pagination';
 import './styles.css';
 import {
   DeletionMark,
@@ -124,6 +133,35 @@ function sanitizeProseMirrorNode(node: any): any {
     return copy;
   }
 
+  if (copy.type === 'sectionBreak') {
+    const ori = copy.attrs?.orientation === 'portrait' ? 'portrait' : 'landscape';
+    const breakType =
+      typeof copy.attrs?.breakType === 'string' && copy.attrs.breakType.trim()
+        ? copy.attrs.breakType.trim()
+        : 'nextPage';
+    copy.attrs = { ...(copy.attrs || {}), orientation: ori, breakType };
+    delete copy.content;
+    return copy;
+  }
+
+  if (copy.type === 'pageBreak') {
+    const ori =
+      copy.attrs?.orientation === 'portrait' || copy.attrs?.orientation === 'landscape'
+        ? copy.attrs.orientation
+        : null;
+    copy.attrs = { ...(copy.attrs || {}), orientation: ori };
+    delete copy.content;
+    return copy;
+  }
+
+  if (copy.type === 'table') {
+    const tableStyle =
+      typeof copy.attrs?.tableStyle === 'string' && copy.attrs.tableStyle.trim()
+        ? copy.attrs.tableStyle.trim()
+        : 'modern';
+    copy.attrs = { ...(copy.attrs || {}), tableStyle };
+  }
+
   if (Array.isArray(copy.content)) {
     const cleaned = copy.content.map(sanitizeProseMirrorNode).filter(Boolean);
     if (copy.type === 'doc' && cleaned.length === 0) {
@@ -172,7 +210,7 @@ const editor = new Editor({
       inline: false,
       allowBase64: true,
     }),
-    Table.configure({
+    CustomTable.configure({
       resizable: true,
     }),
     TableRow,
@@ -189,12 +227,23 @@ const editor = new Editor({
     }),
     ParagraphLayout,
     PageBreak,
+    SectionBreak,
     MathInline,
     MathBlock,
     CommentMark,
     InsertionMark,
     DeletionMark,
     TrackChangesExtension,
+    PaginationExtension.configure({
+      getPageSetup: () => currentPageSetup,
+      onPaginationChanged: () => {
+        if (typeof editor !== 'undefined' && editor) {
+          updatePageCountEstimate();
+          notifyStats(extractStats());
+          emitSelectionState();
+        }
+      },
+    }),
   ],
   content: {
     type: 'doc',
@@ -209,10 +258,15 @@ const editor = new Editor({
     emitDocumentDerivedUpdates();
   },
   onSelectionUpdate: () => {
+    updatePageCountEstimate();
     emitSelectionState();
     updateFloatingReviewBar();
   },
 });
+
+if (pageSheetEl && !pageSheetEl.hasAttribute('data-view-mode')) {
+  pageSheetEl.setAttribute('data-view-mode', getViewMode());
+}
 
 // ---------------------------------------------------------------------------
 // Page Setup, Header/Footer, Zoom, and Theme Helpers
@@ -265,6 +319,7 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
     pageMetricsBadgeEl.textContent = `${merged.page_size} · ${oriLabel} · ${merged.margin}`;
   }
   updatePageCountEstimate();
+  refreshPagination(editor.view);
 }
 
 function updatePageCountEstimate(): void {
@@ -274,12 +329,9 @@ function updatePageCountEstimate(): void {
     return;
   }
   pageNumberIndicatorEl.style.display = '';
-  let pageBreaks = 0;
-  editor.state.doc.descendants((node) => {
-    if (node.type.name === 'pageBreak') pageBreaks += 1;
-  });
-  const totalPages = Math.max(1, pageBreaks + 1);
-  pageNumberIndicatorEl.textContent = totalPages > 1 ? `Page 1 of ${totalPages}` : 'Page 1';
+  const totalPages = Math.max(1, getPageCount());
+  const currentPage = Math.min(totalPages, Math.max(1, getCurrentPage(editor.state.selection.from)));
+  pageNumberIndicatorEl.textContent = totalPages > 1 ? `Page ${currentPage} of ${totalPages}` : 'Page 1';
 }
 
 function setZoom(pct: number): number {
@@ -294,12 +346,31 @@ function setZoom(pct: number): number {
   return Math.round(currentZoom * 100);
 }
 
+const _THEME_CSS_VARS = [
+  '--desk-bg',
+  '--desk-border',
+  '--page-bg',
+  '--page-fg',
+  '--page-muted',
+  '--accent',
+  '--accent-soft',
+  '--border-subtle',
+  '--table-header-bg',
+  '--table-stripe-bg',
+  '--table-border',
+  '--table-selected-bg',
+  '--blockquote-bg',
+] as const;
+
 function setTheme(themeObj: string | Record<string, unknown>): void {
   let mode: 'light' | 'dark' = 'light';
   const rootStyle = document.documentElement.style;
 
   if (typeof themeObj === 'string') {
     mode = themeObj.toLowerCase() === 'dark' ? 'dark' : 'light';
+    for (const cssVar of _THEME_CSS_VARS) {
+      rootStyle.removeProperty(cssVar);
+    }
   } else if (themeObj && typeof themeObj === 'object') {
     const rawMode = String(themeObj.mode || themeObj.theme || themeObj.name || '').toLowerCase();
     if (rawMode === 'dark') mode = 'dark';
@@ -307,6 +378,8 @@ function setTheme(themeObj: string | Record<string, unknown>): void {
     const tokenMap: Record<string, string> = {
       deskBg: '--desk-bg',
       desk_bg: '--desk-bg',
+      deskBorder: '--desk-border',
+      desk_border: '--desk-border',
       pageBg: '--page-bg',
       page_bg: '--page-bg',
       bg: '--page-bg',
@@ -315,7 +388,19 @@ function setTheme(themeObj: string | Record<string, unknown>): void {
       fg: '--page-fg',
       muted: '--page-muted',
       accent: '--accent',
+      accentSoft: '--accent-soft',
+      accent_soft: '--accent-soft',
       border: '--border-subtle',
+      tableHeaderBg: '--table-header-bg',
+      table_header_bg: '--table-header-bg',
+      tableStripeBg: '--table-stripe-bg',
+      table_stripe_bg: '--table-stripe-bg',
+      tableBorder: '--table-border',
+      table_border: '--table-border',
+      tableSelectedBg: '--table-selected-bg',
+      table_selected_bg: '--table-selected-bg',
+      blockquoteBg: '--blockquote-bg',
+      blockquote_bg: '--blockquote-bg',
     };
 
     for (const [key, cssVar] of Object.entries(tokenMap)) {
@@ -324,9 +409,25 @@ function setTheme(themeObj: string | Record<string, unknown>): void {
         rootStyle.setProperty(cssVar, val.trim());
       }
     }
+
+    const rawFont = themeObj.visual_font ?? themeObj.visualFont;
+    if (typeof rawFont === 'string' && rawFont.trim()) {
+      const safeFont = rawFont.trim().replace(/["\\]/g, '');
+      rootStyle.setProperty('--editor-font', `"${safeFont}", "Calibri", "Segoe UI", sans-serif`);
+    }
+
+    const rawFontSize = themeObj.visual_font_size ?? themeObj.visualFontSize;
+    if (typeof rawFontSize === 'number' && Number.isFinite(rawFontSize) && rawFontSize > 0) {
+      rootStyle.setProperty('--editor-font-size', `${rawFontSize}pt`);
+    } else if (typeof rawFontSize === 'string' && rawFontSize.trim()) {
+      const s = rawFontSize.trim();
+      const cssSize = /^\d+(?:\.\d+)?$/.test(s) ? `${s}pt` : s;
+      rootStyle.setProperty('--editor-font-size', cssSize);
+    }
   }
 
   document.body.setAttribute('data-theme', mode);
+  refreshPagination(editor.view);
 }
 
 pageHeaderEl?.addEventListener('input', () => {
@@ -335,6 +436,7 @@ pageHeaderEl?.addEventListener('input', () => {
     isDirty = true;
     notifyContentChanged();
   }
+  refreshPagination(editor.view);
 });
 
 pageFooterEl?.addEventListener('input', () => {
@@ -343,6 +445,7 @@ pageFooterEl?.addEventListener('input', () => {
     isDirty = true;
     notifyContentChanged();
   }
+  refreshPagination(editor.view);
 });
 
 // ---------------------------------------------------------------------------
@@ -373,17 +476,15 @@ function extractStats(): { words: number; chars: number; charsNoSpaces: number; 
   const chars = fullText.length;
   const charsNoSpaces = fullText.replace(/\s+/g, '').length;
   let paragraphs = 0;
-  let pageBreaks = 0;
   editor.state.doc.descendants((node) => {
     if (node.type.name === 'paragraph' || node.type.name === 'heading') paragraphs += 1;
-    if (node.type.name === 'pageBreak') pageBreaks += 1;
   });
   return {
     words,
     chars,
     charsNoSpaces,
     paragraphs,
-    pages: Math.max(1, pageBreaks + 1),
+    pages: Math.max(1, getPageCount()),
   };
 }
 
@@ -396,6 +497,8 @@ function emitSelectionState(): void {
   const headingLevel = [1, 2, 3, 4, 5, 6].find((lvl) => editor.isActive('heading', { level: lvl })) || 0;
   const textAlign =
     ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) || 'left';
+  const pageCount = Math.max(1, getPageCount());
+  const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(editor.state.selection.from)));
 
   notifySelectionState({
     bold: editor.isActive('bold'),
@@ -412,6 +515,7 @@ function emitSelectionState(): void {
     blockquote: editor.isActive('blockquote'),
     codeBlock: editor.isActive('codeBlock'),
     inTable: editor.isActive('table'),
+    tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
     headingLevel,
     textAlign,
     color: tsAttrs.color || null,
@@ -423,6 +527,9 @@ function emitSelectionState(): void {
     canUndo: editor.can().undo(),
     canRedo: editor.can().redo(),
     hasSelection: !editor.state.selection.empty,
+    viewMode: getViewMode(),
+    currentPage,
+    pageCount,
   });
 }
 
@@ -795,6 +902,17 @@ function execCommand(cmd: string, args?: any): boolean {
       const bg = extractArg<string | null>(args, 'color') ?? extractArg<string | null>(args, 'backgroundColor');
       return c.setCellAttribute('backgroundColor', bg || null).run();
     }
+    case 'setPageBreak':
+      return c.setPageBreak().run();
+    case 'setSectionBreak': {
+      const rawOri = String(extractArg(args, 'orientation') || 'landscape').toLowerCase();
+      const ori: 'portrait' | 'landscape' = rawOri === 'portrait' ? 'portrait' : 'landscape';
+      return c.setSectionBreak(ori).run();
+    }
+    case 'setTableStyle': {
+      const st = String(extractArg(args, 'tableStyle') || extractArg(args, 'style') || 'modern');
+      return c.setTableStyle(st).run();
+    }
     default:
       console.warn(`[editorAPI] Unknown command: ${cmd}`);
       return false;
@@ -823,6 +941,7 @@ const editorAPI = {
       setResolvedComments(resolvedIds);
       editor.commands.setContent(cleanDoc, false);
       syncResolvedCommentDOM();
+      refreshPagination(editor.view);
       isDirty = false;
     } finally {
       suppressDirty = false;
@@ -886,6 +1005,57 @@ const editorAPI = {
 
   insertPageBreak(orientation: 'portrait' | 'landscape' | null = null): boolean {
     return editor.chain().focus().setPageBreak(orientation ?? null).run();
+  },
+
+  insertSectionBreak(orientation: 'portrait' | 'landscape' = 'landscape'): boolean {
+    const ori: 'portrait' | 'landscape' = orientation === 'portrait' ? 'portrait' : 'landscape';
+    return editor.chain().focus().setSectionBreak(ori).run();
+  },
+
+  setTableStyle(tableStyle: string): boolean {
+    return editor.chain().focus().setTableStyle(String(tableStyle || 'modern')).run();
+  },
+
+  setViewMode(mode: 'print' | 'continuous'): 'print' | 'continuous' {
+    const normalized: 'print' | 'continuous' = mode === 'continuous' ? 'continuous' : 'print';
+    if (pageSheetEl) {
+      pageSheetEl.setAttribute('data-view-mode', normalized);
+    }
+    setPaginationViewMode(normalized);
+    refreshPagination(editor.view);
+    updatePageCountEstimate();
+    notifyStats(extractStats());
+    emitSelectionState();
+    return normalized;
+  },
+
+  getContextSnapshot(): {
+    selectedText: string;
+    hasSelection: boolean;
+    inTable: boolean;
+    tableStyle: string;
+    activeChangeId: string | null;
+    activeCommentId: string | null;
+    viewMode: 'print' | 'continuous';
+    currentPage: number;
+    pageCount: number;
+  } {
+    const { from, to } = editor.state.selection;
+    const selectedText = from === to ? '' : editor.state.doc.textBetween(from, to, '\n', ' ');
+    const marksInfo = inspectMarksAtCursor();
+    const pageCount = Math.max(1, getPageCount());
+    const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
+    return {
+      selectedText,
+      hasSelection: from !== to,
+      inTable: editor.isActive('table'),
+      tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
+      activeChangeId: marksInfo.changeId,
+      activeCommentId: marksInfo.commentId,
+      viewMode: getViewMode(),
+      currentPage,
+      pageCount,
+    };
   },
 
   insertMath(latex = '', block = false): boolean {

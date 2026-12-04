@@ -7,7 +7,22 @@ import getpass
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 SETTINGS_PATH = Path.home() / ".markitdown_notepad_settings.json"
 
@@ -38,6 +53,32 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = {
         "accent": "#2563eb",
         "accent_purple": "#2563eb",
     },
+    "Emerald Academic": {
+        "theme_name": "Emerald Academic",
+        "visual_bg": "#ffffff",
+        "visual_fg": "#0f172a",
+        "source_bg": "#ffffff",
+        "source_fg": "#0f172a",
+        "desk_bg": "#e2ebe7",
+        "ribbon_bg": "#f1f7f4",
+        "status_bg": "#065f46",
+        "status_fg": "#ecfdf5",
+        "accent": "#059669",
+        "accent_purple": "#059669",
+    },
+    "Warm Paper": {
+        "theme_name": "Warm Paper",
+        "visual_bg": "#fdfbf7",
+        "visual_fg": "#292524",
+        "source_bg": "#fdfbf7",
+        "source_fg": "#292524",
+        "desk_bg": "#e8e2d5",
+        "ribbon_bg": "#f6f2e9",
+        "status_bg": "#78350f",
+        "status_fg": "#fef3c7",
+        "accent": "#b45309",
+        "accent_purple": "#b45309",
+    },
     "Midnight Slate": {
         "theme_name": "Midnight Slate",
         "visual_bg": "#1b2230",
@@ -50,6 +91,19 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = {
         "status_fg": "#e2e8f0",
         "accent": "#60a5fa",
         "accent_purple": "#60a5fa",
+    },
+    "Obsidian Charcoal": {
+        "theme_name": "Obsidian Charcoal",
+        "visual_bg": "#1e1e22",
+        "visual_fg": "#e4e4e7",
+        "source_bg": "#18181b",
+        "source_fg": "#e4e4e7",
+        "desk_bg": "#141417",
+        "ribbon_bg": "#25252b",
+        "status_bg": "#09090b",
+        "status_fg": "#e4e4e7",
+        "accent": "#a78bfa",
+        "accent_purple": "#a78bfa",
     },
 }
 
@@ -76,6 +130,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "header_text": "",
     "footer_text": "",
     "show_page_numbers": True,
+    "view_mode": "print",
 }
 
 
@@ -118,9 +173,9 @@ def is_dark_theme(settings: Dict[str, Any]) -> bool:
     if not isinstance(settings, dict):
         return False
     theme_name = str(settings.get("theme_name") or "").strip().lower()
-    if any(tok in theme_name for tok in ("dark", "midnight", "nocturne", "night")):
+    if any(tok in theme_name for tok in ("dark", "midnight", "nocturne", "night", "obsidian", "charcoal")):
         return True
-    if any(tok in theme_name for tok in ("light", "royal purple", "classic blue", "paper")):
+    if any(tok in theme_name for tok in ("light", "royal purple", "classic blue", "paper", "emerald", "warm paper")):
         # Still verify visual_bg in case the user customized background manually
         vbg = str(settings.get("visual_bg") or "").strip()
         if vbg.startswith("#"):
@@ -235,6 +290,17 @@ def build_web_theme_payload(settings: Dict[str, Any]) -> Dict[str, Any]:
     except (TypeError, ValueError):
         visual_font_size = 11
 
+    r, g, b = _parse_hex_rgb(accent)
+    accent_soft = _shade_hex(accent, 0.88) if not dark else f"rgba({r}, {g}, {b}, 0.22)"
+    desk_border = _shade_hex(desk_bg, -0.15 if not dark else 0.16)
+    border = _shade_hex(desk_bg, -0.14 if not dark else 0.22)
+    muted = "#94a3b8" if dark else "#64748b"
+    table_header_bg = _shade_hex(accent, 0.90) if not dark else _shade_hex(visual_bg, 0.10)
+    table_stripe_bg = _shade_hex(accent, 0.95) if not dark else _shade_hex(visual_bg, 0.05)
+    table_border = _shade_hex(desk_bg, -0.18) if not dark else "#334155"
+    table_selected_bg = f"rgba({r}, {g}, {b}, 0.18)"
+    blockquote_bg = _shade_hex(accent, 0.95) if not dark else f"rgba({r}, {g}, {b}, 0.10)"
+
     return {
         "mode": "dark" if dark else "light",
         "visual_bg": visual_bg,
@@ -246,6 +312,16 @@ def build_web_theme_payload(settings: Dict[str, Any]) -> Dict[str, Any]:
         # Aliases expected by frontend/src/main.ts tokenMap
         "page_bg": visual_bg,
         "page_fg": visual_fg,
+        # Derived palette tokens
+        "accent_soft": accent_soft,
+        "desk_border": desk_border,
+        "border": border,
+        "muted": muted,
+        "table_header_bg": table_header_bg,
+        "table_stripe_bg": table_stripe_bg,
+        "table_border": table_border,
+        "table_selected_bg": table_selected_bg,
+        "blockquote_bg": blockquote_bg,
     }
 
 
@@ -631,3 +707,138 @@ QGroupBox::title {{
     padding: 0 4px;
 }}
 """
+
+
+class ThemeCustomizerDialog(QDialog):
+    """Dialog for selecting a theme preset or customizing individual palette colors."""
+
+    _COLOR_FIELDS = (
+        ("accent", "Accent Color"),
+        ("desk_bg", "Desk Background"),
+        ("visual_bg", "Page Background"),
+        ("visual_fg", "Page Text"),
+        ("ribbon_bg", "Ribbon Background"),
+        ("status_bg", "Status Bar"),
+    )
+
+    def __init__(
+        self,
+        settings: Optional[Dict[str, Any]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        if isinstance(settings, QWidget):
+            if isinstance(parent, dict):
+                settings, parent = parent, settings
+            elif parent is None:
+                parent = settings
+                settings = None
+        super().__init__(parent)
+        self.setWindowTitle("Theme & Palette Customizer")
+        self.setMinimumWidth(380)
+
+        self._working: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
+        if isinstance(settings, dict):
+            self._working.update(copy.deepcopy(settings))
+        if not str(self._working.get("accent") or "").strip():
+            self._working["accent"] = str(
+                self._working.get("accent_purple") or DEFAULT_SETTINGS["accent"]
+            )
+        self._working["accent_purple"] = self._working["accent"]
+
+        self._color_buttons: Dict[str, QPushButton] = {}
+        self._setup_ui()
+        self._sync_preset_combo_from_working()
+        self._refresh_color_buttons()
+
+    def _setup_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(12)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        preset_row.addWidget(QLabel("Preset:", self))
+
+        self.preset_combo = QComboBox(self)
+        self.preset_combo.addItems(list(THEME_PALETTES.keys()) + ["Custom"])
+        self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
+        preset_row.addWidget(self.preset_combo, 1)
+        root.addLayout(preset_row)
+
+        group = QGroupBox("Palette Colors", self)
+        form = QFormLayout(group)
+        form.setSpacing(8)
+        for key, label in self._COLOR_FIELDS:
+            btn = QPushButton(group)
+            btn.setMinimumWidth(130)
+            btn.clicked.connect(lambda _checked=False, k=key, lbl=label: self._pick_color(k, lbl))
+            self._color_buttons[key] = btn
+            form.addRow(f"{label}:", btn)
+        root.addWidget(group)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _sync_preset_combo_from_working(self) -> None:
+        theme_name = str(self._working.get("theme_name") or "").strip()
+        target = theme_name if theme_name in THEME_PALETTES else "Custom"
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.setCurrentText(target)
+        finally:
+            self.preset_combo.blockSignals(False)
+
+    def _refresh_color_buttons(self) -> None:
+        for key, _label in self._COLOR_FIELDS:
+            btn = self._color_buttons[key]
+            hex_val = str(self._working.get(key) or DEFAULT_SETTINGS.get(key) or "#ffffff").strip()
+            if not QColor(hex_val).isValid():
+                hex_val = str(DEFAULT_SETTINGS.get(key) or "#ffffff")
+            fg = "#ffffff" if _hex_luminance(hex_val) < 128.0 else "#0f172a"
+            btn.setText(hex_val.upper())
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {hex_val}; color: {fg}; "
+                "border: 1px solid #888888; border-radius: 4px; padding: 4px 10px; "
+                "font-weight: 600; }}"
+            )
+
+    def _on_preset_changed(self, preset_name: str) -> None:
+        if preset_name in THEME_PALETTES:
+            self._working = apply_palette(self._working, preset_name)
+            self._refresh_color_buttons()
+        else:
+            vbg = str(self._working.get("visual_bg") or "#ffffff")
+            self._working["theme_name"] = "Custom Dark" if _hex_luminance(vbg) < 128.0 else "Custom Light"
+
+    def _pick_color(self, key: str, label: str) -> None:
+        cur_hex = str(self._working.get(key) or DEFAULT_SETTINGS.get(key) or "#ffffff")
+        chosen = QColorDialog.getColor(QColor(cur_hex), self, f"Select {label}")
+        if not chosen.isValid():
+            return
+        self._apply_custom_color(key, chosen.name().lower())
+
+    def _apply_custom_color(self, key: str, hex_color: str) -> None:
+        self._working[key] = hex_color
+        if key == "accent":
+            self._working["accent_purple"] = hex_color
+        elif key == "status_bg":
+            self._working["status_fg"] = "#f8fafc" if _hex_luminance(hex_color) < 128.0 else "#0f172a"
+
+        vbg = str(self._working.get("visual_bg") or "#ffffff")
+        self._working["theme_name"] = "Custom Dark" if _hex_luminance(vbg) < 128.0 else "Custom Light"
+
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.setCurrentText("Custom")
+        finally:
+            self.preset_combo.blockSignals(False)
+        self._refresh_color_buttons()
+
+    def updated_settings(self) -> Dict[str, Any]:
+        """Return a deep copy of the updated theme settings."""
+        return copy.deepcopy(self._working)

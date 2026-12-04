@@ -6,6 +6,7 @@ import re
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -94,6 +95,7 @@ class CommentsReviewDock(QDockWidget):
         self._reply_open_cid: Optional[str] = None
         self._comment_cards: Dict[str, QFrame] = {}
         self._is_dark: bool = False
+        self._accent: str = "#7c3aed"
 
         self._build_ui()
         self._apply_chrome_theme()
@@ -143,11 +145,6 @@ class CommentsReviewDock(QDockWidget):
 
         self.add_comment_btn = QPushButton("+ Add Comment", tab)
         self.add_comment_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.add_comment_btn.setStyleSheet(
-            "QPushButton { background-color: #6d28d9; color: #ffffff; border: none; "
-            "border-radius: 4px; padding: 4px 10px; font-weight: 600; font-size: 11px; }"
-            "QPushButton:hover { background-color: #5b21b6; }"
-        )
         self.add_comment_btn.clicked.connect(self.add_comment_requested.emit)
 
         top_row.addWidget(self.author_btn, 1)
@@ -242,26 +239,42 @@ class CommentsReviewDock(QDockWidget):
     # Public API
     # ------------------------------------------------------------------
 
-    def apply_theme(self, dark: bool) -> None:
+    def apply_theme(self, dark: bool, accent: Optional[str] = None) -> None:
         """Apply light or dark theme styling to dock controls and cards."""
         self._is_dark = bool(dark)
+        self._accent = (accent or "").strip() or ("#8b5cf6" if self._is_dark else "#7c3aed")
         self._apply_chrome_theme()
         self._refresh_comments_ui()
         self._refresh_track_changes_ui()
 
     def _apply_chrome_theme(self) -> None:
+        accent = self._accent or ("#8b5cf6" if self._is_dark else "#7c3aed")
+        q_acc = QColor(accent)
+        if q_acc.isValid():
+            hover_accent = (
+                q_acc.lighter(115).name() if self._is_dark else q_acc.darker(115).name()
+            )
+        else:
+            hover_accent = accent
+
+        self.add_comment_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {accent}; color: #ffffff; border: none; "
+            "border-radius: 4px; padding: 4px 10px; font-weight: 600; font-size: 11px; }"
+            f"QPushButton:hover {{ background-color: {hover_accent}; }}"
+        )
+
         if self._is_dark:
             self.author_btn.setStyleSheet(
                 "QPushButton { background-color: #1e293b; color: #e2e8f0; "
                 "border: 1px solid #334155; border-radius: 11px; "
                 "padding: 3px 10px; font-size: 11px; text-align: left; }"
-                "QPushButton:hover { border-color: #8b5cf6; }"
+                f"QPushButton:hover {{ border-color: {accent}; }}"
             )
             filter_style = (
                 "QPushButton { background-color: #1e293b; color: #e2e8f0; "
                 "border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
-                "QPushButton:checked { background-color: #6d28d9; color: #ffffff; "
-                "border-color: #7c3aed; font-weight: 600; }"
+                f"QPushButton:checked {{ background-color: {accent}; color: #ffffff; "
+                f"border-color: {accent}; font-weight: 600; }}"
             )
             self.accept_all_btn.setStyleSheet(
                 "QPushButton { background-color: #14532d; color: #bbf7d0; "
@@ -279,13 +292,13 @@ class CommentsReviewDock(QDockWidget):
             self.author_btn.setStyleSheet(
                 "QPushButton { border: 1px solid #cbd5e1; border-radius: 11px; "
                 "padding: 3px 10px; font-size: 11px; text-align: left; }"
-                "QPushButton:hover { border-color: #7c3aed; }"
+                f"QPushButton:hover {{ border-color: {accent}; }}"
             )
             filter_style = (
                 "QPushButton { border: 1px solid #d1d5db; border-radius: 4px; "
                 "padding: 3px 8px; font-size: 11px; }"
-                "QPushButton:checked { background-color: #6d28d9; color: #ffffff; "
-                "border-color: #6d28d9; font-weight: 600; }"
+                f"QPushButton:checked {{ background-color: {accent}; color: #ffffff; "
+                f"border-color: {accent}; font-weight: 600; }}"
             )
             self.accept_all_btn.setStyleSheet(
                 "QPushButton { background-color: #dcfce7; color: #166534; "
@@ -407,10 +420,17 @@ class CommentsReviewDock(QDockWidget):
 
         card = QFrame(self._comments_container)
         card.setObjectName("commentCard")
+        accent = self._accent or ("#8b5cf6" if self._is_dark else "#7c3aed")
+        q_acc = QColor(accent)
         if self._is_dark:
-            border_color = "#8b5cf6" if highlighted else "#334155"
+            border_color = accent if highlighted else "#334155"
             border_width = "2px" if highlighted else "1px"
-            bg_color = "#1e1b4b" if highlighted else (
+            hl_bg = (
+                f"rgba({q_acc.red()}, {q_acc.green()}, {q_acc.blue()}, 0.18)"
+                if q_acc.isValid()
+                else "#1e1b4b"
+            )
+            bg_color = hl_bg if highlighted else (
                 "#182230" if resolved else "#1e293b"
             )
             quote_style = (
@@ -437,9 +457,14 @@ class CommentsReviewDock(QDockWidget):
                 "QPushButton:hover { background-color: #7f1d1d; }"
             )
         else:
-            border_color = "#7c3aed" if highlighted else "#d1d5db"
+            border_color = accent if highlighted else "#d1d5db"
             border_width = "2px" if highlighted else "1px"
-            bg_color = "rgba(124, 58, 237, 0.05)" if highlighted else (
+            hl_bg = (
+                f"rgba({q_acc.red()}, {q_acc.green()}, {q_acc.blue()}, 0.06)"
+                if q_acc.isValid()
+                else "rgba(124, 58, 237, 0.05)"
+            )
+            bg_color = hl_bg if highlighted else (
                 "rgba(148, 163, 184, 0.08)" if resolved else "transparent"
             )
             quote_style = (
@@ -607,7 +632,7 @@ class CommentsReviewDock(QDockWidget):
     ) -> QFrame:
         rid = str(reply.get("id") or "")
         frame = QFrame(parent)
-        accent = "#8b5cf6" if self._is_dark else "#7c3aed"
+        accent = self._accent or ("#8b5cf6" if self._is_dark else "#7c3aed")
         frame.setStyleSheet(
             f"QFrame {{ border-left: 2px solid {accent}; padding-left: 6px; background: transparent; }}"
         )

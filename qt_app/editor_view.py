@@ -14,6 +14,7 @@ from PySide6.QtCore import (
     QIODevice,
     QMarginsF,
     QObject,
+    QPoint,
     QSizeF,
     Qt,
     QTimer,
@@ -21,7 +22,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QKeySequence, QPageLayout, QPageSize, QShortcut
+from PySide6.QtGui import QContextMenuEvent, QKeySequence, QPageLayout, QPageSize, QShortcut
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
@@ -231,6 +232,16 @@ class EditorBridge(QObject):
             self.commentClicked.emit(cid)
 
 
+class _WordWebEngineView(QWebEngineView):
+    """QWebEngineView subclass forwarding context menu events to a custom Qt QMenu."""
+
+    contextMenuRequested = Signal(QPoint)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        self.contextMenuRequested.emit(event.globalPos())
+        event.accept()
+
+
 class WordDocumentTab(QWidget):
     """Word-processor document tab hosting the TipTap WebEngine canvas and Source Split pane."""
 
@@ -241,6 +252,7 @@ class WordDocumentTab(QWidget):
     statsUpdated = Signal(dict)
     trackChangesUpdated = Signal(list)
     commentClicked = Signal(str)
+    contextMenuRequested = Signal(QPoint)
 
     def __init__(
         self,
@@ -272,6 +284,7 @@ class WordDocumentTab(QWidget):
         self._zoom_pct: int = 100
         self._author: str = "User"
         self._track_changes_enabled: bool = False
+        self._view_mode: str = "print"
 
         self._ensure_scheme_handler(profile)
         self._build_ui()
@@ -336,7 +349,8 @@ class WordDocumentTab(QWidget):
 
         # Main horizontal splitter: WebEngine canvas + optional Source Markdown pane
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        self.web_view = QWebEngineView(self.splitter)
+        self.web_view = _WordWebEngineView(self.splitter)
+        self.web_view.contextMenuRequested.connect(self.contextMenuRequested)
         self.splitter.addWidget(self.web_view)
 
         self.source_pane = QWidget(self.splitter)
@@ -438,6 +452,8 @@ class WordDocumentTab(QWidget):
             self.set_author(self._author)
         if self._track_changes_enabled:
             self.set_track_changes(self._track_changes_enabled)
+        if self._view_mode != "print":
+            self.set_view_mode(self._view_mode)
 
         if self._pending_payload is not None:
             pending = self._pending_payload
@@ -753,6 +769,52 @@ class WordDocumentTab(QWidget):
         self._run_js(
             f"window.editorAPI && window.editorAPI.insertPageBreak({json.dumps(orientation)});"
         )
+
+    def insert_section_break(self, orientation: str = "landscape") -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.insertSectionBreak({json.dumps(orientation)});"
+        )
+
+    def set_table_style(self, style_name: str) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.setTableStyle("
+            f"{json.dumps(str(style_name or 'modern'))});"
+        )
+
+    def set_view_mode(self, mode: str) -> None:
+        norm = "continuous" if str(mode or "").strip().lower() == "continuous" else "print"
+        self._view_mode = norm
+        if self.is_ready:
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.setViewMode({json.dumps(norm)});"
+            )
+
+    def get_context_snapshot_sync(self) -> Dict[str, Any]:
+        snapshot: Dict[str, Any] = {
+            "selectedText": "",
+            "hasSelection": False,
+            "inTable": False,
+            "tableStyle": "modern",
+            "activeChangeId": None,
+            "activeCommentId": None,
+            "viewMode": self._view_mode,
+            "currentPage": 1,
+            "pageCount": 1,
+        }
+        if not self.is_ready:
+            return snapshot
+        res = self._run_js_json_sync(
+            "window.editorAPI ? window.editorAPI.getContextSnapshot() : null",
+            timeout_ms=1500,
+        )
+        if isinstance(res, dict):
+            snapshot.update(res)
+        return snapshot
+
+    def trigger_web_action(self, web_action: QWebEnginePage.WebAction) -> None:
+        if self._is_closed or getattr(self, "web_view", None) is None:
+            return
+        self.web_view.triggerPageAction(web_action)
 
     def insert_math(self, latex: str = "", block: bool = False) -> None:
         self._run_js(
