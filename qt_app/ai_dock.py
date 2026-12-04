@@ -1,0 +1,1778 @@
+"""PySide6 AI Assistant Dock, Streaming Worker, and Settings Dialog.
+
+Reuses the headless AI backend from ``ai_chat.py`` (``AISettings``,
+``ChatHistoryManager``, ``ChatMessage``, ``ImageProcessor``, and
+``get_llm_client`` / provider client classes).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+import sys
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
+
+from PySide6.QtCore import Qt, QSize, QThread, Signal, QTimer
+from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDockWidget,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QStackedWidget,
+    QTabWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+# Ensure project root is importable when running from qt_app/ or root.
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+import ai_chat  # noqa: E402
+from ai_chat import (  # noqa: E402
+    AISettings,
+    AgyClient,
+    AnthropicClient,
+    ChatHistoryManager,
+    ChatMessage,
+    CliClient,
+    DeepSeekClient,
+    GeminiClient,
+    ImageProcessor,
+    LLMClient,
+    OllamaClient,
+    PIL_AVAILABLE,
+    find_antigravity_cli_command,
+    get_ai_settings,
+    get_chat_history_manager,
+    get_llm_client,
+    list_antigravity_models,
+)
+
+
+_PROVIDER_LABELS: List[Tuple[str, str]] = [
+    ("agy", "Google Antigravity CLI (agy)"),
+    ("anthropic", "Anthropic Claude"),
+    ("gemini", "Google Gemini"),
+    ("deepseek", "DeepSeek"),
+    ("ollama", "Ollama (Local)"),
+    ("cli", "Custom Interactive CLI"),
+]
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+_DOC_EXTS = {".pdf", ".docx", ".pptx", ".xlsx", ".xls", ".epub"}
+
+
+def _provider_models(settings: AISettings, provider: str) -> List[str]:
+    """Return cached or default model list for the specified provider."""
+    key_map = {
+        "agy": ("cached_agy_models", AISettings.AGY_MODELS),
+        "antigravity": ("cached_agy_models", AISettings.AGY_MODELS),
+        "anthropic": ("cached_anthropic_models", AISettings.ANTHROPIC_MODELS),
+        "gemini": ("cached_gemini_models", AISettings.GEMINI_MODELS),
+        "deepseek": ("cached_deepseek_models", AISettings.DEEPSEEK_MODELS),
+        "ollama": ("cached_ollama_models", AISettings.OLLAMA_MODELS),
+    }
+    entry = key_map.get(provider)
+    if not entry:
+        return []
+    cache_key, fallback = entry
+    cached = settings.get(cache_key, [])
+    return list(cached) if cached else list(fallback)
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{max(0, int(num_bytes))} B"
+    if num_bytes < 1024 * 1024:
+        return f"{max(1, round(num_bytes / 1024))} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _format_timestamp(ts: str) -> str:
+    try:
+        return datetime.fromisoformat(ts).strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+# =============================================================================
+# Background Streaming Worker
+# =============================================================================
+
+
+class AIStreamWorker(QThread):
+    """Run ``client.send_message_stream(...)`` off the GUI thread."""
+
+    chunkReceived = Signal(str)
+    finishedText = Signal(str)
+    errorOccurred = Signal(str)
+
+    def __init__(
+        self,
+        client: LLMClient,
+        messages: List[Dict[str, Any]],
+        stream_kwargs: Optional[Dict[str, Any]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._client = client
+        self._messages = list(messages)
+        self._stream_kwargs = dict(stream_kwargs or {})
+        self._cancel_event = cancel_event or threading.Event()
+        self._accumulated: str = ""
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        return self._cancel_event
+
+    def cancel(self) -> None:
+        """Signal the streaming loop to stop cleanly."""
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def run(self) -> None:
+        kwargs = dict(self._stream_kwargs)
+        if isinstance(self._client, AgyClient):
+            kwargs["cancel_event"] = self._cancel_event
+
+        gen = None
+        full_text = ""
+        try:
+            gen = self._client.send_message_stream(self._messages, **kwargs)
+            for chunk in gen:
+                if self._cancel_event.is_set():
+                    break
+                if not chunk:
+                    continue
+                full_text += chunk
+                self._accumulated = full_text
+                self.chunkReceived.emit(chunk)
+            if not self._cancel_event.is_set():
+                self.finishedText.emit(full_text)
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                self.errorOccurred.emit(str(exc))
+        finally:
+            if gen is not None:
+                close_fn = getattr(gen, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+
+# =============================================================================
+# AI Settings Dialog
+# =============================================================================
+
+
+class AISettingsQtDialog(QDialog):
+    """Tabbed PySide6 dialog for configuring AI providers, models, and parameters."""
+
+    settingsSaved = Signal()
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        settings: Optional[AISettings] = None,
+    ):
+        super().__init__(parent)
+        self.settings = settings if settings is not None else get_ai_settings()
+        self.setWindowTitle("AI Assistant Settings")
+        self.setMinimumSize(560, 520)
+        self.resize(600, 560)
+
+        self._setup_ui()
+        self._load_from_settings()
+
+    def _setup_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        self.tabs = QTabWidget(self)
+        root.addWidget(self.tabs, 1)
+
+        # ---- Tab 1: Provider & Model ------------------------------------
+        prov_tab = QWidget(self.tabs)
+        prov_layout = QVBoxLayout(prov_tab)
+        prov_layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        prov_layout.addLayout(form)
+
+        self.provider_combo = QComboBox(prov_tab)
+        for key, label in _PROVIDER_LABELS:
+            self.provider_combo.addItem(label, userData=key)
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        form.addRow("Provider:", self.provider_combo)
+
+        model_row = QHBoxLayout()
+        self.model_combo = QComboBox(prov_tab)
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.refresh_models_btn = QPushButton("Refresh", prov_tab)
+        self.refresh_models_btn.clicked.connect(self._refresh_models)
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.refresh_models_btn)
+        form.addRow("Model:", model_row)
+
+        # Stacked credential widgets by provider
+        self.cred_stack = QStackedWidget(prov_tab)
+        prov_layout.addWidget(self.cred_stack)
+
+        # 0: agy
+        agy_w = QWidget()
+        agy_form = QFormLayout(agy_w)
+        agy_form.setContentsMargins(0, 0, 0, 0)
+        agy_path_row = QHBoxLayout()
+        self.agy_path_edit = QLineEdit()
+        self.agy_path_edit.setPlaceholderText("Auto-detect agy CLI or specify path")
+        agy_browse_btn = QPushButton("Browse…")
+        agy_browse_btn.clicked.connect(self._browse_agy_path)
+        agy_path_row.addWidget(self.agy_path_edit, 1)
+        agy_path_row.addWidget(agy_browse_btn)
+        agy_form.addRow("AGY CLI Path:", agy_path_row)
+        self.agy_effort_combo = QComboBox()
+        self.agy_effort_combo.addItems(AISettings.AGY_EFFORTS)
+        agy_form.addRow("Reasoning Effort:", self.agy_effort_combo)
+        self.cred_stack.addWidget(agy_w)
+
+        # 1: anthropic
+        anth_w = QWidget()
+        anth_form = QFormLayout(anth_w)
+        anth_form.setContentsMargins(0, 0, 0, 0)
+        self.anthropic_key_edit, anth_row = self._make_secret_row("sk-ant-...")
+        anth_form.addRow("Anthropic API Key:", anth_row)
+        self.cred_stack.addWidget(anth_w)
+
+        # 2: gemini
+        gem_w = QWidget()
+        gem_form = QFormLayout(gem_w)
+        gem_form.setContentsMargins(0, 0, 0, 0)
+        self.gemini_key_edit, gem_row = self._make_secret_row("AIza...")
+        gem_form.addRow("Gemini API Key:", gem_row)
+        self.cred_stack.addWidget(gem_w)
+
+        # 3: deepseek
+        ds_w = QWidget()
+        ds_form = QFormLayout(ds_w)
+        ds_form.setContentsMargins(0, 0, 0, 0)
+        self.deepseek_key_edit, ds_row = self._make_secret_row("sk-...")
+        ds_form.addRow("DeepSeek API Key:", ds_row)
+        self.cred_stack.addWidget(ds_w)
+
+        # 4: ollama
+        ol_w = QWidget()
+        ol_form = QFormLayout(ol_w)
+        ol_form.setContentsMargins(0, 0, 0, 0)
+        self.ollama_url_edit = QLineEdit()
+        self.ollama_url_edit.setPlaceholderText("http://localhost:11434")
+        ol_form.addRow("Ollama URL:", self.ollama_url_edit)
+        self.cred_stack.addWidget(ol_w)
+
+        # 5: cli
+        cli_w = QWidget()
+        cli_form = QFormLayout(cli_w)
+        cli_form.setContentsMargins(0, 0, 0, 0)
+        self.cli_cmd_edit = QLineEdit()
+        self.cli_cmd_edit.setPlaceholderText("e.g. claude, gemini, or gh copilot chat")
+        cli_form.addRow("CLI Command:", self.cli_cmd_edit)
+        self.cred_stack.addWidget(cli_w)
+
+        self._provider_stack_index = {
+            "agy": 0,
+            "antigravity": 0,
+            "anthropic": 1,
+            "gemini": 2,
+            "deepseek": 3,
+            "ollama": 4,
+            "cli": 5,
+        }
+
+        test_row = QHBoxLayout()
+        self.test_conn_btn = QPushButton("Test Connection", prov_tab)
+        self.test_conn_btn.clicked.connect(self._test_connection)
+        self.conn_status_lbl = QLabel("", prov_tab)
+        self.conn_status_lbl.setWordWrap(True)
+        test_row.addWidget(self.test_conn_btn)
+        test_row.addWidget(self.conn_status_lbl, 1)
+        prov_layout.addLayout(test_row)
+        prov_layout.addStretch(1)
+
+        self.tabs.addTab(prov_tab, "Provider && Model")
+
+        # ---- Tab 2: Generation & System Prompt --------------------------
+        gen_tab = QWidget(self.tabs)
+        gen_layout = QVBoxLayout(gen_tab)
+        gen_layout.setSpacing(10)
+
+        gen_form = QFormLayout()
+        gen_layout.addLayout(gen_form)
+
+        self.temp_spin = QDoubleSpinBox(gen_tab)
+        self.temp_spin.setRange(0.0, 2.0)
+        self.temp_spin.setSingleStep(0.1)
+        self.temp_spin.setDecimals(2)
+        gen_form.addRow("Temperature:", self.temp_spin)
+
+        self.max_tokens_spin = QSpinBox(gen_tab)
+        self.max_tokens_spin.setRange(256, 2000000)
+        self.max_tokens_spin.setSingleStep(1024)
+        gen_form.addRow("Max Tokens:", self.max_tokens_spin)
+
+        self.top_p_spin = QDoubleSpinBox(gen_tab)
+        self.top_p_spin.setRange(0.0, 1.0)
+        self.top_p_spin.setSingleStep(0.05)
+        self.top_p_spin.setDecimals(2)
+        gen_form.addRow("Top P:", self.top_p_spin)
+
+        self.top_k_spin = QSpinBox(gen_tab)
+        self.top_k_spin.setRange(0, 500)
+        gen_form.addRow("Top K (0 = default):", self.top_k_spin)
+
+        self.history_limit_spin = QSpinBox(gen_tab)
+        self.history_limit_spin.setRange(0, 200)
+        self.history_limit_spin.setToolTip("Number of trailing messages included as context (0 = All)")
+        gen_form.addRow("History Limit (0 = All):", self.history_limit_spin)
+
+        self.harness_combo = QComboBox(gen_tab)
+        self.harness_combo.currentTextChanged.connect(self._on_harness_changed)
+        gen_form.addRow("Instruction Preset:", self.harness_combo)
+
+        gen_layout.addWidget(QLabel("System Prompt:", gen_tab))
+        self.system_prompt_edit = QPlainTextEdit(gen_tab)
+        self.system_prompt_edit.setMinimumHeight(140)
+        gen_layout.addWidget(self.system_prompt_edit, 1)
+
+        self.tabs.addTab(gen_tab, "Generation && Prompt")
+
+        # ---- Footer Buttons ---------------------------------------------
+        btn_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        btn_box.accepted.connect(self._save_and_accept)
+        btn_box.rejected.connect(self.reject)
+        root.addWidget(btn_box)
+
+    @staticmethod
+    def _make_secret_row(placeholder: str) -> Tuple[QLineEdit, QWidget]:
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        edit = QLineEdit(container)
+        edit.setEchoMode(QLineEdit.EchoMode.Password)
+        edit.setPlaceholderText(placeholder)
+        toggle = QToolButton(container)
+        toggle.setText("Show")
+        toggle.setCheckable(True)
+
+        def _toggle(checked: bool) -> None:
+            edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+            toggle.setText("Hide" if checked else "Show")
+
+        toggle.toggled.connect(_toggle)
+        layout.addWidget(edit, 1)
+        layout.addWidget(toggle)
+        return edit, container
+
+    def _current_provider(self) -> str:
+        data = self.provider_combo.currentData()
+        return str(data or "agy")
+
+    def _load_from_settings(self) -> None:
+        s = self.settings
+        prov = s.provider
+        if prov == "antigravity":
+            prov = "agy"
+        idx = self.provider_combo.findData(prov)
+        self.provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+        self.anthropic_key_edit.setText(s.api_key or "")
+        self.gemini_key_edit.setText(s.gemini_api_key or "")
+        self.deepseek_key_edit.setText(s.deepseek_api_key or "")
+        self.ollama_url_edit.setText(s.ollama_url or "http://localhost:11434")
+        self.agy_path_edit.setText(s.agy_path or "")
+        effort_idx = self.agy_effort_combo.findText(s.agy_effort or "low")
+        self.agy_effort_combo.setCurrentIndex(effort_idx if effort_idx >= 0 else 0)
+        self.cli_cmd_edit.setText(s.cli_command or "")
+
+        self._on_provider_changed()
+
+        active_model = s.agy_model if prov == "agy" else s.model
+        if active_model and prov != "cli":
+            self.model_combo.setCurrentText(active_model)
+
+        self.temp_spin.setValue(float(s.temperature))
+        self.max_tokens_spin.setValue(int(s.max_tokens))
+        self.top_p_spin.setValue(float(s.top_p))
+        self.top_k_spin.setValue(int(s.top_k))
+        self.history_limit_spin.setValue(int(s.history_limit))
+
+        self.harness_combo.blockSignals(True)
+        self.harness_combo.clear()
+        self.harness_combo.addItems(s.get_harness_names())
+        h_idx = self.harness_combo.findText(s.active_harness)
+        if h_idx >= 0:
+            self.harness_combo.setCurrentIndex(h_idx)
+        self.harness_combo.blockSignals(False)
+
+        self.system_prompt_edit.setPlainText(s.system_prompt or "")
+
+    def _on_provider_changed(self) -> None:
+        prov = self._current_provider()
+        stack_idx = self._provider_stack_index.get(prov, 0)
+        self.cred_stack.setCurrentIndex(stack_idx)
+
+        self.model_combo.clear()
+        if prov == "cli":
+            self.model_combo.setEnabled(False)
+            self.model_combo.setCurrentText("(managed by CLI)")
+            self.refresh_models_btn.setEnabled(False)
+        else:
+            self.model_combo.setEnabled(True)
+            self.refresh_models_btn.setEnabled(True)
+            models = _provider_models(self.settings, prov)
+            self.model_combo.addItems(models)
+            preferred = self.settings.agy_model if prov == "agy" else self.settings.model
+            if preferred and preferred in models:
+                self.model_combo.setCurrentText(preferred)
+            elif models:
+                self.model_combo.setCurrentIndex(0)
+
+    def _on_harness_changed(self, name: str) -> None:
+        prompt = self.settings.get_harness_prompt(name)
+        if prompt is not None:
+            self.system_prompt_edit.setPlainText(prompt)
+
+    def _browse_agy_path(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Select AGY CLI Executable")
+        if path:
+            self.agy_path_edit.setText(path)
+
+    def _build_temp_client(self) -> Optional[LLMClient]:
+        prov = self._current_provider()
+        if prov == "agy":
+            cmd = self.agy_path_edit.text().strip() or find_antigravity_cli_command()
+            model = self.model_combo.currentText().strip() or AISettings.AGY_MODELS[0]
+            effort = self.agy_effort_combo.currentText() or "low"
+            return AgyClient(model=model, effort=effort, cli_command=cmd)
+        if prov == "anthropic":
+            return AnthropicClient(self.anthropic_key_edit.text().strip())
+        if prov == "gemini":
+            return GeminiClient(self.gemini_key_edit.text().strip())
+        if prov == "deepseek":
+            return DeepSeekClient(self.deepseek_key_edit.text().strip())
+        if prov == "ollama":
+            return OllamaClient(self.ollama_url_edit.text().strip() or "http://localhost:11434")
+        if prov == "cli":
+            cmd = self.cli_cmd_edit.text().strip()
+            return CliClient(cmd) if cmd else None
+        return None
+
+    def _refresh_models(self) -> None:
+        prov = self._current_provider()
+        if prov == "cli":
+            return
+        try:
+            if prov == "agy":
+                models = list_antigravity_models(self.agy_path_edit.text().strip(), raise_on_error=True)
+            else:
+                client = self._build_temp_client()
+                if client is None:
+                    return
+                models = client.get_available_models()
+            if models:
+                cur = self.model_combo.currentText().strip()
+                self.model_combo.clear()
+                self.model_combo.addItems(models)
+                if cur in models:
+                    self.model_combo.setCurrentText(cur)
+                cache_key = f"cached_{prov}_models"
+                self.settings.set(cache_key, models)
+                self.conn_status_lbl.setText(f"Loaded {len(models)} model(s).")
+            else:
+                self.conn_status_lbl.setText("No models returned.")
+        except Exception as exc:
+            self.conn_status_lbl.setText(f"Refresh failed: {exc}")
+
+    def _test_connection(self) -> None:
+        client = self._build_temp_client()
+        if client is None:
+            self.conn_status_lbl.setText("Provider is not configured.")
+            return
+        try:
+            ok, msg = client.test_connection()
+            self.conn_status_lbl.setText(("OK: " if ok else "Failed: ") + str(msg))
+        except Exception as exc:
+            self.conn_status_lbl.setText(f"Error: {exc}")
+
+    def _save_and_accept(self) -> None:
+        s = self.settings
+        prov = self._current_provider()
+        s.provider = prov
+        s.api_key = self.anthropic_key_edit.text().strip()
+        s.gemini_api_key = self.gemini_key_edit.text().strip()
+        s.deepseek_api_key = self.deepseek_key_edit.text().strip()
+        s.ollama_url = self.ollama_url_edit.text().strip() or "http://localhost:11434"
+        s.agy_path = self.agy_path_edit.text().strip()
+        s.agy_effort = self.agy_effort_combo.currentText() or "low"
+        s.cli_command = self.cli_cmd_edit.text().strip()
+
+        chosen_model = self.model_combo.currentText().strip()
+        if prov == "agy":
+            if chosen_model:
+                s.agy_model = chosen_model
+                s.model = chosen_model
+        elif prov != "cli" and chosen_model:
+            s.model = chosen_model
+
+        s.temperature = float(self.temp_spin.value())
+        s.max_tokens = int(self.max_tokens_spin.value())
+        s.top_p = float(self.top_p_spin.value())
+        s.top_k = int(self.top_k_spin.value())
+        s.history_limit = int(self.history_limit_spin.value())
+
+        prompt_text = self.system_prompt_edit.toPlainText().strip()
+        active_h = self.harness_combo.currentText().strip()
+        if active_h:
+            s.active_harness = active_h
+            for h in s.prompt_harnesses:
+                if h["name"] == active_h:
+                    h["prompt"] = prompt_text
+                    break
+        s.system_prompt = prompt_text
+
+        if not s.save():
+            QMessageBox.critical(self, "Error", "Failed to save AI settings.")
+            return
+        self.settingsSaved.emit()
+        self.accept()
+
+
+# =============================================================================
+# Fork Prompt Dialog
+# =============================================================================
+
+
+class _ForkPromptDialog(QDialog):
+    """Modal dialog to optionally edit the prompt before non-destructively forking."""
+
+    def __init__(
+        self,
+        initial_prompt: str,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Fork & Regenerate Branch")
+        self.setMinimumSize(460, 280)
+        layout = QVBoxLayout(self)
+
+        layout.addWidget(QLabel("Branch name (optional):"))
+        self.name_edit = QLineEdit(self)
+        self.name_edit.setPlaceholderText("e.g., Alternative phrasing")
+        layout.addWidget(self.name_edit)
+
+        layout.addWidget(QLabel("Prompt for the new branch:"))
+        self.prompt_edit = QPlainTextEdit(self)
+        self.prompt_edit.setPlainText(initial_prompt)
+        layout.addWidget(self.prompt_edit, 1)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        ok_btn = btns.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Fork && Regenerate")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def result_values(self) -> Tuple[str, Optional[str]]:
+        return self.prompt_edit.toPlainText().strip(), (self.name_edit.text().strip() or None)
+
+
+# =============================================================================
+# Message Card & Auto-Grow Input
+# =============================================================================
+
+
+class _MessageCard(QFrame):
+    """Styled message card inside the AIChatDock scroll feed."""
+
+    copyRequested = Signal(str)
+    suggestRequested = Signal(str)
+    insertRequested = Signal(str)
+    applySheetRequested = Signal(str)
+    switchBranchRequested = Signal(str)
+    forkRequested = Signal(int)
+    deleteRequested = Signal(int)
+
+    def __init__(
+        self,
+        msg_index: int,
+        message: ChatMessage,
+        siblings: Optional[List[str]] = None,
+        active_branch_id: str = "b_main",
+        is_spreadsheet: bool = False,
+        streaming: bool = False,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._msg_index = msg_index
+        self._message = message
+        self._raw_content = message.content or ""
+        self._role = message.role
+        self._streaming = streaming
+
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+        if self._role == "user":
+            bg = "#eef4ff"
+            border = "#c7d8f8"
+            role_label = "You"
+            role_color = "#1d4ed8"
+        elif self._role == "assistant":
+            bg = "#f8fafc"
+            border = "#cbd5e1"
+            role_label = "AI Assistant"
+            role_color = "#0f766e"
+        else:
+            bg = "#fef3c7"
+            border = "#f59e0b"
+            role_label = "System"
+            role_color = "#92400e"
+
+        self.setStyleSheet(
+            f"_MessageCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 6px; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(6)
+
+        # Header row
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        role_lbl = QLabel(f"<b>{role_label}</b>", self)
+        role_lbl.setStyleSheet(f"color: {role_color}; border: none; background: transparent;")
+        hdr.addWidget(role_lbl)
+
+        ts = _format_timestamp(message.timestamp)
+        if ts:
+            ts_lbl = QLabel(ts, self)
+            ts_lbl.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
+            hdr.addWidget(ts_lbl)
+
+        if message.images:
+            img_lbl = QLabel(f"[{len(message.images)} img]", self)
+            img_lbl.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
+            hdr.addWidget(img_lbl)
+
+        hdr.addStretch(1)
+
+        # Branching controls on assistant cards (when multiple sibling branches exist)
+        if self._role == "assistant" and siblings and len(siblings) > 1 and active_branch_id in siblings:
+            pos = siblings.index(active_branch_id) + 1
+            total = len(siblings)
+            prev_id = siblings[(pos - 2) % total]
+            next_id = siblings[pos % total]
+
+            prev_btn = self._mini_btn("<", "Previous branch at this turn")
+            prev_btn.clicked.connect(lambda: self.switchBranchRequested.emit(prev_id))
+            hdr.addWidget(prev_btn)
+
+            branch_lbl = QLabel(f"Branch {pos} / {total}", self)
+            branch_lbl.setStyleSheet("color: #334155; font-size: 11px; border: none; background: transparent;")
+            hdr.addWidget(branch_lbl)
+
+            next_btn = self._mini_btn(">", "Next branch at this turn")
+            next_btn.clicked.connect(lambda: self.switchBranchRequested.emit(next_id))
+            hdr.addWidget(next_btn)
+
+        if self._role in ("user", "assistant") and not streaming:
+            del_btn = self._mini_btn("✕", "Delete message")
+            del_btn.clicked.connect(lambda: self.deleteRequested.emit(self._msg_index))
+            hdr.addWidget(del_btn)
+
+        root.addLayout(hdr)
+
+        # Body label
+        self.body_label = QLabel(self)
+        self.body_label.setWordWrap(True)
+        self.body_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        self.body_label.setOpenExternalLinks(True)
+        self.body_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.body_label.setMinimumWidth(1)
+        self.body_label.setStyleSheet("color: #0f172a; border: none; background: transparent;")
+        self.set_content(self._raw_content, streaming=streaming)
+        root.addWidget(self.body_label)
+
+        # Action bar for assistant replies
+        if self._role == "assistant":
+            self.actions_widget = QWidget(self)
+            self.actions_widget.setStyleSheet("border: none; background: transparent;")
+            act_layout = QHBoxLayout(self.actions_widget)
+            act_layout.setContentsMargins(0, 2, 0, 0)
+            act_layout.setSpacing(4)
+
+            self.suggest_btn = self._action_btn(
+                "Suggest in Doc (Track Changes)",
+                "Review reply as track changes in the active document",
+            )
+            self.suggest_btn.clicked.connect(lambda: self.suggestRequested.emit(self._raw_content))
+            act_layout.addWidget(self.suggest_btn)
+
+            self.insert_btn = self._action_btn(
+                "Insert at Cursor",
+                "Insert reply text at current editor cursor",
+            )
+            self.insert_btn.clicked.connect(lambda: self.insertRequested.emit(self._raw_content))
+            act_layout.addWidget(self.insert_btn)
+
+            self.apply_sheet_btn = self._action_btn(
+                "Apply to Sheet",
+                "Parse spreadsheet edits and apply to the active spreadsheet",
+                accent=is_spreadsheet,
+            )
+            self.apply_sheet_btn.clicked.connect(lambda: self.applySheetRequested.emit(self._raw_content))
+            act_layout.addWidget(self.apply_sheet_btn)
+
+            self.copy_btn = self._action_btn("Copy", "Copy reply to clipboard")
+            self.copy_btn.clicked.connect(lambda: self.copyRequested.emit(self._raw_content))
+            act_layout.addWidget(self.copy_btn)
+
+            self.fork_btn = self._action_btn(
+                "Fork & Regenerate",
+                "Non-destructively fork a new branch from this turn and regenerate",
+            )
+            self.fork_btn.clicked.connect(lambda: self.forkRequested.emit(self._msg_index))
+            act_layout.addWidget(self.fork_btn)
+
+            act_layout.addStretch(1)
+            self.actions_widget.setVisible(not streaming and bool(self._raw_content.strip()))
+            root.addWidget(self.actions_widget)
+        elif self._role == "user":
+            act_layout = QHBoxLayout()
+            act_layout.setContentsMargins(0, 0, 0, 0)
+            act_layout.setSpacing(4)
+            copy_btn = self._action_btn("Copy", "Copy prompt to clipboard")
+            copy_btn.clicked.connect(lambda: self.copyRequested.emit(self._raw_content))
+            act_layout.addWidget(copy_btn)
+            fork_btn = self._action_btn("Fork", "Fork a new branch from this prompt")
+            fork_btn.clicked.connect(lambda: self.forkRequested.emit(self._msg_index))
+            act_layout.addWidget(fork_btn)
+            act_layout.addStretch(1)
+            root.addLayout(act_layout)
+
+    def _mini_btn(self, text: str, tooltip: str) -> QPushButton:
+        btn = QPushButton(text, self)
+        btn.setToolTip(tooltip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(20)
+        btn.setStyleSheet(
+            "QPushButton { background: transparent; border: 1px solid #cbd5e1; "
+            "border-radius: 3px; padding: 0px 5px; font-size: 11px; color: #334155; }"
+            "QPushButton:hover { background: #e2e8f0; }"
+        )
+        return btn
+
+    def _action_btn(self, text: str, tooltip: str, accent: bool = False) -> QPushButton:
+        btn = QPushButton(text, self)
+        btn.setToolTip(tooltip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            "QPushButton { background: "
+            + ("#0f766e" if accent else "#ffffff")
+            + "; color: "
+            + ("#ffffff" if accent else "#1e293b")
+            + "; border: 1px solid "
+            + ("#0f766e" if accent else "#cbd5e1")
+            + "; border-radius: 4px; padding: 2px 7px; font-size: 11px; }"
+            "QPushButton:hover { background: "
+            + ("#115e59" if accent else "#f1f5f9")
+            + "; }"
+        )
+        return btn
+
+    def set_content(self, text: str, streaming: bool = False) -> None:
+        self._raw_content = text or ""
+        self._streaming = streaming
+        if streaming:
+            self.body_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.body_label.setText(self._raw_content or "Thinking…")
+        elif self._role == "assistant":
+            self.body_label.setTextFormat(Qt.TextFormat.MarkdownText)
+            self.body_label.setText(self._raw_content)
+        else:
+            self.body_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.body_label.setText(self._raw_content)
+
+        if hasattr(self, "actions_widget"):
+            self.actions_widget.setVisible(not streaming and bool(self._raw_content.strip()))
+
+
+class _AutoGrowPlainTextEdit(QPlainTextEdit):
+    """Expandable input box supporting Ctrl+Enter or Enter-to-send toggle."""
+
+    sendTriggered = Signal()
+
+    def __init__(self, min_height: int = 58, max_height: int = 180, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._min_height = min_height
+        self._max_height = max_height
+        self._enter_sends = False
+        self.setPlaceholderText("Ask AI about this document…")
+        self.setFixedHeight(self._min_height)
+        self.textChanged.connect(self._adjust_height)
+
+    def set_enter_sends(self, enabled: bool) -> None:
+        self._enter_sends = bool(enabled)
+
+    def _adjust_height(self) -> None:
+        doc = self.document()
+        line_count = max(1, int(doc.blockCount()))
+        fm = self.fontMetrics()
+        line_h = fm.lineSpacing()
+        margins = self.contentsMargins()
+        target = line_count * line_h + margins.top() + margins.bottom() + 16
+        clamped = max(self._min_height, min(self._max_height, target))
+        if self.height() != clamped:
+            self.setFixedHeight(clamped)
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        mods = event.modifiers()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            ctrl_pressed = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            shift_pressed = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if ctrl_pressed or (self._enter_sends and not shift_pressed):
+                self.sendTriggered.emit()
+                return
+        super().keyPressEvent(event)
+
+
+# =============================================================================
+# AI Chat Dock Widget
+# =============================================================================
+
+
+class AIChatDock(QDockWidget):
+    """Dockable AI assistant panel with branching, context meter, and streaming."""
+
+    suggestTrackChangesRequested = Signal(str)
+    insertAtCursorRequested = Signal(str)
+    applySheetPatchRequested = Signal(str)
+
+    def __init__(
+        self,
+        title: Any = "AI Assistant",
+        parent: Optional[QWidget] = None,
+    ):
+        if isinstance(title, QWidget) and parent is None:
+            parent = title
+            title = "AI Assistant"
+        super().__init__(str(title), parent)
+        self.setObjectName("AIChatDock")
+        self.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea
+            | Qt.DockWidgetArea.RightDockWidgetArea
+            | Qt.DockWidgetArea.BottomDockWidgetArea
+        )
+
+        self.settings: AISettings = get_ai_settings()
+        self.history_manager: ChatHistoryManager = get_chat_history_manager()
+        self.llm_client: Optional[LLMClient] = None
+
+        self._context_provider: Optional[Callable[[], Tuple[Optional[str], str, str, bool]]] = None
+        self._current_doc_key: Optional[str] = None
+        self._is_spreadsheet: bool = False
+        self._active_branch_id: str = "b_main"
+        self._messages: List[ChatMessage] = []
+        self._attachments: List[Dict[str, Any]] = []
+
+        # Generation / streaming state
+        self._worker: Optional[AIStreamWorker] = None
+        self._cancel_event: Optional[threading.Event] = None
+        self._is_generating: bool = False
+        self._gen_doc_key: Optional[str] = None
+        self._gen_branch_id: Optional[str] = None
+        self._stream_msg: Optional[ChatMessage] = None
+        self._stream_card: Optional[_MessageCard] = None
+        self._stream_text: str = ""
+
+        self._ctx_timer = QTimer(self)
+        self._ctx_timer.setSingleShot(True)
+        self._ctx_timer.setInterval(120)
+        self._ctx_timer.timeout.connect(self._refresh_context_meter)
+
+        self._init_llm_client()
+        self._setup_ui()
+        self._sync_header_selectors()
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._refresh_context_meter()
+
+    # ------------------------------------------------------------------ Setup
+
+    def _init_llm_client(self) -> None:
+        new_client = get_llm_client(self.settings)
+        if (
+            isinstance(self.llm_client, CliClient)
+            and isinstance(new_client, CliClient)
+            and self.llm_client.command == new_client.command
+            and self.llm_client._is_alive()
+        ):
+            return
+        if isinstance(self.llm_client, CliClient):
+            try:
+                self.llm_client.close_session()
+            except Exception:
+                pass
+        self.llm_client = new_client
+
+    def _setup_ui(self) -> None:
+        container = QWidget(self)
+        self.setWidget(container)
+        root = QVBoxLayout(container)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        # ---- Header bar: Provider, Model, + New Chat, Settings ----------
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(4)
+
+        self.provider_combo = QComboBox(container)
+        for key, label in _PROVIDER_LABELS:
+            short = key.upper() if key in ("agy", "cli") else key.capitalize()
+            self.provider_combo.addItem(short, userData=key)
+            self.provider_combo.setItemData(self.provider_combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
+        self.provider_combo.currentIndexChanged.connect(self._on_header_provider_changed)
+        hdr_row.addWidget(self.provider_combo)
+
+        self.model_combo = QComboBox(container)
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.model_combo.setMinimumContentsLength(10)
+        self.model_combo.currentTextChanged.connect(self._on_header_model_changed)
+        hdr_row.addWidget(self.model_combo, 1)
+
+        self.new_chat_btn = QPushButton("+ New Chat", container)
+        self.new_chat_btn.setToolTip("Start a new conversation branch without deleting previous history")
+        self.new_chat_btn.clicked.connect(self._on_new_chat)
+        hdr_row.addWidget(self.new_chat_btn)
+
+        self.settings_btn = QPushButton("Settings", container)
+        self.settings_btn.clicked.connect(self._open_settings)
+        hdr_row.addWidget(self.settings_btn)
+
+        root.addLayout(hdr_row)
+
+        # ---- Branch bar (shown when >1 branches exist) -----------------
+        self.branch_bar = QWidget(container)
+        branch_layout = QHBoxLayout(self.branch_bar)
+        branch_layout.setContentsMargins(0, 0, 0, 0)
+        branch_layout.setSpacing(4)
+        branch_layout.addWidget(QLabel("Branch:", self.branch_bar))
+        self.branch_combo = QComboBox(self.branch_bar)
+        self.branch_combo.currentIndexChanged.connect(self._on_branch_combo_changed)
+        branch_layout.addWidget(self.branch_combo, 1)
+        self.branch_bar.setVisible(False)
+        root.addWidget(self.branch_bar)
+
+        # ---- Live Context & Token Meter --------------------------------
+        ctx_row = QHBoxLayout()
+        ctx_row.setSpacing(6)
+        self.include_doc_cb = QCheckBox("Include active document context", container)
+        self.include_doc_cb.setChecked(True)
+        self.include_doc_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
+        ctx_row.addWidget(self.include_doc_cb, 1)
+
+        self.token_meter_label = QLabel("~0 tokens", container)
+        self.token_meter_label.setStyleSheet("color: #64748b; font-size: 11px;")
+        ctx_row.addWidget(self.token_meter_label)
+        root.addLayout(ctx_row)
+
+        # ---- Message History Feed (QScrollArea) ------------------------
+        self.scroll_area = QScrollArea(container)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.StyledPanel)
+        self.feed_widget = QWidget(self.scroll_area)
+        self.feed_layout = QVBoxLayout(self.feed_widget)
+        self.feed_layout.setContentsMargins(6, 6, 6, 6)
+        self.feed_layout.setSpacing(8)
+        self.feed_layout.addStretch(1)
+        self.scroll_area.setWidget(self.feed_widget)
+        root.addWidget(self.scroll_area, 1)
+
+        # ---- Attachment Pill Bar ---------------------------------------
+        self.attachments_bar = QWidget(container)
+        self.attachments_layout = QHBoxLayout(self.attachments_bar)
+        self.attachments_layout.setContentsMargins(0, 0, 0, 0)
+        self.attachments_layout.setSpacing(4)
+        self.attachments_bar.setVisible(False)
+        root.addWidget(self.attachments_bar)
+
+        # ---- Attachment & Send Toggle Controls -------------------------
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(6)
+
+        self.attach_btn = QPushButton("Attach File / Image", container)
+        self.attach_btn.clicked.connect(self._attach_files_dialog)
+        ctrl_row.addWidget(self.attach_btn)
+
+        self.enter_sends_cb = QCheckBox("Enter sends", container)
+        self.enter_sends_cb.setToolTip("When checked, Enter sends (Shift+Enter for newline). Ctrl+Enter always sends.")
+        self.enter_sends_cb.toggled.connect(self._on_enter_toggle)
+        ctrl_row.addWidget(self.enter_sends_cb)
+
+        ctrl_row.addStretch(1)
+        self.status_label = QLabel("Ready", container)
+        self.status_label.setStyleSheet("color: #64748b; font-size: 11px;")
+        ctrl_row.addWidget(self.status_label)
+        root.addLayout(ctrl_row)
+
+        # ---- Auto-Grow Input Area & Send/Cancel Button -----------------
+        input_row = QHBoxLayout()
+        input_row.setSpacing(6)
+
+        self.input_edit = _AutoGrowPlainTextEdit(parent=container)
+        self.input_edit.textChanged.connect(lambda: self._schedule_context_refresh(120))
+        self.input_edit.sendTriggered.connect(self._on_send_or_cancel)
+        input_row.addWidget(self.input_edit, 1)
+
+        self.send_btn = QPushButton("Send", container)
+        self.send_btn.setMinimumHeight(34)
+        self.send_btn.clicked.connect(self._on_send_or_cancel)
+        input_row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignBottom)
+
+        root.addLayout(input_row)
+
+    # --------------------------------------------------------- Public API
+
+    def set_document_context_provider(
+        self,
+        fn: Optional[Callable[[], Tuple[Optional[str], str, str, bool]]],
+    ) -> None:
+        """Register callback returning ``(doc_key, title, context_text, is_spreadsheet)``."""
+        self._context_provider = fn
+        self._schedule_context_refresh(10)
+
+    def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
+        """Switch active document history and refresh sheet/doc context."""
+        self._is_spreadsheet = bool(is_spreadsheet)
+        if doc_key != self._current_doc_key:
+            self._current_doc_key = doc_key
+            if doc_key:
+                self._active_branch_id = self.history_manager.get_active_branch_id(doc_key)
+                self._messages = list(
+                    self.history_manager.get_history(doc_key, branch_id=self._active_branch_id)
+                )
+            else:
+                self._active_branch_id = "b_main"
+                self._messages = []
+            self._render_messages()
+            self._refresh_branch_bar()
+        else:
+            # Even on same key, update sheet highlight on assistant action buttons
+            self._render_messages()
+        self._schedule_context_refresh(10)
+
+    def get_last_assistant_reply(self) -> str:
+        """Return the latest non-empty assistant message content, or ``''``."""
+        for msg in reversed(self._messages):
+            if msg.role == "assistant" and (msg.content or "").strip():
+                return msg.content
+        return ""
+
+    def cleanup(self) -> None:
+        """Stop any running worker thread and close persistent CLI sessions."""
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(1500)
+        if isinstance(self.llm_client, CliClient):
+            try:
+                self.llm_client.close_session()
+            except Exception:
+                pass
+
+    # --------------------------------------------------------- Header / Settings
+
+    def _sync_header_selectors(self) -> None:
+        prov = self.settings.provider
+        if prov == "antigravity":
+            prov = "agy"
+
+        self.provider_combo.blockSignals(True)
+        idx = self.provider_combo.findData(prov)
+        self.provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.provider_combo.blockSignals(False)
+
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        if prov == "cli":
+            self.model_combo.setEnabled(False)
+            self.model_combo.setCurrentText("(CLI)")
+        else:
+            self.model_combo.setEnabled(True)
+            models = _provider_models(self.settings, prov)
+            self.model_combo.addItems(models)
+            cur = self.settings.agy_model if prov == "agy" else self.settings.model
+            if cur:
+                self.model_combo.setCurrentText(cur)
+        self.model_combo.blockSignals(False)
+
+    def _on_header_provider_changed(self) -> None:
+        prov = str(self.provider_combo.currentData() or "agy")
+        self.settings.provider = prov
+        models = _provider_models(self.settings, prov)
+        if prov == "agy" and self.settings.agy_model:
+            self.settings.model = self.settings.agy_model
+        elif models and self.settings.model not in models:
+            self.settings.model = models[0]
+        self.settings.save()
+        self._init_llm_client()
+        self._sync_header_selectors()
+
+    def _on_header_model_changed(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean or clean == "(CLI)":
+            return
+        prov = self.settings.provider
+        if prov in ("agy", "antigravity"):
+            self.settings.agy_model = clean
+            self.settings.model = clean
+        elif prov != "cli":
+            self.settings.model = clean
+        self.settings.save()
+        if isinstance(self.llm_client, AgyClient):
+            self.llm_client.model = clean
+
+    def _open_settings(self) -> None:
+        dlg = AISettingsQtDialog(self, self.settings)
+        dlg.settingsSaved.connect(self._on_settings_saved)
+        dlg.exec()
+
+    def _on_settings_saved(self) -> None:
+        self._init_llm_client()
+        self._sync_header_selectors()
+        self._schedule_context_refresh(10)
+        self.status_label.setText("Settings saved")
+
+    def _on_enter_toggle(self, checked: bool) -> None:
+        self.input_edit.set_enter_sends(checked)
+
+    # --------------------------------------------------------- Context & Tokens
+
+    def _read_doc_context(self) -> Tuple[Optional[str], str, str, bool]:
+        if self._context_provider is None:
+            return (self._current_doc_key, "", "", self._is_spreadsheet)
+        try:
+            res = self._context_provider()
+            if isinstance(res, tuple) and len(res) == 4:
+                return res
+        except Exception:
+            pass
+        return (self._current_doc_key, "", "", self._is_spreadsheet)
+
+    def _schedule_context_refresh(self, delay_ms: int = 120) -> None:
+        self._ctx_timer.start(max(1, delay_ms))
+
+    def _history_for_api(self) -> List[Dict[str, str]]:
+        hist = [m for m in self._messages if m.role in ("user", "assistant") and (m.content or "").strip()]
+        limit = self.settings.history_limit
+        if limit > 0:
+            hist = hist[-limit:]
+        while hist and hist[0].role != "user":
+            hist.pop(0)
+        return [{"role": m.role, "content": m.content} for m in hist]
+
+    def estimate_context_tokens(self) -> Dict[str, int]:
+        def _tok(s: Optional[str]) -> int:
+            return (len(s) + 3) // 4 if s else 0
+
+        system_tokens = _tok(self.settings.system_prompt)
+        doc_tokens = 0
+        if self.include_doc_cb.isChecked():
+            _, _, ctx_text, _ = self._read_doc_context()
+            doc_tokens = _tok(ctx_text)
+
+        hist_msgs = self._history_for_api()
+        history_tokens = sum(_tok(m.get("content", "")) for m in hist_msgs)
+
+        att_tokens = 0
+        img_count = 0
+        for att in self._attachments:
+            if att.get("type") == "image":
+                img_count += 1
+            else:
+                att_tokens += _tok(att.get("content", ""))
+        image_tokens = img_count * 258
+        draft_tokens = _tok(self.input_edit.toPlainText())
+
+        total = system_tokens + doc_tokens + history_tokens + att_tokens + image_tokens + draft_tokens
+        return {
+            "system": system_tokens,
+            "doc": doc_tokens,
+            "history": history_tokens,
+            "attachments": att_tokens,
+            "images": image_tokens,
+            "draft": draft_tokens,
+            "total": total,
+        }
+
+    def _refresh_context_meter(self) -> None:
+        est = self.estimate_context_tokens()
+        tok = est["total"]
+        text = f"~{tok:,} tokens"
+        if tok >= 100000:
+            color = "#dc2626"
+        elif tok >= 32000:
+            color = "#d97706"
+        else:
+            color = "#64748b"
+        self.token_meter_label.setText(text)
+        self.token_meter_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.token_meter_label.setToolTip(
+            f"System: ~{est['system']:,}\n"
+            f"Active Document: ~{est['doc']:,}\n"
+            f"History: ~{est['history']:,}\n"
+            f"Attachments: ~{est['attachments']:,}\n"
+            f"Images: ~{est['images']:,}\n"
+            f"Draft: ~{est['draft']:,}\n"
+            f"Total: ~{tok:,} tokens"
+        )
+
+    # --------------------------------------------------------- Attachments
+
+    def _attach_files_dialog(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Attach File(s) or Image(s)",
+            "",
+            "All Supported (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.txt *.md *.py *.json *.xml *.csv *.tsv *.html *.css *.js *.pdf *.docx *.xlsx);;"
+            "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;"
+            "Text & Code (*.txt *.md *.py *.json *.xml *.csv *.tsv *.html *.css *.js);;"
+            "All Files (*.*)",
+        )
+        for p in paths:
+            self.attach_from_path(p)
+
+    def attach_from_path(self, file_path: str) -> bool:
+        """Attach an image (via ``ImageProcessor``) or UTF-8 text/code file."""
+        if not file_path or not os.path.isfile(file_path):
+            return False
+        p = Path(file_path)
+        ext = p.suffix.lower()
+        name = p.name
+
+        if ext in _IMAGE_EXTS:
+            if not PIL_AVAILABLE:
+                QMessageBox.warning(self, "Images Unavailable", "Pillow (PIL) is required to attach images.")
+                return False
+            encoded = ImageProcessor.encode_image_to_base64(str(p), self.settings.image_max_size)
+            if not encoded:
+                QMessageBox.warning(self, "Attach Image", f"Could not encode image '{name}'.")
+                return False
+            self._attachments.append({
+                "id": uuid.uuid4().hex[:10],
+                "path": str(p),
+                "name": name,
+                "type": "image",
+                "content": encoded,
+                "raw_bytes": p.stat().st_size,
+            })
+            self._rebuild_attachment_pills()
+            self._schedule_context_refresh(10)
+            return True
+
+        if ext in _DOC_EXTS:
+            try:
+                from markitdown import MarkItDown
+                res = MarkItDown().convert(str(p))
+                content = getattr(res, "text_content", None) or str(res or "")
+            except Exception as exc:
+                QMessageBox.warning(self, "Attach Document", f"Could not extract '{name}': {exc}")
+                return False
+        else:
+            try:
+                raw = p.read_bytes()
+                if b"\x00" in raw[:8192]:
+                    QMessageBox.warning(self, "Attach File", f"'{name}' appears to be a binary file.")
+                    return False
+                try:
+                    content = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    content = raw.decode("latin-1")
+            except Exception as exc:
+                QMessageBox.warning(self, "Attach File", f"Could not read '{name}': {exc}")
+                return False
+
+        if len(content) > 50000:
+            content = content[:50000] + "\n... [truncated]"
+
+        self._attachments.append({
+            "id": uuid.uuid4().hex[:10],
+            "path": str(p),
+            "name": name,
+            "type": "text",
+            "content": content,
+            "raw_bytes": p.stat().st_size,
+        })
+        self._rebuild_attachment_pills()
+        self._schedule_context_refresh(10)
+        return True
+
+    def _rebuild_attachment_pills(self) -> None:
+        while self.attachments_layout.count():
+            item = self.attachments_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not self._attachments:
+            self.attachments_bar.setVisible(False)
+            return
+
+        self.attachments_bar.setVisible(True)
+        for att in self._attachments:
+            att_id = att["id"]
+            pill = QFrame(self.attachments_bar)
+            pill.setFrameShape(QFrame.Shape.StyledPanel)
+            pill.setStyleSheet(
+                "QFrame { background: #e2e8f0; border: 1px solid #cbd5e1; border-radius: 10px; }"
+            )
+            pl = QHBoxLayout(pill)
+            pl.setContentsMargins(6, 2, 4, 2)
+            pl.setSpacing(4)
+
+            badge = "[IMG]" if att["type"] == "image" else "[FILE]"
+            lbl = QLabel(f"{badge} {att['name']} ({_format_bytes(att['raw_bytes'])})", pill)
+            lbl.setStyleSheet("border: none; background: transparent; font-size: 11px; color: #1e293b;")
+            pl.addWidget(lbl)
+
+            rm_btn = QPushButton("✕", pill)
+            rm_btn.setFixedSize(16, 16)
+            rm_btn.setToolTip(f"Remove {att['name']}")
+            rm_btn.setStyleSheet(
+                "QPushButton { border: none; background: transparent; font-size: 10px; color: #475569; }"
+                "QPushButton:hover { color: #dc2626; }"
+            )
+            rm_btn.clicked.connect(lambda _checked=False, aid=att_id: self._remove_attachment(aid))
+            pl.addWidget(rm_btn)
+
+            self.attachments_layout.addWidget(pill)
+
+        self.attachments_layout.addStretch(1)
+
+    def _remove_attachment(self, att_id: str) -> None:
+        self._attachments = [a for a in self._attachments if a.get("id") != att_id]
+        self._rebuild_attachment_pills()
+        self._schedule_context_refresh(10)
+
+    # --------------------------------------------------------- Branching & Feed
+
+    def _clear_feed(self) -> None:
+        while self.feed_layout.count() > 1:
+            item = self.feed_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _turn_siblings_for_index(self, idx: int) -> List[str]:
+        if not self._current_doc_key:
+            return []
+        siblings = self.history_manager.get_turn_siblings(
+            idx,
+            active_messages=self._messages,
+            branch_id=self._active_branch_id,
+            document_path=self._current_doc_key,
+        )
+        if siblings:
+            return siblings
+        # If the user edited the preceding prompt, divergence starts at user_idx.
+        if 0 <= idx < len(self._messages) and self._messages[idx].role == "assistant":
+            for k in range(idx - 1, -1, -1):
+                if self._messages[k].role == "user":
+                    return self.history_manager.get_turn_siblings(
+                        k,
+                        active_messages=self._messages,
+                        branch_id=self._active_branch_id,
+                        document_path=self._current_doc_key,
+                    )
+        return []
+
+    def _render_messages(self) -> None:
+        self._clear_feed()
+        self._stream_card = None
+
+        if not self._messages:
+            empty_lbl = QLabel(
+                "Ask a question about the active document or spreadsheet, or attach files below.",
+                self.feed_widget,
+            )
+            empty_lbl.setWordWrap(True)
+            empty_lbl.setStyleSheet("color: #64748b; padding: 12px;")
+            self.feed_layout.insertWidget(0, empty_lbl)
+            return
+
+        for idx, msg in enumerate(self._messages):
+            siblings = self._turn_siblings_for_index(idx) if msg.role == "assistant" else []
+            is_streaming_card = self._is_generating and (msg is self._stream_msg)
+            card = self._create_card(idx, msg, siblings=siblings, streaming=is_streaming_card)
+            if is_streaming_card:
+                self._stream_card = card
+            self.feed_layout.insertWidget(self.feed_layout.count() - 1, card)
+
+        QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def _create_card(
+        self,
+        idx: int,
+        msg: ChatMessage,
+        siblings: Optional[List[str]] = None,
+        streaming: bool = False,
+    ) -> _MessageCard:
+        card = _MessageCard(
+            msg_index=idx,
+            message=msg,
+            siblings=siblings,
+            active_branch_id=self._active_branch_id,
+            is_spreadsheet=self._is_spreadsheet,
+            streaming=streaming,
+            parent=self.feed_widget,
+        )
+        card.copyRequested.connect(self._copy_text)
+        card.suggestRequested.connect(self.suggestTrackChangesRequested.emit)
+        card.insertRequested.connect(self.insertAtCursorRequested.emit)
+        card.applySheetRequested.connect(self.applySheetPatchRequested.emit)
+        card.switchBranchRequested.connect(self._switch_branch)
+        card.forkRequested.connect(self._fork_and_regenerate)
+        card.deleteRequested.connect(self._delete_message)
+        return card
+
+    def _scroll_to_bottom(self) -> None:
+        bar = self.scroll_area.verticalScrollBar()
+        if bar is not None:
+            bar.setValue(bar.maximum())
+
+    def _copy_text(self, text: str) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text or "")
+            self.status_label.setText("Copied to clipboard")
+
+    def _refresh_branch_bar(self) -> None:
+        if not self._current_doc_key:
+            self.branch_bar.setVisible(False)
+            return
+        active_id, branches = self.history_manager.list_branches(self._current_doc_key)
+        self._active_branch_id = active_id
+        if len(branches) <= 1:
+            self.branch_bar.setVisible(False)
+            return
+
+        self.branch_combo.blockSignals(True)
+        self.branch_combo.clear()
+        for b in branches:
+            self.branch_combo.addItem(f"{b['name']} ({b.get('message_count', 0)})", userData=b["id"])
+        idx = self.branch_combo.findData(active_id)
+        if idx >= 0:
+            self.branch_combo.setCurrentIndex(idx)
+        self.branch_combo.blockSignals(False)
+        self.branch_bar.setVisible(True)
+
+    def _on_branch_combo_changed(self) -> None:
+        target_id = self.branch_combo.currentData()
+        if target_id and target_id != self._active_branch_id:
+            self._switch_branch(str(target_id))
+
+    def _switch_branch(self, branch_id: str) -> None:
+        if not branch_id or self._is_generating:
+            return
+        if self._current_doc_key:
+            self._messages = list(self.history_manager.switch_branch(branch_id, self._current_doc_key))
+            self._active_branch_id = self.history_manager.get_active_branch_id(self._current_doc_key)
+        else:
+            self._active_branch_id = branch_id
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._schedule_context_refresh(10)
+
+    def _on_new_chat(self) -> None:
+        if self._is_generating:
+            self.status_label.setText("Stop generation before starting a new chat")
+            return
+        if self._current_doc_key and self._messages:
+            new_id = self.history_manager.create_fork(
+                0,
+                source_branch_id=self._active_branch_id,
+                source_messages=self._messages,
+                document_path=self._current_doc_key,
+            )
+            self._active_branch_id = new_id
+            self._messages = []
+        else:
+            self._messages = []
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._schedule_context_refresh(10)
+        self.status_label.setText("Started new chat branch")
+
+    def _delete_message(self, idx: int) -> None:
+        if self._is_generating or idx < 0 or idx >= len(self._messages):
+            return
+        self._messages.pop(idx)
+        if self._current_doc_key:
+            self.history_manager.save_history(
+                self._messages, self._current_doc_key, branch_id=self._active_branch_id
+            )
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._schedule_context_refresh(10)
+
+    def _fork_and_regenerate(self, idx: int) -> None:
+        if self._is_generating or idx < 0 or idx >= len(self._messages):
+            return
+        user_idx = idx if self._messages[idx].role == "user" else None
+        if user_idx is None:
+            for k in range(idx - 1, -1, -1):
+                if self._messages[k].role == "user":
+                    user_idx = k
+                    break
+        if user_idx is None:
+            user_idx = idx
+
+        orig_msg = self._messages[user_idx]
+        dlg = _ForkPromptDialog(orig_msg.content or "", parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_prompt, branch_name = dlg.result_values()
+        if not new_prompt and not orig_msg.images:
+            return
+
+        if self._current_doc_key:
+            new_branch_id = self.history_manager.create_fork(
+                user_idx,
+                branch_name=branch_name,
+                source_branch_id=self._active_branch_id,
+                source_messages=self._messages,
+                document_path=self._current_doc_key,
+            )
+        else:
+            new_branch_id = f"b_{uuid.uuid4().hex[:8]}"
+
+        self._active_branch_id = new_branch_id
+        self._messages = list(self._messages[:user_idx])
+        self._refresh_branch_bar()
+        self._render_messages()
+        self._dispatch_message(new_prompt, images=list(orig_msg.images or []))
+
+    # --------------------------------------------------------- Sending / Streaming
+
+    def _provider_ready(self) -> bool:
+        self._init_llm_client()
+        if self.llm_client is not None and self.settings.is_configured():
+            return True
+        QMessageBox.warning(
+            self,
+            "AI Provider Not Configured",
+            "Please configure your AI provider / API key in Settings before sending.",
+        )
+        self._open_settings()
+        return False
+
+    def _on_send_or_cancel(self) -> None:
+        if self._is_generating:
+            self._stop_generation()
+            return
+        text = self.input_edit.toPlainText().strip()
+        if not text and not self._attachments:
+            return
+        if not self._provider_ready():
+            return
+
+        attachments = list(self._attachments)
+        self.input_edit.clear()
+        self._attachments.clear()
+        self._rebuild_attachment_pills()
+        self._dispatch_message(text, attachments=attachments)
+
+    def _dispatch_message(
+        self,
+        message: str,
+        images: Optional[List[str]] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        if self._is_generating or self.llm_client is None:
+            return
+
+        api_history = self._history_for_api()
+        msg_images: List[str] = list(images) if images else []
+        prompt_parts: List[str] = []
+
+        if self.include_doc_cb.isChecked():
+            _, doc_title, ctx_text, _ = self._read_doc_context()
+            if ctx_text:
+                header = f"[Current Document: {doc_title}]" if doc_title else "[Current Document]"
+                prompt_parts.append(f"{header}\n{ctx_text}\n[End Document]\n\n")
+
+        display_msg = message
+        if attachments:
+            names = ", ".join(a["name"] for a in attachments)
+            display_msg = f"{message}\n[Attached: {names}]" if message else f"[Attached: {names}]"
+            for att in attachments:
+                if att["type"] == "image":
+                    msg_images.append(att["content"])
+                else:
+                    prompt_parts.append(f"\n[Attached File: {att['name']}]\n{att['content']}\n[End File]\n")
+
+        prompt_parts.append(message)
+        api_history.append({"role": "user", "content": "".join(prompt_parts)})
+
+        user_msg = ChatMessage(role="user", content=display_msg, images=list(msg_images))
+        self._messages.append(user_msg)
+        if self._current_doc_key:
+            self.history_manager.add_message(
+                user_msg, self._current_doc_key, branch_id=self._active_branch_id
+            )
+
+        # Prepare streaming assistant card
+        self._is_generating = True
+        self._gen_doc_key = self._current_doc_key
+        self._gen_branch_id = self._active_branch_id
+        self._stream_text = ""
+        self._stream_msg = ChatMessage(role="assistant", content="")
+        self._messages.append(self._stream_msg)
+        self._render_messages()
+
+        self.send_btn.setText("Cancel")
+        self.status_label.setText("Generating…")
+
+        prov = self.settings.provider
+        active_model = self.settings.agy_model if prov in ("agy", "antigravity") else self.settings.model
+        stream_kwargs: Dict[str, Any] = {
+            "system_prompt": self.settings.system_prompt,
+            "max_tokens": self.settings.max_tokens,
+            "temperature": self.settings.temperature,
+            "top_p": self.settings.top_p,
+            "top_k": self.settings.top_k,
+            "images": msg_images or None,
+            "model": active_model,
+        }
+
+        self._cancel_event = threading.Event()
+        self._worker = AIStreamWorker(
+            client=self.llm_client,
+            messages=api_history,
+            stream_kwargs=stream_kwargs,
+            cancel_event=self._cancel_event,
+            parent=self,
+        )
+        self._worker.chunkReceived.connect(self._on_stream_chunk)
+        self._worker.finishedText.connect(self._on_stream_finished)
+        self._worker.errorOccurred.connect(self._on_stream_error)
+        self._worker.finished.connect(self._cleanup_worker)
+        self._worker.start()
+
+    def _on_stream_chunk(self, chunk: str) -> None:
+        self._stream_text += chunk
+        if self._stream_msg is not None:
+            self._stream_msg.content = self._stream_text
+        if (
+            self._stream_card is not None
+            and self._current_doc_key == self._gen_doc_key
+            and self._active_branch_id == self._gen_branch_id
+        ):
+            self._stream_card.set_content(self._stream_text, streaming=True)
+            self._scroll_to_bottom()
+
+    def _finalize_stream(self, status_text: str) -> None:
+        self._is_generating = False
+        self.send_btn.setText("Send")
+        self.status_label.setText(status_text)
+
+        msg = self._stream_msg
+        final_text = self._stream_text
+        self._stream_msg = None
+        self._stream_card = None
+
+        if msg is not None:
+            if final_text.strip():
+                msg.content = final_text
+                if self._gen_doc_key:
+                    self.history_manager.add_message(
+                        msg, self._gen_doc_key, branch_id=self._gen_branch_id
+                    )
+            elif msg in self._messages:
+                self._messages.remove(msg)
+
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._schedule_context_refresh(10)
+
+    def _on_stream_finished(self, full_text: str) -> None:
+        if full_text and not self._stream_text:
+            self._stream_text = full_text
+        self._finalize_stream("Ready")
+
+    def _on_stream_error(self, err_msg: str) -> None:
+        self._finalize_stream("Error")
+        sys_msg = ChatMessage(role="system", content=f"Error: {err_msg}")
+        self._messages.append(sys_msg)
+        self._render_messages()
+
+    def _stop_generation(self) -> None:
+        if not self._is_generating:
+            return
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self._worker is not None:
+            self._worker.cancel()
+        if isinstance(self.llm_client, CliClient):
+            client = self.llm_client
+            threading.Thread(target=client.close_session, daemon=True).start()
+        self._finalize_stream("Stopped")
+
+    def _cleanup_worker(self) -> None:
+        if self._worker is not None:
+            self._worker.deleteLater()
+            self._worker = None
+
+    def closeEvent(self, event) -> None:
+        self.cleanup()
+        super().closeEvent(event)

@@ -1,0 +1,905 @@
+"""PySide6 QWebEngineView word-processor document tab, custom scheme handler, and WebChannel bridge."""
+
+import copy
+import json
+import os
+import posixpath
+from typing import Any, Callable, Dict, List, Optional
+
+import PySide6.QtWebChannel  # noqa: F401  # Registers :/qtwebchannel/qwebchannel.js resource
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEventLoop,
+    QFile,
+    QIODevice,
+    QMarginsF,
+    QObject,
+    QSizeF,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QKeySequence, QPageLayout, QPageSize, QShortcut
+from PySide6.QtWebChannel import QWebChannel
+from PySide6.QtWebEngineCore import (
+    QWebEnginePage,
+    QWebEngineProfile,
+    QWebEngineSettings,
+    QWebEngineUrlRequestJob,
+    QWebEngineUrlScheme,
+    QWebEngineUrlSchemeHandler,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.docx_ast import DEFAULT_PAGE_SETUP, MARGIN_INCHES, PAGE_DIMENSIONS
+from core.markdown_ast import markdown_to_prosemirror, prosemirror_to_markdown
+
+_APP_SCHEME_REGISTERED = False
+
+_DEFAULT_ASSETS_DIR = os.path.realpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "editor")
+)
+
+_MIME_TYPES: Dict[str, bytes] = {
+    ".html": b"text/html",
+    ".htm": b"text/html",
+    ".js": b"application/javascript",
+    ".mjs": b"application/javascript",
+    ".css": b"text/css",
+    ".woff2": b"font/woff2",
+    ".woff": b"font/woff",
+    ".ttf": b"font/ttf",
+    ".png": b"image/png",
+    ".svg": b"image/svg+xml",
+    ".jpg": b"image/jpeg",
+    ".jpeg": b"image/jpeg",
+    ".gif": b"image/gif",
+    ".webp": b"image/webp",
+    ".json": b"application/json",
+}
+
+_PAGE_SIZE_IDS: Dict[str, QPageSize.PageSizeId] = {
+    "letter": QPageSize.PageSizeId.Letter,
+    "a4": QPageSize.PageSizeId.A4,
+    "legal": QPageSize.PageSizeId.Legal,
+    "executive": QPageSize.PageSizeId.Executive,
+}
+
+_PAGE_DIM_CANON: Dict[str, str] = {k.lower(): k for k in PAGE_DIMENSIONS}
+_MARGIN_CANON: Dict[str, str] = {k.lower(): k for k in MARGIN_INCHES}
+
+
+def register_app_scheme() -> None:
+    """Idempotently register the ``app://`` scheme before QApplication creation."""
+    global _APP_SCHEME_REGISTERED
+    if _APP_SCHEME_REGISTERED:
+        return
+    existing = QWebEngineUrlScheme.schemeByName(b"app")
+    if existing.name().isEmpty():
+        scheme = QWebEngineUrlScheme(b"app")
+        scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
+        scheme.setFlags(
+            QWebEngineUrlScheme.Flag.LocalAccessAllowed
+            | QWebEngineUrlScheme.Flag.SecureScheme
+            | QWebEngineUrlScheme.Flag.FetchApiAllowed
+            | QWebEngineUrlScheme.Flag.CorsEnabled
+        )
+        QWebEngineUrlScheme.registerScheme(scheme)
+    _APP_SCHEME_REGISTERED = True
+
+
+class EditorSchemeHandler(QWebEngineUrlSchemeHandler):
+    """Serves bundled TipTap assets and Qt's qwebchannel.js over ``app://editor/``."""
+
+    def __init__(
+        self,
+        parent: Optional[QObject] = None,
+        assets_dir: Optional[str] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._assets_dir = os.path.realpath(assets_dir or _DEFAULT_ASSETS_DIR)
+
+    def requestStarted(self, job: QWebEngineUrlRequestJob) -> None:
+        url = job.requestUrl()
+        if url.scheme().lower() != "app":
+            job.fail(QWebEngineUrlRequestJob.Error.UrlInvalid)
+            return
+
+        raw_path = url.path() or ""
+        if "\\" in raw_path or "\x00" in raw_path:
+            job.fail(QWebEngineUrlRequestJob.Error.RequestDenied)
+            return
+
+        rel_path = raw_path.lstrip("/")
+        if rel_path in ("", "."):
+            rel_path = "index.html"
+
+        if rel_path == "qwebchannel.js":
+            qfile = QFile(":/qtwebchannel/qwebchannel.js", job)
+            if qfile.open(QIODevice.OpenModeFlag.ReadOnly):
+                job.reply(b"application/javascript", qfile)
+            else:
+                job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
+            return
+
+        norm_rel = posixpath.normpath(rel_path)
+        parts = [p for p in norm_rel.split("/") if p]
+        if (
+            not parts
+            or norm_rel.startswith("/")
+            or norm_rel.startswith("..")
+            or ".." in parts
+        ):
+            job.fail(QWebEngineUrlRequestJob.Error.RequestDenied)
+            return
+
+        target_path = os.path.realpath(os.path.join(self._assets_dir, *parts))
+        if not (
+            target_path == self._assets_dir
+            or target_path.startswith(self._assets_dir + os.sep)
+        ):
+            job.fail(QWebEngineUrlRequestJob.Error.RequestDenied)
+            return
+
+        if not os.path.isfile(target_path):
+            job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
+            return
+
+        ext = os.path.splitext(target_path)[1].lower()
+        mime_type = _MIME_TYPES.get(ext, b"application/octet-stream")
+
+        qfile = QFile(target_path, job)
+        if qfile.open(QIODevice.OpenModeFlag.ReadOnly):
+            job.reply(mime_type, qfile)
+        else:
+            job.fail(QWebEngineUrlRequestJob.Error.RequestFailed)
+
+
+class EditorBridge(QObject):
+    """QWebChannel bridge receiving events from ``frontend/src/bridge.ts``."""
+
+    ready = Signal()
+    contentChanged = Signal()
+    selectionStateChanged = Signal(dict)
+    outlineUpdated = Signal(list)
+    statsUpdated = Signal(dict)
+    trackChangesUpdated = Signal(list)
+    commentClicked = Signal(str)
+
+    @staticmethod
+    def _parse_json(payload_json: str, expected_type: type) -> Any:
+        if not payload_json:
+            return None
+        try:
+            data = json.loads(payload_json)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(data, expected_type):
+            return data
+        return None
+
+    @Slot()
+    def notifyReady(self) -> None:
+        self.ready.emit()
+
+    @Slot()
+    def notifyContentChanged(self) -> None:
+        self.contentChanged.emit()
+
+    @Slot(str)
+    def notifySelectionState(self, payload_json: str) -> None:
+        data = self._parse_json(payload_json, dict)
+        if data is not None:
+            self.selectionStateChanged.emit(data)
+
+    @Slot(str)
+    def notifyOutline(self, payload_json: str) -> None:
+        data = self._parse_json(payload_json, list)
+        if data is not None:
+            self.outlineUpdated.emit(data)
+
+    @Slot(str)
+    def notifyStats(self, payload_json: str) -> None:
+        data = self._parse_json(payload_json, dict)
+        if data is not None:
+            self.statsUpdated.emit(data)
+
+    @Slot(str)
+    def notifyTrackChanges(self, payload_json: str) -> None:
+        data = self._parse_json(payload_json, list)
+        if data is not None:
+            self.trackChangesUpdated.emit(data)
+
+    @Slot(str)
+    def notifyCommentClicked(self, comment_id: str) -> None:
+        cid = str(comment_id or "").strip()
+        if cid:
+            self.commentClicked.emit(cid)
+
+
+class WordDocumentTab(QWidget):
+    """Word-processor document tab hosting the TipTap WebEngine canvas and Source Split pane."""
+
+    ready = Signal()
+    modifiedChanged = Signal(bool)
+    selectionStateChanged = Signal(dict)
+    outlineUpdated = Signal(list)
+    statsUpdated = Signal(dict)
+    trackChangesUpdated = Signal(list)
+    commentClicked = Signal(str)
+
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        parent: Optional[QWidget] = None,
+        file_path: Optional[str] = None,
+        tab_title: str = "Document 1",
+        default_save_ext: str = ".docx",
+    ) -> None:
+        super().__init__(parent)
+        self.profile = profile
+        self.file_path: Optional[str] = file_path
+        self.source_file_path: Optional[str] = file_path
+        self.tab_title: str = tab_title
+        self.default_save_ext: str = default_save_ext
+        self.is_modified: bool = False
+        self.is_ready: bool = False
+
+        self._is_closed: bool = False
+        self._active_loops: List[QEventLoop] = []
+        self._pending_payload: Optional[dict] = None
+        self._pending_theme: Optional[dict] = None
+        self._comments: List[dict] = []
+        self._track_changes: List[dict] = []
+        self._page_setup: dict = copy.deepcopy(DEFAULT_PAGE_SETUP)
+        self._zoom_pct: int = 100
+        self._author: str = "User"
+        self._track_changes_enabled: bool = False
+
+        self._ensure_scheme_handler(profile)
+        self._build_ui()
+        self._init_web_engine()
+
+    @staticmethod
+    def _ensure_scheme_handler(profile: QWebEngineProfile) -> None:
+        if profile is not None and profile.urlSchemeHandler(b"app") is None:
+            profile.installUrlSchemeHandler(b"app", EditorSchemeHandler(profile))
+
+    def _build_ui(self) -> None:
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # Top docked Find & Replace Bar (hidden initially)
+        self.find_bar = QFrame(self)
+        self.find_bar.setObjectName("findReplaceBar")
+        self.find_bar.setFrameShape(QFrame.Shape.StyledPanel)
+        find_layout = QHBoxLayout(self.find_bar)
+        find_layout.setContentsMargins(8, 4, 8, 4)
+        find_layout.setSpacing(6)
+
+        self.find_input = QLineEdit(self.find_bar)
+        self.find_input.setPlaceholderText("Find...")
+        self.find_input.setClearButtonEnabled(True)
+        self.find_input.setMinimumWidth(160)
+
+        self.replace_input = QLineEdit(self.find_bar)
+        self.replace_input.setPlaceholderText("Replace with...")
+        self.replace_input.setClearButtonEnabled(True)
+        self.replace_input.setMinimumWidth(160)
+
+        self.case_checkbox = QCheckBox("Match case", self.find_bar)
+        self.find_status_label = QLabel("", self.find_bar)
+        self.find_status_label.setMinimumWidth(68)
+
+        self._find_prev_btn = QPushButton("Prev", self.find_bar)
+        self._find_next_btn = QPushButton("Next", self.find_bar)
+        self._replace_btn = QPushButton("Replace", self.find_bar)
+        self._replace_all_btn = QPushButton("Replace All", self.find_bar)
+        self._find_close_btn = QPushButton("×", self.find_bar)
+        self._find_close_btn.setFixedWidth(26)
+        self._find_close_btn.setToolTip("Close Find & Replace")
+
+        for w in (
+            self.find_input,
+            self._find_prev_btn,
+            self._find_next_btn,
+            self.replace_input,
+            self._replace_btn,
+            self._replace_all_btn,
+            self.case_checkbox,
+            self.find_status_label,
+        ):
+            find_layout.addWidget(w)
+        find_layout.addStretch(1)
+        find_layout.addWidget(self._find_close_btn)
+
+        self.find_bar.hide()
+        root_layout.addWidget(self.find_bar)
+
+        # Main horizontal splitter: WebEngine canvas + optional Source Markdown pane
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.web_view = QWebEngineView(self.splitter)
+        self.splitter.addWidget(self.web_view)
+
+        self.source_pane = QWidget(self.splitter)
+        source_layout = QVBoxLayout(self.source_pane)
+        source_layout.setContentsMargins(6, 6, 6, 6)
+        source_layout.setSpacing(6)
+
+        source_hdr = QHBoxLayout()
+        source_hdr.setContentsMargins(0, 0, 0, 0)
+        source_title = QLabel("Markdown Source", self.source_pane)
+        self.refresh_markdown_btn = QPushButton("Refresh", self.source_pane)
+        self.apply_markdown_btn = QPushButton("Apply Markdown -> Word Canvas", self.source_pane)
+        source_hdr.addWidget(source_title)
+        source_hdr.addStretch(1)
+        source_hdr.addWidget(self.refresh_markdown_btn)
+        source_hdr.addWidget(self.apply_markdown_btn)
+        source_layout.addLayout(source_hdr)
+
+        self.source_editor = QPlainTextEdit(self.source_pane)
+        self.source_editor.setPlaceholderText("Markdown source preview / sync...")
+        font = self.source_editor.font()
+        font.setFamily("Consolas")
+        font.setPointSize(10)
+        self.source_editor.setFont(font)
+        source_layout.addWidget(self.source_editor, 1)
+
+        self.source_pane.hide()
+        self.splitter.addWidget(self.source_pane)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        root_layout.addWidget(self.splitter, 1)
+
+        # Wire Find & Replace actions
+        self.find_input.returnPressed.connect(lambda: self._find_next(forward=True))
+        self.replace_input.returnPressed.connect(self._replace_current)
+        self._find_next_btn.clicked.connect(lambda: self._find_next(forward=True))
+        self._find_prev_btn.clicked.connect(lambda: self._find_next(forward=False))
+        self._replace_btn.clicked.connect(self._replace_current)
+        self._replace_all_btn.clicked.connect(self._replace_all)
+        self._find_close_btn.clicked.connect(self._hide_find_bar)
+
+        esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.find_bar)
+        esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc_shortcut.activated.connect(self._hide_find_bar)
+
+        # Wire Source Split actions
+        self.refresh_markdown_btn.clicked.connect(self._refresh_source_markdown)
+        self.apply_markdown_btn.clicked.connect(self._apply_source_markdown)
+
+    def _init_web_engine(self) -> None:
+        self._page = QWebEnginePage(self.profile, self.web_view)
+        settings = self._page.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
+        settings.setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False
+        )
+        self.web_view.setPage(self._page)
+
+        self.channel = QWebChannel(self._page)
+        self.bridge = EditorBridge(self)
+        self.channel.registerObject("editorBridge", self.bridge)
+        self._page.setWebChannel(self.channel)
+
+        self.bridge.ready.connect(self._on_bridge_ready)
+        self.bridge.contentChanged.connect(self._on_bridge_content_changed)
+        self.bridge.selectionStateChanged.connect(self.selectionStateChanged)
+        self.bridge.outlineUpdated.connect(self.outlineUpdated)
+        self.bridge.statsUpdated.connect(self.statsUpdated)
+        self.bridge.trackChangesUpdated.connect(self._on_bridge_track_changes)
+        self.bridge.commentClicked.connect(self.commentClicked)
+
+        self.web_view.setUrl(QUrl("app://editor/index.html"))
+
+    def closeEvent(self, event) -> None:
+        self._mark_closed()
+        super().closeEvent(event)
+
+    def _mark_closed(self) -> None:
+        self._is_closed = True
+        for loop in list(self._active_loops):
+            if loop.isRunning():
+                loop.quit()
+
+    # ------------------------------------------------------------------
+    # Bridge Signal Handlers
+    # ------------------------------------------------------------------
+
+    def _on_bridge_ready(self) -> None:
+        if self._is_closed:
+            return
+        self.is_ready = True
+
+        if self._pending_theme is not None:
+            self.set_theme(self._pending_theme)
+        if self._zoom_pct != 100:
+            self.set_zoom(self._zoom_pct)
+        if self._author != "User":
+            self.set_author(self._author)
+        if self._track_changes_enabled:
+            self.set_track_changes(self._track_changes_enabled)
+
+        if self._pending_payload is not None:
+            pending = self._pending_payload
+            self._pending_payload = None
+            self.load_payload(pending)
+        elif self._page_setup != DEFAULT_PAGE_SETUP:
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.setPageSetup({json.dumps(self._page_setup)});"
+            )
+
+        self.ready.emit()
+
+    def _on_bridge_content_changed(self) -> None:
+        if not self.is_modified:
+            self.is_modified = True
+            self.modifiedChanged.emit(True)
+
+    def _on_bridge_track_changes(self, changes: list) -> None:
+        self._track_changes = copy.deepcopy(list(changes or []))
+        self.trackChangesUpdated.emit(list(self._track_changes))
+
+    # ------------------------------------------------------------------
+    # JavaScript Evaluation Helpers
+    # ------------------------------------------------------------------
+
+    def _run_js(
+        self,
+        script: str,
+        callback: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        if self._is_closed or getattr(self, "_page", None) is None:
+            return
+        if callback is not None:
+            self._page.runJavaScript(script, callback)
+        else:
+            self._page.runJavaScript(script)
+
+    def _run_js_sync(self, script: str, timeout_ms: int = 3000) -> Any:
+        if self._is_closed or getattr(self, "_page", None) is None:
+            return None
+
+        result_box: Dict[str, Any] = {"done": False, "value": None}
+        loop = QEventLoop(self)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def _on_result(val: Any) -> None:
+            result_box["value"] = val
+            result_box["done"] = True
+            if loop.isRunning():
+                loop.quit()
+
+        def _on_timeout() -> None:
+            if loop.isRunning():
+                loop.quit()
+
+        timer.timeout.connect(_on_timeout)
+        self._active_loops.append(loop)
+        try:
+            timer.start(max(50, int(timeout_ms)))
+            self._page.runJavaScript(script, _on_result)
+            if not result_box["done"] and not self._is_closed:
+                loop.exec()
+        finally:
+            timer.stop()
+            if loop in self._active_loops:
+                self._active_loops.remove(loop)
+
+        if not self._is_closed:
+            QCoreApplication.processEvents()
+        return result_box["value"]
+
+    @staticmethod
+    def _decode_js_json(val: Any) -> Any:
+        if isinstance(val, (dict, list)):
+            return val
+        if isinstance(val, str) and val:
+            try:
+                return json.loads(val)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _run_js_json(
+        self,
+        expr: str,
+        callback: Callable[[Any], None],
+    ) -> None:
+        wrapped = (
+            "(() => { const _v = ("
+            + expr
+            + "); return _v === undefined ? null : JSON.stringify(_v); })()"
+        )
+        self._run_js(wrapped, lambda raw: callback(self._decode_js_json(raw)))
+
+    def _run_js_json_sync(self, expr: str, timeout_ms: int = 3000) -> Any:
+        wrapped = (
+            "(() => { const _v = ("
+            + expr
+            + "); return _v === undefined ? null : JSON.stringify(_v); })()"
+        )
+        return self._decode_js_json(self._run_js_sync(wrapped, timeout_ms=timeout_ms))
+
+    # ------------------------------------------------------------------
+    # Find & Replace Bar Slots
+    # ------------------------------------------------------------------
+
+    def show_find_bar(self, replace_focus: bool = False) -> None:
+        self.find_bar.show()
+        target = self.replace_input if replace_focus else self.find_input
+        target.setFocus()
+        target.selectAll()
+
+    def _hide_find_bar(self) -> None:
+        self.find_bar.hide()
+        self.web_view.setFocus()
+
+    def _find_next(self, forward: bool = True) -> None:
+        query = self.find_input.text()
+        if not query:
+            self.find_status_label.setText("")
+            return
+        case_sensitive = self.case_checkbox.isChecked()
+        expr = (
+            "window.editorAPI ? window.editorAPI.findNext("
+            f"{json.dumps(query)}, {json.dumps(case_sensitive)}, {json.dumps(forward)}"
+            ") : null"
+        )
+
+        def _on_done(res: Any) -> None:
+            if isinstance(res, dict) and res.get("found"):
+                idx = int(res.get("index", 0)) + 1
+                total = int(res.get("total", 0))
+                self.find_status_label.setText(f"{idx} / {total}")
+            else:
+                self.find_status_label.setText("No matches")
+
+        self._run_js_json(expr, _on_done)
+
+    def _replace_current(self) -> None:
+        query = self.find_input.text()
+        if not query:
+            return
+        replacement = self.replace_input.text()
+        case_sensitive = self.case_checkbox.isChecked()
+        expr = (
+            "window.editorAPI ? window.editorAPI.replaceCurrent("
+            f"{json.dumps(query)}, {json.dumps(replacement)}, {json.dumps(case_sensitive)}"
+            ") : null"
+        )
+
+        def _on_done(res: Any) -> None:
+            if isinstance(res, dict):
+                total = int(res.get("total", 0))
+                if total > 0:
+                    self.find_status_label.setText(f"{total} left")
+                else:
+                    self.find_status_label.setText("No matches")
+
+        self._run_js_json(expr, _on_done)
+
+    def _replace_all(self) -> None:
+        query = self.find_input.text()
+        if not query:
+            return
+        replacement = self.replace_input.text()
+        case_sensitive = self.case_checkbox.isChecked()
+        expr = (
+            "window.editorAPI ? window.editorAPI.replaceAll("
+            f"{json.dumps(query)}, {json.dumps(replacement)}, {json.dumps(case_sensitive)}"
+            ") : null"
+        )
+
+        def _on_done(res: Any) -> None:
+            if isinstance(res, dict):
+                count = int(res.get("count", 0))
+                self.find_status_label.setText(f"Replaced {count}")
+
+        self._run_js_json(expr, _on_done)
+
+    # ------------------------------------------------------------------
+    # Source Markdown Split Pane
+    # ------------------------------------------------------------------
+
+    def toggle_source_split(self) -> None:
+        if self.source_pane.isVisible():
+            self.source_pane.hide()
+            return
+        self._refresh_source_markdown()
+        self.source_pane.show()
+        total_w = max(400, self.splitter.width() or self.width() or 800)
+        self.splitter.setSizes([int(total_w * 0.6), int(total_w * 0.4)])
+
+    def _refresh_source_markdown(self) -> None:
+        md_text = self.get_markdown_sync(include_deleted=False, include_comments=True)
+        self.source_editor.setPlainText(md_text)
+
+    def _apply_source_markdown(self) -> None:
+        md_text = self.source_editor.toPlainText()
+        base_path = os.path.dirname(self.file_path) if self.file_path else None
+        payload = markdown_to_prosemirror(md_text, base_path=base_path)
+        self.load_payload(payload)
+        self.is_modified = True
+        self.modifiedChanged.emit(True)
+
+    # ------------------------------------------------------------------
+    # Public Document & Editor API (matching window.editorAPI)
+    # ------------------------------------------------------------------
+
+    def load_payload(self, payload: dict) -> None:
+        data = copy.deepcopy(dict(payload or {}))
+        self._comments = copy.deepcopy(list(data.get("comments") or []))
+        self._page_setup = {
+            **copy.deepcopy(DEFAULT_PAGE_SETUP),
+            **dict(data.get("page_setup") or {}),
+        }
+
+        if not self.is_ready:
+            self._pending_payload = data
+            return
+
+        payload_json = json.dumps(data)
+        self._run_js(f"window.editorAPI && window.editorAPI.loadPayload({payload_json});")
+        self.is_modified = False
+        self.modifiedChanged.emit(False)
+
+    def get_payload_sync(self) -> dict:
+        if not self.is_ready:
+            if self._pending_payload is not None:
+                return copy.deepcopy(self._pending_payload)
+            return {
+                "doc": {"type": "doc", "content": [{"type": "paragraph"}]},
+                "comments": copy.deepcopy(self._comments),
+                "page_setup": copy.deepcopy(self._page_setup),
+            }
+
+        res = self._run_js_json_sync("window.editorAPI ? window.editorAPI.getPayload() : null")
+        if isinstance(res, dict):
+            self._comments = copy.deepcopy(list(res.get("comments") or []))
+            self._page_setup = {
+                **copy.deepcopy(DEFAULT_PAGE_SETUP),
+                **dict(res.get("page_setup") or {}),
+            }
+            return res
+
+        return {
+            "doc": {"type": "doc", "content": [{"type": "paragraph"}]},
+            "comments": copy.deepcopy(self._comments),
+            "page_setup": copy.deepcopy(self._page_setup),
+        }
+
+    def set_dirty(self, dirty: bool) -> None:
+        dirty_flag = bool(dirty)
+        if not dirty_flag and self.is_ready:
+            self._run_js("window.editorAPI && window.editorAPI.clearDirty();")
+        self.is_modified = dirty_flag
+        self.modifiedChanged.emit(dirty_flag)
+
+    def exec_cmd(self, cmd: str, args: Any = None) -> None:
+        cmd_js = json.dumps(str(cmd))
+        if args is None:
+            self._run_js(f"window.editorAPI && window.editorAPI.execCommand({cmd_js});")
+        else:
+            args_js = json.dumps(args)
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.execCommand({cmd_js}, {args_js});"
+            )
+
+    def insert_table(self, rows: int = 3, cols: int = 3) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.insertTable({int(rows)}, {int(cols)});"
+        )
+
+    def insert_image(self, attrs: dict) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.insertImage({json.dumps(dict(attrs or {}))});"
+        )
+
+    def insert_page_break(self, orientation: Optional[str] = None) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.insertPageBreak({json.dumps(orientation)});"
+        )
+
+    def insert_math(self, latex: str = "", block: bool = False) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.insertMath("
+            f"{json.dumps(str(latex or ''))}, {json.dumps(bool(block))});"
+        )
+
+    def insert_text_at_cursor(self, text: str) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.insertTextAtCursor("
+            f"{json.dumps(str(text or ''))});"
+        )
+
+    def get_selected_text_sync(self) -> str:
+        if not self.is_ready:
+            return ""
+        res = self._run_js_sync(
+            "window.editorAPI ? window.editorAPI.getSelectedText() : '';"
+        )
+        return str(res) if res is not None else ""
+
+    def get_markdown_sync(
+        self, include_deleted: bool = False, include_comments: bool = True
+    ) -> str:
+        payload = self.get_payload_sync()
+        return prosemirror_to_markdown(
+            payload,
+            include_deleted=include_deleted,
+            include_comments=include_comments,
+        )
+
+    def set_zoom(self, pct: int) -> None:
+        self._zoom_pct = max(25, min(300, int(pct)))
+        if self.is_ready:
+            self._run_js(f"window.editorAPI && window.editorAPI.setZoom({self._zoom_pct});")
+
+    def set_theme(self, theme_dict: dict) -> None:
+        self._pending_theme = dict(theme_dict or {})
+        if self.is_ready:
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.setTheme({json.dumps(self._pending_theme)});"
+            )
+
+    def set_page_setup(self, setup: dict) -> None:
+        merged = {**self._page_setup, **dict(setup or {})}
+        self._page_setup = merged
+        if self.is_ready:
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.setPageSetup({json.dumps(merged)});"
+            )
+
+    def set_track_changes(self, enabled: bool) -> None:
+        self._track_changes_enabled = bool(enabled)
+        if self.is_ready:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.setTrackChanges("
+                f"{json.dumps(self._track_changes_enabled)});"
+            )
+
+    def set_author(self, author: str) -> None:
+        self._author = str(author or "User").strip() or "User"
+        if self.is_ready:
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.setAuthor({json.dumps(self._author)});"
+            )
+
+    def apply_ai_suggestion(
+        self, hunks: list, replace_selection: bool = True
+    ) -> bool:
+        if not self.is_ready:
+            return False
+        res = self._run_js_sync(
+            "window.editorAPI ? window.editorAPI.applyAISuggestion("
+            f"{json.dumps(list(hunks or []))}, {json.dumps(bool(replace_selection))}"
+            ") : false;"
+        )
+        return bool(res)
+
+    def accept_change(self, change_id: str) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.acceptChange({json.dumps(str(change_id))});"
+        )
+
+    def reject_change(self, change_id: str) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.rejectChange({json.dumps(str(change_id))});"
+        )
+
+    def accept_all_changes(self) -> None:
+        self._run_js("window.editorAPI && window.editorAPI.acceptAllChanges();")
+
+    def reject_all_changes(self) -> None:
+        self._run_js("window.editorAPI && window.editorAPI.rejectAllChanges();")
+
+    def add_comment_on_selection(self, comment_id: str) -> dict:
+        cid = str(comment_id or "")
+        if not self.is_ready:
+            return {"ok": False, "commentId": cid, "quote": ""}
+        res = self._run_js_json_sync(
+            "window.editorAPI ? window.editorAPI.addCommentOnSelection("
+            f"{json.dumps(cid)}) : null"
+        )
+        if isinstance(res, dict):
+            return res
+        return {"ok": False, "commentId": cid, "quote": ""}
+
+    def remove_comment_mark(self, comment_id: str) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.removeCommentMark("
+            f"{json.dumps(str(comment_id or ''))});"
+        )
+
+    def set_comments_meta(self, comments: list) -> None:
+        self._comments = copy.deepcopy(list(comments or []))
+        if self.is_ready:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.setCommentsMeta("
+                f"{json.dumps(self._comments)});"
+            )
+
+    def scroll_to_comment(self, comment_id: str) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.scrollToComment("
+            f"{json.dumps(str(comment_id or ''))});"
+        )
+
+    def scroll_to_heading(self, index: int) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.scrollToHeading({int(index)});"
+        )
+
+    def scroll_to_change(self, change_id: str) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.scrollToChange("
+            f"{json.dumps(str(change_id or ''))});"
+        )
+
+    def _build_page_layout(self) -> QPageLayout:
+        setup = self._page_setup or DEFAULT_PAGE_SETUP
+        size_key = str(setup.get("page_size") or "Letter").strip().lower()
+        if size_key in _PAGE_SIZE_IDS:
+            page_size = QPageSize(_PAGE_SIZE_IDS[size_key])
+        else:
+            canon = _PAGE_DIM_CANON.get(size_key, "Letter")
+            w_in, h_in = PAGE_DIMENSIONS[canon]
+            page_size = QPageSize(QSizeF(w_in, h_in), QPageSize.Unit.Inch, canon)
+
+        ori_raw = str(setup.get("orientation") or "portrait").strip().lower()
+        orientation = (
+            QPageLayout.Orientation.Landscape
+            if ori_raw == "landscape"
+            else QPageLayout.Orientation.Portrait
+        )
+
+        margin_key = str(setup.get("margin") or "Normal").strip().lower()
+        margin_canon = _MARGIN_CANON.get(margin_key, "Normal")
+        m_in = float(MARGIN_INCHES.get(margin_canon, 1.0))
+        margins = QMarginsF(m_in, m_in, m_in, m_in)
+
+        return QPageLayout(page_size, orientation, margins, QPageLayout.Unit.Inch)
+
+    def export_pdf(
+        self,
+        output_path: str,
+        callback: Optional[Callable[[str, bool], None]] = None,
+    ) -> None:
+        if self._is_closed or getattr(self, "_page", None) is None:
+            if callback is not None:
+                callback(output_path, False)
+            return
+
+        layout = self._build_page_layout()
+        target_norm = os.path.normcase(os.path.abspath(output_path))
+
+        def _on_pdf_finished(finished_path: str, success: bool) -> None:
+            if os.path.normcase(os.path.abspath(finished_path)) != target_norm:
+                return
+            try:
+                self._page.pdfPrintingFinished.disconnect(_on_pdf_finished)
+            except (RuntimeError, TypeError):
+                pass
+            if callback is not None:
+                callback(finished_path, bool(success))
+
+        self._page.pdfPrintingFinished.connect(_on_pdf_finished)
+        self._page.printToPdf(output_path, layout)

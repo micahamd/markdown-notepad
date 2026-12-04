@@ -1,0 +1,2214 @@
+"""PySide6 Desktop Shell (NoteProcessorWindow) for the MarkItDown Word & Spreadsheet Processor."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import html as _html_mod
+import json
+import mimetypes
+import os
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+# Ensure project root is importable when running `python qt_app/main.py` directly.
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
+from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressDialog,
+    QRadioButton,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+import comments_manager
+from core.ai_suggestions import compute_track_change_hunks, extract_ai_rewrite_text
+from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
+from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
+from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
+from qt_app.comments_dock import CommentsReviewDock
+from qt_app.editor_view import EditorSchemeHandler, WordDocumentTab, register_app_scheme
+from qt_app.navigator_dock import NavigatorDock
+from qt_app.ribbon import WordRibbon
+from qt_app.spreadsheet_view import QtSpreadsheetTab
+from qt_app.theme import (
+    THEME_PALETTES,
+    apply_palette,
+    build_qt_stylesheet,
+    build_web_theme_payload,
+    is_dark_theme,
+    load_app_settings,
+    save_app_settings,
+    toggle_theme_mode,
+)
+from qt_app.tts_dialog import DictationPropertiesQtDialog
+
+try:
+    import export_manager
+
+    EXPORT_MANAGER_AVAILABLE = True
+except Exception:
+    export_manager = None  # type: ignore[assignment]
+    EXPORT_MANAGER_AVAILABLE = False
+
+try:
+    import session_manager
+
+    SESSION_MANAGER_AVAILABLE = True
+except Exception:
+    session_manager = None  # type: ignore[assignment]
+    SESSION_MANAGER_AVAILABLE = False
+
+try:
+    from tts_manager import (
+        REVERB_TTS_AVAILABLE,
+        ReverbTTSManager,
+        TTSSettings,
+        get_tts_manager,
+    )
+
+    TTS_AVAILABLE = True
+except Exception:
+    REVERB_TTS_AVAILABLE = False
+    ReverbTTSManager = None  # type: ignore[assignment,misc]
+    TTSSettings = None  # type: ignore[assignment,misc]
+
+    def get_tts_manager() -> Any:
+        return None
+
+    TTS_AVAILABLE = False
+
+
+_SPREADSHEET_EXTS = {".xlsx", ".xls", ".csv", ".tsv", ".mdsheet"}
+_DIRECT_DOC_EXTS = {".docx", ".md", ".markdown", ".txt"}
+_ALL_DOC_EXTS = _DIRECT_DOC_EXTS | {".pdf", ".epub", ".pptx", ".html", ".htm"}
+_RECENT_FILES_PATH = Path.home() / ".markitdown_recent_files.json"
+_ZOOM_PRESETS = ["50%", "75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%"]
+
+
+def _extract_ast_track_changes(doc_node: Any) -> List[dict]:
+    """Collect grouped insertion/deletion marks directly from a ProseMirror AST."""
+    if not isinstance(doc_node, dict):
+        return []
+    ordered: List[dict] = []
+    by_key: Dict[Tuple[str, str], dict] = {}
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "text":
+            txt = str(node.get("text") or "")
+            for m in node.get("marks") or ():
+                if not isinstance(m, dict):
+                    continue
+                mtype = m.get("type")
+                if mtype not in ("insertion", "deletion"):
+                    continue
+                attrs = m.get("attrs") or {}
+                cid = str(attrs.get("changeId") or f"{mtype}-{len(ordered) + 1}")
+                key = (mtype, cid)
+                existing = by_key.get(key)
+                if existing is not None:
+                    existing["text"] += txt
+                else:
+                    entry = {
+                        "changeId": cid,
+                        "kind": mtype,
+                        "author": str(attrs.get("author") or "Reviewer"),
+                        "date": str(attrs.get("date") or ""),
+                        "text": txt,
+                    }
+                    by_key[key] = entry
+                    ordered.append(entry)
+            return
+        for child in node.get("content") or ():
+            _walk(child)
+
+    _walk(doc_node)
+    return ordered
+
+
+def _ast_has_tracked_changes(doc_node: Any) -> bool:
+    """Return True if ``doc_node`` contains any ``insertion`` or ``deletion`` mark."""
+    return bool(_extract_ast_track_changes(doc_node))
+
+
+class _DocumentImportWorker(QThread):
+    """Background importer for MarkItDown-converted documents (.pdf/.pptx/.epub/.html)."""
+
+    finishedPayload = Signal(dict)
+    failedError = Signal(str)
+
+    def __init__(self, filepath: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._filepath = filepath
+
+    def run(self) -> None:
+        try:
+            payload = import_any_document_to_prosemirror(self._filepath)
+            self.finishedPayload.emit(payload)
+        except Exception as exc:
+            self.failedError.emit(str(exc))
+
+
+class _TableSizeDialog(QDialog):
+    """Prompt for custom table dimensions."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Insert Table")
+        self.setMinimumWidth(280)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.rows_spin = QSpinBox(self)
+        self.rows_spin.setRange(1, 50)
+        self.rows_spin.setValue(3)
+        form.addRow("Rows:", self.rows_spin)
+
+        self.cols_spin = QSpinBox(self)
+        self.cols_spin.setRange(1, 20)
+        self.cols_spin.setValue(3)
+        form.addRow("Columns:", self.cols_spin)
+
+        lay.addLayout(form)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def values(self) -> Tuple[int, int]:
+        return int(self.rows_spin.value()), int(self.cols_spin.value())
+
+
+class _MathInputDialog(QDialog):
+    """Prompt for LaTeX math expression and inline vs. block display mode."""
+
+    def __init__(self, block: bool = False, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Insert Equation (KaTeX)")
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+
+        mode_row = QHBoxLayout()
+        self.inline_rb = QRadioButton("Inline ($...$)", self)
+        self.block_rb = QRadioButton("Display Block ($$...$$)", self)
+        self.block_rb.setChecked(bool(block))
+        self.inline_rb.setChecked(not bool(block))
+        mode_row.addWidget(self.inline_rb)
+        mode_row.addWidget(self.block_rb)
+        mode_row.addStretch(1)
+        lay.addLayout(mode_row)
+
+        lay.addWidget(QLabel("LaTeX Expression:", self))
+        self.latex_edit = QPlainTextEdit(self)
+        self.latex_edit.setPlaceholderText(r"e.g. E = mc^2  or  \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}")
+        self.latex_edit.setFixedHeight(90)
+        lay.addWidget(self.latex_edit)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def values(self) -> Tuple[str, bool]:
+        return self.latex_edit.toPlainText().strip(), bool(self.block_rb.isChecked())
+
+
+class _HeaderFooterDialog(QDialog):
+    """Configure document header, footer, and page numbering visibility."""
+
+    def __init__(self, page_setup: Dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Header, Footer & Page Numbers")
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.header_edit = QLineEdit(str(page_setup.get("header_text") or ""), self)
+        self.header_edit.setPlaceholderText("Optional page header text...")
+        form.addRow("Header Text:", self.header_edit)
+
+        self.footer_edit = QLineEdit(str(page_setup.get("footer_text") or ""), self)
+        self.footer_edit.setPlaceholderText("Optional page footer text...")
+        form.addRow("Footer Text:", self.footer_edit)
+
+        self.page_num_chk = QCheckBox("Show page numbers", self)
+        self.page_num_chk.setChecked(bool(page_setup.get("show_page_numbers", True)))
+        form.addRow("", self.page_num_chk)
+
+        lay.addLayout(form)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def values(self) -> Dict[str, Any]:
+        return {
+            "header_text": self.header_edit.text().strip(),
+            "footer_text": self.footer_edit.text().strip(),
+            "show_page_numbers": bool(self.page_num_chk.isChecked()),
+        }
+
+
+class NoteProcessorWindow(QMainWindow):
+    """Main PySide6 Word & Spreadsheet Processor window."""
+
+    _ttsStatusSignal = Signal(str)
+
+    def __init__(
+        self,
+        settings: Optional[dict] = None,
+        headless: bool = False,
+    ) -> None:
+        super().__init__()
+        self._headless = bool(headless)
+        self.settings: Dict[str, Any] = (
+            dict(settings) if isinstance(settings, dict) else load_app_settings()
+        )
+        self._untitled_doc_seq = 0
+        self._untitled_sheet_seq = 0
+        self._recent_files: List[str] = self._load_recent_files()
+        self._tab_outlines: Dict[int, list] = {}
+        self._tab_stats: Dict[int, dict] = {}
+        self._import_workers: List[_DocumentImportWorker] = []
+
+        self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
+        self.resize(1360, 880)
+        self.setAcceptDrops(True)
+
+        # Shared WebEngine profile with custom app:// scheme handler
+        self.web_profile = QWebEngineProfile(self)
+        self.scheme_handler = EditorSchemeHandler(self.web_profile)
+        self.web_profile.installUrlSchemeHandler(b"app", self.scheme_handler)
+        web_settings = self.web_profile.settings()
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
+
+        # Optional TTS Manager
+        self.tts_manager: Any = get_tts_manager() if TTS_AVAILABLE else None
+        self._ttsStatusSignal.connect(lambda msg: self.statusBar().showMessage(msg, 4000))
+        if self.tts_manager is not None:
+            try:
+                self.tts_manager.add_status_listener(self._on_tts_status_threadsafe)
+            except Exception:
+                pass
+
+        self._build_central_ui()
+        self._build_docks()
+        self._build_menu_bar()
+        self._build_status_bar()
+        self._wire_signals()
+        self._apply_theme_to_window()
+
+    # ------------------------------------------------------------------ UI Setup
+
+    def _build_central_ui(self) -> None:
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.ribbon = WordRibbon(central)
+        layout.addWidget(self.ribbon)
+
+        self.tab_widget = QTabWidget(central)
+        self.tab_widget.setTabsClosable(True)
+        self.tab_widget.setMovable(True)
+        self.tab_widget.setDocumentMode(True)
+        layout.addWidget(self.tab_widget, 1)
+
+    def _build_docks(self) -> None:
+        self.navigator_dock = NavigatorDock(self)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.navigator_dock)
+        self.navigator_dock.hide()
+
+        author = str(self.settings.get("comment_author") or "User")
+        self.comments_dock = CommentsReviewDock(self, author_name=author)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.comments_dock)
+        self.comments_dock.hide()
+
+        self.ai_dock = AIChatDock(self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.ai_dock)
+        self.tabifyDockWidget(self.comments_dock, self.ai_dock)
+        self.ai_dock.hide()
+
+        self.ai_dock.set_document_context_provider(self._provide_ai_context)
+        self.ribbon.syncDockToggles(
+            navigator=False,
+            comments=False,
+            ai=False,
+            source_split=False,
+        )
+
+    def _build_menu_bar(self) -> None:
+        mb = self.menuBar()
+
+        # ---- File Menu ----
+        file_menu = mb.addMenu("&File")
+        act_new_doc = QAction("New &Document", self)
+        act_new_doc.setShortcut(QKeySequence("Ctrl+N"))
+        act_new_doc.triggered.connect(lambda: self.new_document_tab())
+        file_menu.addAction(act_new_doc)
+
+        act_new_sheet = QAction("New &Spreadsheet", self)
+        act_new_sheet.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        act_new_sheet.triggered.connect(lambda: self.new_spreadsheet_tab())
+        file_menu.addAction(act_new_sheet)
+
+        act_open = QAction("&Open...", self)
+        act_open.setShortcut(QKeySequence("Ctrl+O"))
+        act_open.triggered.connect(lambda: self.open_file())
+        file_menu.addAction(act_open)
+
+        self.recent_menu = file_menu.addMenu("Open &Recent")
+        self._rebuild_recent_menu()
+
+        file_menu.addSeparator()
+
+        act_save = QAction("&Save", self)
+        act_save.setShortcut(QKeySequence("Ctrl+S"))
+        act_save.triggered.connect(self.save_file)
+        file_menu.addAction(act_save)
+
+        act_save_docx = QAction("Save As &Word (.docx)...", self)
+        act_save_docx.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        act_save_docx.triggered.connect(lambda: self.save_file_as(".docx"))
+        file_menu.addAction(act_save_docx)
+
+        act_save_md = QAction("Save As &Markdown (.md)...", self)
+        act_save_md.triggered.connect(lambda: self.save_file_as(".md"))
+        file_menu.addAction(act_save_md)
+
+        file_menu.addSeparator()
+
+        act_pdf = QAction("Export &PDF...", self)
+        act_pdf.triggered.connect(self.export_pdf)
+        file_menu.addAction(act_pdf)
+
+        act_html = QAction("Export &HTML...", self)
+        act_html.triggered.connect(self.export_html)
+        file_menu.addAction(act_html)
+
+        file_menu.addSeparator()
+
+        act_close_tab = QAction("&Close Tab", self)
+        act_close_tab.setShortcut(QKeySequence("Ctrl+W"))
+        act_close_tab.triggered.connect(
+            lambda: self._on_tab_close_requested(self.tab_widget.currentIndex())
+        )
+        file_menu.addAction(act_close_tab)
+
+        act_exit = QAction("E&xit", self)
+        act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        act_exit.triggered.connect(self.close)
+        file_menu.addAction(act_exit)
+
+        # ---- Edit Menu ----
+        edit_menu = mb.addMenu("&Edit")
+        act_undo = QAction("&Undo", self)
+        act_undo.setShortcut(QKeySequence("Ctrl+Z"))
+        act_undo.triggered.connect(lambda: self._handle_command("undo", None))
+        edit_menu.addAction(act_undo)
+
+        act_redo = QAction("&Redo", self)
+        act_redo.setShortcut(QKeySequence("Ctrl+Y"))
+        act_redo.triggered.connect(lambda: self._handle_command("redo", None))
+        edit_menu.addAction(act_redo)
+
+        edit_menu.addSeparator()
+
+        act_find = QAction("&Find && Replace...", self)
+        act_find.setShortcut(QKeySequence("Ctrl+F"))
+        act_find.triggered.connect(lambda: self._handle_action("find_replace", None))
+        edit_menu.addAction(act_find)
+
+        act_clear_fmt = QAction("Clear &Formatting", self)
+        act_clear_fmt.triggered.connect(lambda: self._handle_command("clearFormatting", None))
+        edit_menu.addAction(act_clear_fmt)
+
+        # ---- Insert Menu ----
+        insert_menu = mb.addMenu("&Insert")
+        insert_menu.addAction("&Table...", lambda: self._handle_action("insert_table", None))
+        insert_menu.addAction("&Picture...", lambda: self._handle_action("insert_image", None))
+        insert_menu.addSeparator()
+        insert_menu.addAction("Page &Break", lambda: self._handle_action("insert_page_break", None))
+        insert_menu.addAction(
+            "&Landscape Section Break",
+            lambda: self._handle_action("insert_landscape_break", None),
+        )
+        insert_menu.addAction(
+            "&Horizontal Rule",
+            lambda: self._handle_command("setHorizontalRule", None),
+        )
+        insert_menu.addSeparator()
+        act_link = QAction("Hyper&link...", self)
+        act_link.setShortcut(QKeySequence("Ctrl+K"))
+        act_link.triggered.connect(lambda: self._handle_action("insert_link", None))
+        insert_menu.addAction(act_link)
+        insert_menu.addAction(
+            "Inline &Equation ($...$)...",
+            lambda: self._handle_action("insert_math", {"block": False}),
+        )
+        insert_menu.addAction(
+            "&Display Equation ($$...$$)...",
+            lambda: self._handle_action("insert_math", {"block": True}),
+        )
+        insert_menu.addSeparator()
+        insert_menu.addAction(
+            "Header, &Footer && Page Numbers...",
+            lambda: self._handle_action("header_footer_dialog", None),
+        )
+
+        # ---- Review Menu ----
+        review_menu = mb.addMenu("&Review")
+        review_menu.addAction("New &Comment...", lambda: self._handle_action("add_comment", None))
+
+        self.act_track_changes = QAction("&Track Changes", self)
+        self.act_track_changes.setCheckable(True)
+        self.act_track_changes.triggered.connect(
+            lambda checked: self._handle_action("toggle_track_changes", bool(checked))
+        )
+        review_menu.addAction(self.act_track_changes)
+
+        review_menu.addSeparator()
+        review_menu.addAction("&Accept Change", lambda: self._handle_action("accept_change", None))
+        review_menu.addAction("&Reject Change", lambda: self._handle_action("reject_change", None))
+        review_menu.addAction("Accept &All Changes", lambda: self._handle_action("accept_all_changes", None))
+        review_menu.addAction("Reject A&ll Changes", lambda: self._handle_action("reject_all_changes", None))
+        review_menu.addSeparator()
+
+        self.act_view_comments = QAction("Comments && &Track Changes Pane", self)
+        self.act_view_comments.setCheckable(True)
+        self.act_view_comments.triggered.connect(
+            lambda checked: self._handle_action("toggle_comments_dock", bool(checked))
+        )
+        review_menu.addAction(self.act_view_comments)
+
+        # ---- View Menu ----
+        view_menu = mb.addMenu("&View")
+
+        self.act_view_navigator = QAction("&Navigator Pane", self)
+        self.act_view_navigator.setCheckable(True)
+        self.act_view_navigator.triggered.connect(
+            lambda checked: self._handle_action("toggle_navigator_dock", bool(checked))
+        )
+        view_menu.addAction(self.act_view_navigator)
+
+        view_menu.addAction(self.act_view_comments)
+
+        self.act_view_ai = QAction("&AI Assistant Pane", self)
+        self.act_view_ai.setCheckable(True)
+        self.act_view_ai.triggered.connect(
+            lambda checked: self._handle_action("toggle_ai_dock", bool(checked))
+        )
+        view_menu.addAction(self.act_view_ai)
+
+        self.act_source_split = QAction("&Markdown Source Split", self)
+        self.act_source_split.setCheckable(True)
+        self.act_source_split.triggered.connect(
+            lambda checked: self._handle_action("toggle_source_split", bool(checked))
+        )
+        view_menu.addAction(self.act_source_split)
+
+        view_menu.addSeparator()
+        view_menu.addAction("Toggle &Light / Dark Theme", lambda: self._handle_action("toggle_theme", None))
+
+        theme_sub = view_menu.addMenu("Theme &Preset")
+        for preset_name in THEME_PALETTES:
+            theme_sub.addAction(
+                preset_name,
+                lambda _chk=False, p=preset_name: self._apply_theme_preset(p),
+            )
+
+        view_menu.addSeparator()
+        view_menu.addAction("Zoom &In", lambda: self._step_zoom(10))
+        view_menu.addAction("Zoom &Out", lambda: self._step_zoom(-10))
+        view_menu.addAction("Reset Zoom (&100%)", lambda: self._set_zoom(100))
+
+        # ---- AI & Dictation Menu ----
+        ai_menu = mb.addMenu("&AI && Dictation")
+        ai_menu.addAction(
+            "&Toggle AI Chat",
+            lambda: self._handle_action("toggle_ai_dock", not self.ai_dock.isVisible()),
+        )
+        ai_menu.addAction(
+            "&Suggest Selection Rewrite (Track Changes)",
+            lambda: self._handle_action("ai_suggest_rewrite", None),
+        )
+        ai_menu.addAction("AI &Settings...", lambda: self._handle_action("ai_settings", None))
+        ai_menu.addSeparator()
+        ai_menu.addAction("&Read Selection Aloud", lambda: self._handle_action("tts_read_selection", None))
+        ai_menu.addAction("Read &Document Aloud", lambda: self._handle_action("tts_read_doc", None))
+        ai_menu.addAction("Read Last &AI Reply", lambda: self._handle_action("tts_read_ai", None))
+        ai_menu.addAction("&Stop Dictation", lambda: self._handle_action("tts_stop", None))
+        ai_menu.addAction("&Dictation Properties...", lambda: self._handle_action("tts_properties", None))
+
+        # ---- Help Menu ----
+        help_menu = mb.addMenu("&Help")
+        help_menu.addAction("Keyboard &Shortcuts", self._show_shortcuts_dialog)
+        help_menu.addAction("&About", self._show_about_dialog)
+
+    def _build_status_bar(self) -> None:
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(True)
+
+        self.stats_label = QLabel("Words: 0 | Chars: 0", self)
+        sb.addPermanentWidget(self.stats_label)
+
+        self.format_badge_label = QLabel(".docx", self)
+        self.format_badge_label.setStyleSheet(
+            "border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; padding: 1px 6px; font-weight: 600;"
+        )
+        sb.addPermanentWidget(self.format_badge_label)
+
+        self.tc_badge_label = QLabel("Track Changes: OFF", self)
+        self.tc_badge_label.setStyleSheet(
+            "border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; padding: 1px 6px;"
+        )
+        sb.addPermanentWidget(self.tc_badge_label)
+
+        init_zoom = max(50, min(200, int(self.settings.get("zoom_pct", 100))))
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.zoom_slider.setRange(50, 200)
+        self.zoom_slider.setSingleStep(5)
+        self.zoom_slider.setPageStep(10)
+        self.zoom_slider.setFixedWidth(100)
+        self.zoom_slider.setValue(init_zoom)
+        self.zoom_slider.setToolTip("Document Zoom")
+        sb.addPermanentWidget(self.zoom_slider)
+
+        self.zoom_combo = QComboBox(self)
+        self.zoom_combo.setEditable(True)
+        self.zoom_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.zoom_combo.addItems(_ZOOM_PRESETS)
+        self.zoom_combo.setFixedWidth(74)
+        self._sync_status_zoom_widgets(init_zoom)
+        sb.addPermanentWidget(self.zoom_combo)
+
+        self.zoom_slider.valueChanged.connect(lambda val: self._set_zoom(int(val)))
+        self.zoom_combo.textActivated.connect(self._on_status_zoom_text)
+
+    def _wire_signals(self) -> None:
+        self.tab_widget.currentChanged.connect(self._on_current_tab_changed)
+        self.tab_widget.tabCloseRequested.connect(self._on_tab_close_requested)
+
+        self.ribbon.commandTriggered.connect(self._handle_command)
+        self.ribbon.actionTriggered.connect(self._handle_action)
+
+        # Dock visibility <-> menu/ribbon sync
+        self.navigator_dock.visibilityChanged.connect(
+            lambda vis: self._sync_dock_ui_state(navigator=bool(vis))
+        )
+        self.comments_dock.visibilityChanged.connect(
+            lambda vis: self._sync_dock_ui_state(comments=bool(vis))
+        )
+        self.ai_dock.visibilityChanged.connect(
+            lambda vis: self._sync_dock_ui_state(ai=bool(vis))
+        )
+
+        # Navigator signals
+        self.navigator_dock.headingClicked.connect(self._on_navigator_heading_clicked)
+
+        # Comments & Track Changes dock signals
+        self.comments_dock.set_author_requested.connect(self._prompt_author_name)
+        self.comments_dock.add_comment_requested.connect(
+            lambda: self._handle_action("add_comment", None)
+        )
+        self.comments_dock.jumpToComment.connect(self._on_jump_to_comment)
+        self.comments_dock.replySubmitted.connect(self._on_comment_reply_submitted)
+        self.comments_dock.resolveToggled.connect(self._on_comment_resolve_toggled)
+        self.comments_dock.deleteThreadRequested.connect(self._on_comment_thread_deleted)
+        self.comments_dock.deleteReplyRequested.connect(self._on_comment_reply_deleted)
+
+        self.comments_dock.trackChangesToggled.connect(
+            lambda enabled: self._handle_action("toggle_track_changes", bool(enabled))
+        )
+        self.comments_dock.acceptAllRequested.connect(
+            lambda: self._handle_action("accept_all_changes", None)
+        )
+        self.comments_dock.rejectAllRequested.connect(
+            lambda: self._handle_action("reject_all_changes", None)
+        )
+        self.comments_dock.jumpToChange.connect(self._on_jump_to_change)
+        self.comments_dock.acceptChangeRequested.connect(self._on_accept_single_change)
+        self.comments_dock.rejectChangeRequested.connect(self._on_reject_single_change)
+
+        # AI dock signals
+        self.ai_dock.suggestTrackChangesRequested.connect(self._on_ai_suggest_track_changes)
+        self.ai_dock.insertAtCursorRequested.connect(self._on_ai_insert_at_cursor)
+        self.ai_dock.applySheetPatchRequested.connect(self._on_ai_apply_sheet_patch)
+
+    # ------------------------------------------------------------------ Tab Helpers
+
+    def _current_tab(self) -> Optional[QWidget]:
+        return self.tab_widget.currentWidget()
+
+    def _current_word_tab(self) -> Optional[WordDocumentTab]:
+        w = self._current_tab()
+        return w if isinstance(w, WordDocumentTab) else None
+
+    def _current_sheet_tab(self) -> Optional[QtSpreadsheetTab]:
+        w = self._current_tab()
+        return w if isinstance(w, QtSpreadsheetTab) else None
+
+    def _iter_word_tabs(self) -> List[WordDocumentTab]:
+        tabs: List[WordDocumentTab] = []
+        for idx in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(idx)
+            if isinstance(w, WordDocumentTab):
+                tabs.append(w)
+        return tabs
+
+    def _tab_display_name(self, tab: QWidget) -> str:
+        if isinstance(tab, WordDocumentTab):
+            if tab.file_path:
+                return os.path.basename(tab.file_path)
+            return tab.tab_title or "Document"
+        if isinstance(tab, QtSpreadsheetTab):
+            if tab.file_path:
+                return os.path.basename(tab.file_path)
+            return getattr(tab, "tab_title", None) or "Sheet"
+        return "Tab"
+
+    def _tab_is_modified(self, tab: QWidget) -> bool:
+        if isinstance(tab, WordDocumentTab):
+            return bool(tab.is_modified)
+        if isinstance(tab, QtSpreadsheetTab):
+            return bool(tab.is_modified())
+        return False
+
+    def _refresh_tab_title(self, tab: QWidget) -> None:
+        idx = self.tab_widget.indexOf(tab)
+        if idx < 0:
+            return
+        name = self._tab_display_name(tab)
+        dirty = self._tab_is_modified(tab)
+        self.tab_widget.setTabText(idx, f"*{name}" if dirty else name)
+        tip = getattr(tab, "file_path", None) or getattr(tab, "source_file_path", None) or name
+        self.tab_widget.setTabToolTip(idx, str(tip))
+        if idx == self.tab_widget.currentIndex():
+            self.setWindowTitle(
+                f"{'*' if dirty else ''}{name} — MarkItDown Word & Spreadsheet Processor"
+            )
+
+    def _sync_dock_ui_state(
+        self,
+        *,
+        navigator: Optional[bool] = None,
+        comments: Optional[bool] = None,
+        ai: Optional[bool] = None,
+        source_split: Optional[bool] = None,
+    ) -> None:
+        self.ribbon.syncDockToggles(
+            navigator=navigator,
+            comments=comments,
+            ai=ai,
+            source_split=source_split,
+        )
+        if navigator is not None and hasattr(self, "act_view_navigator"):
+            self.act_view_navigator.blockSignals(True)
+            self.act_view_navigator.setChecked(navigator)
+            self.act_view_navigator.blockSignals(False)
+        if comments is not None and hasattr(self, "act_view_comments"):
+            self.act_view_comments.blockSignals(True)
+            self.act_view_comments.setChecked(comments)
+            self.act_view_comments.blockSignals(False)
+        if ai is not None and hasattr(self, "act_view_ai"):
+            self.act_view_ai.blockSignals(True)
+            self.act_view_ai.setChecked(ai)
+            self.act_view_ai.blockSignals(False)
+        if source_split is not None and hasattr(self, "act_source_split"):
+            self.act_source_split.blockSignals(True)
+            self.act_source_split.setChecked(source_split)
+            self.act_source_split.blockSignals(False)
+
+    def _sync_status_zoom_widgets(self, pct: int) -> None:
+        clamped = max(50, min(200, int(pct)))
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(clamped)
+        self.zoom_slider.blockSignals(False)
+
+        label = f"{clamped}%"
+        self.zoom_combo.blockSignals(True)
+        idx = self.zoom_combo.findText(label)
+        if idx >= 0:
+            self.zoom_combo.setCurrentIndex(idx)
+        else:
+            self.zoom_combo.setCurrentText(label)
+        self.zoom_combo.blockSignals(False)
+
+    def _on_status_zoom_text(self, txt: str) -> None:
+        cleaned = (txt or "").strip().rstrip("%").strip()
+        try:
+            self._set_zoom(int(float(cleaned)))
+        except ValueError:
+            pass
+
+    def _update_tc_badge(self, enabled: bool, count: int = 0) -> None:
+        state_txt = "ON" if enabled else "OFF"
+        suffix = f" ({count})" if count > 0 else ""
+        self.tc_badge_label.setText(f"Track Changes: {state_txt}{suffix}")
+        self.act_track_changes.blockSignals(True)
+        self.act_track_changes.setChecked(bool(enabled))
+        self.act_track_changes.blockSignals(False)
+
+    # ------------------------------------------------------------------ Document / Sheet Creation
+
+    def new_document_tab(self, title: Optional[str] = None) -> WordDocumentTab:
+        """Create and focus a blank WordDocumentTab initialized with current settings."""
+        if not title:
+            self._untitled_doc_seq += 1
+            title = f"Document {self._untitled_doc_seq}"
+
+        tab = WordDocumentTab(
+            self.web_profile,
+            parent=self,
+            file_path=None,
+            tab_title=title,
+            default_save_ext=".docx",
+        )
+        self._configure_word_tab(tab)
+
+        page_setup = {
+            **copy.deepcopy(DEFAULT_PAGE_SETUP),
+            "page_size": str(self.settings.get("page_size") or "Letter"),
+            "margin": str(self.settings.get("page_margin") or "Normal"),
+            "orientation": str(self.settings.get("page_orientation") or "portrait"),
+            "header_text": str(self.settings.get("header_text") or ""),
+            "footer_text": str(self.settings.get("footer_text") or ""),
+            "show_page_numbers": bool(self.settings.get("show_page_numbers", True)),
+        }
+        empty_payload = {
+            "doc": {"type": "doc", "content": [{"type": "paragraph"}]},
+            "comments": [],
+            "page_setup": page_setup,
+        }
+        tab.load_payload(empty_payload)
+
+        idx = self.tab_widget.addTab(tab, title)
+        self.tab_widget.setCurrentIndex(idx)
+        self._refresh_tab_title(tab)
+        return tab
+
+    def new_spreadsheet_tab(self, title: Optional[str] = None) -> QtSpreadsheetTab:
+        """Create and focus a blank QtSpreadsheetTab."""
+        if not title:
+            self._untitled_sheet_seq += 1
+            title = f"Sheet {self._untitled_sheet_seq}"
+
+        tab = QtSpreadsheetTab(self)
+        tab.tab_title = title  # type: ignore[attr-defined]
+        self._wire_sheet_tab(tab)
+
+        idx = self.tab_widget.addTab(tab, title)
+        self.tab_widget.setCurrentIndex(idx)
+        self._refresh_tab_title(tab)
+        return tab
+
+    def _configure_word_tab(self, tab: WordDocumentTab) -> None:
+        tab.set_theme(build_web_theme_payload(self.settings))
+        tab.set_zoom(int(self.settings.get("zoom_pct", 100)))
+        tab.set_author(str(self.settings.get("comment_author") or "User"))
+
+        tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
+        tab.selectionStateChanged.connect(lambda st, t=tab: self._on_word_selection_state(t, st))
+        tab.outlineUpdated.connect(lambda ol, t=tab: self._on_word_outline(t, ol))
+        tab.statsUpdated.connect(lambda st, t=tab: self._on_word_stats(t, st))
+        tab.trackChangesUpdated.connect(lambda ch, t=tab: self._on_word_track_changes(t, ch))
+        tab.commentClicked.connect(lambda cid, t=tab: self._on_word_comment_clicked(t, cid))
+
+    def _wire_sheet_tab(self, tab: QtSpreadsheetTab) -> None:
+        tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
+        tab.selectionInfoChanged.connect(lambda info, t=tab: self._on_sheet_selection_info(t, info))
+
+    # ------------------------------------------------------------------ File Open / Save / Export
+
+    def open_file(self, filepath: Optional[str] = None) -> Optional[QWidget]:
+        """Open a Word, Markdown, Spreadsheet, or MarkItDown-supported file into a tab."""
+        if filepath is None:
+            filepath, _ = QFileDialog.getOpenFileName(
+                self,
+                "Open Document or Spreadsheet",
+                self._default_dialog_dir(),
+                "All Supported (*.docx *.md *.markdown *.txt *.xlsx *.xls *.csv *.tsv *.mdsheet *.pdf *.epub *.pptx *.html *.htm);;"
+                "Word Documents (*.docx);;"
+                "Markdown & Text (*.md *.markdown *.txt);;"
+                "Spreadsheets (*.xlsx *.xls *.csv *.tsv *.mdsheet);;"
+                "Documents via MarkItDown (*.pdf *.epub *.pptx *.html *.htm);;"
+                "All Files (*.*)",
+            )
+            if not filepath:
+                return None
+
+        norm_target = os.path.normcase(os.path.abspath(filepath))
+        for idx in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(idx)
+            w_path = getattr(w, "file_path", None) or getattr(w, "source_file_path", None)
+            if w_path and os.path.normcase(os.path.abspath(w_path)) == norm_target:
+                self.tab_widget.setCurrentIndex(idx)
+                return w
+
+        if not os.path.isfile(filepath):
+            if not self._headless:
+                QMessageBox.warning(self, "Open File", f"File not found:\n{filepath}")
+            return None
+
+        ext = os.path.splitext(filepath)[1].lower()
+        if ext in _SPREADSHEET_EXTS:
+            return self._open_spreadsheet_file(filepath)
+
+        return self._open_document_file(filepath, ext)
+
+    def _open_spreadsheet_file(self, filepath: str) -> Optional[QtSpreadsheetTab]:
+        tab = QtSpreadsheetTab(self)
+        tab.tab_title = os.path.basename(filepath)  # type: ignore[attr-defined]
+        if not tab.load_file(filepath):
+            tab.deleteLater()
+            return None
+        self._wire_sheet_tab(tab)
+        idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
+        self.tab_widget.setCurrentIndex(idx)
+        self._refresh_tab_title(tab)
+        self._add_recent_file(filepath)
+        self.statusBar().showMessage(f"Opened {os.path.basename(filepath)}", 4000)
+        return tab
+
+    def _open_document_file(self, filepath: str, ext: str) -> Optional[WordDocumentTab]:
+        payload: Optional[dict] = None
+        if ext in _DIRECT_DOC_EXTS or self._headless:
+            try:
+                payload = import_any_document_to_prosemirror(filepath)
+            except Exception as exc:
+                if not self._headless:
+                    QMessageBox.critical(
+                        self, "Open Document Failed", f"Could not open '{os.path.basename(filepath)}':\n{exc}"
+                    )
+                return None
+        else:
+            payload = self._import_with_progress_dialog(filepath)
+            if payload is None:
+                return None
+
+        is_direct = ext in _DIRECT_DOC_EXTS
+        tab_file_path = filepath if is_direct else None
+        default_ext = ".md" if ext in (".md", ".markdown", ".txt") else ".docx"
+
+        tab = WordDocumentTab(
+            self.web_profile,
+            parent=self,
+            file_path=tab_file_path,
+            tab_title=os.path.basename(filepath),
+            default_save_ext=default_ext,
+        )
+        tab.source_file_path = filepath
+        self._configure_word_tab(tab)
+        tab.load_payload(payload)
+
+        # Pre-seed tracked changes from AST for immediate review dock population
+        ast_changes = _extract_ast_track_changes(payload.get("doc"))
+        if ast_changes:
+            tab._track_changes = ast_changes
+
+        idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
+        self.tab_widget.setCurrentIndex(idx)
+        self._refresh_tab_title(tab)
+        self._add_recent_file(filepath)
+
+        comments = list(payload.get("comments") or [])
+        has_tc = bool(ast_changes)
+        if comments or has_tc:
+            self.comments_dock.update_comments(comments)
+            self.comments_dock.update_track_changes(ast_changes)
+            if has_tc and not comments:
+                self.comments_dock.tabs.setCurrentIndex(1)
+            else:
+                self.comments_dock.tabs.setCurrentIndex(0)
+            self.comments_dock.show()
+            self.comments_dock.raise_()
+
+        self.statusBar().showMessage(f"Opened {os.path.basename(filepath)}", 4000)
+        return tab
+
+    def _import_with_progress_dialog(self, filepath: str) -> Optional[dict]:
+        """Run MarkItDown import on a worker thread with a non-blocking progress dialog."""
+        from PySide6.QtCore import QEventLoop
+
+        progress = QProgressDialog(
+            f"Converting '{os.path.basename(filepath)}'...",
+            "Cancel",
+            0,
+            0,
+            self,
+        )
+        progress.setWindowTitle("Importing Document")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(200)
+
+        worker = _DocumentImportWorker(filepath, self)
+        self._import_workers.append(worker)
+        result_box: Dict[str, Any] = {"payload": None, "error": None, "cancelled": False}
+        loop = QEventLoop(self)
+
+        def _on_ok(pl: dict) -> None:
+            result_box["payload"] = pl
+            if loop.isRunning():
+                loop.quit()
+
+        def _on_err(msg: str) -> None:
+            result_box["error"] = msg
+            if loop.isRunning():
+                loop.quit()
+
+        def _on_cancel() -> None:
+            result_box["cancelled"] = True
+            if loop.isRunning():
+                loop.quit()
+
+        worker.finishedPayload.connect(_on_ok)
+        worker.failedError.connect(_on_err)
+        progress.canceled.connect(_on_cancel)
+        worker.finished.connect(lambda w=worker: self._cleanup_import_worker(w))
+
+        worker.start()
+        loop.exec()
+        progress.close()
+
+        if result_box["cancelled"]:
+            return None
+        if result_box["error"]:
+            QMessageBox.critical(
+                self,
+                "Import Failed",
+                f"Could not import '{os.path.basename(filepath)}':\n{result_box['error']}",
+            )
+            return None
+        return result_box["payload"]
+
+    def _cleanup_import_worker(self, worker: _DocumentImportWorker) -> None:
+        if worker in self._import_workers:
+            self._import_workers.remove(worker)
+        worker.deleteLater()
+
+    def save_file(self) -> bool:
+        """Save the active document or spreadsheet tab, prompting Save As if untitled."""
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            if sheet.file_path:
+                ok = sheet.save_file(sheet.file_path)
+                if ok:
+                    self._refresh_tab_title(sheet)
+                    self._add_recent_file(sheet.file_path)
+                    self.statusBar().showMessage(f"Saved {os.path.basename(sheet.file_path)}", 3000)
+                return ok
+            return self._save_spreadsheet_as(sheet)
+
+        doc = self._current_word_tab()
+        if doc is None:
+            return False
+
+        if not doc.file_path:
+            return self.save_file_as(default_ext=doc.default_save_ext or ".docx")
+
+        ext = os.path.splitext(doc.file_path)[1].lower()
+        if ext in (".md", ".markdown", ".txt"):
+            return self._write_word_tab_to_path(doc, doc.file_path, is_markdown=True)
+        if ext == ".docx":
+            return self._write_word_tab_to_path(doc, doc.file_path, is_markdown=False)
+        return self.save_file_as(default_ext=".docx")
+
+    def save_file_as(self, default_ext: str = ".docx") -> bool:
+        """Prompt for Save As offering both Word (.docx) and Markdown (.md) formats."""
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            return self._save_spreadsheet_as(sheet)
+
+        doc = self._current_word_tab()
+        if doc is None:
+            return False
+
+        ext_norm = ".md" if str(default_ext).lower() in (".md", ".markdown", ".txt") else ".docx"
+        if ext_norm == ".md":
+            filters = "Markdown Document (*.md);;Word Document (*.docx);;Text Document (*.txt)"
+            selected_filter = "Markdown Document (*.md)"
+        else:
+            filters = "Word Document (*.docx);;Markdown Document (*.md);;Text Document (*.txt)"
+            selected_filter = "Word Document (*.docx)"
+
+        base_hint = doc.file_path or doc.source_file_path
+        if base_hint:
+            stem = os.path.splitext(base_hint)[0]
+            initial_path = f"{stem}{ext_norm}"
+        else:
+            safe_title = (doc.tab_title or "Document").strip()
+            initial_path = os.path.join(self._default_dialog_dir(), f"{safe_title}{ext_norm}")
+
+        out_path, chosen_filter = QFileDialog.getSaveFileName(
+            self,
+            "Save Document As",
+            initial_path,
+            filters,
+            selected_filter,
+        )
+        if not out_path:
+            return False
+
+        out_ext = os.path.splitext(out_path)[1].lower()
+        if not out_ext:
+            out_ext = ".md" if "Markdown" in chosen_filter else (".txt" if "Text" in chosen_filter else ".docx")
+            out_path += out_ext
+
+        is_md = out_ext in (".md", ".markdown", ".txt")
+        return self._write_word_tab_to_path(doc, out_path, is_markdown=is_md)
+
+    def _write_word_tab_to_path(
+        self,
+        tab: WordDocumentTab,
+        out_path: str,
+        is_markdown: bool,
+    ) -> bool:
+        payload = tab.get_payload_sync()
+        try:
+            if is_markdown:
+                md_text = prosemirror_to_markdown(
+                    payload,
+                    include_deleted=False,
+                    include_comments=True,
+                )
+                with open(out_path, "w", encoding="utf-8") as fh:
+                    fh.write(md_text)
+            else:
+                prosemirror_to_docx(payload, out_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Failed", f"Could not save '{out_path}':\n{exc}")
+            return False
+
+        tab.file_path = out_path
+        tab.source_file_path = out_path
+        tab.tab_title = os.path.basename(out_path)
+        tab.default_save_ext = ".md" if is_markdown else ".docx"
+        tab.set_dirty(False)
+        self._refresh_tab_title(tab)
+        self._update_format_badge(tab)
+        self._add_recent_file(out_path)
+        self.ai_dock.on_active_document_changed(out_path, is_spreadsheet=False)
+        self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
+        return True
+
+    def _save_spreadsheet_as(self, tab: QtSpreadsheetTab) -> bool:
+        initial = tab.file_path or os.path.join(
+            self._default_dialog_dir(), f"{self._tab_display_name(tab)}.xlsx"
+        )
+        out_path, chosen = QFileDialog.getSaveFileName(
+            self,
+            "Save Spreadsheet As",
+            initial,
+            "Excel Workbook (*.xlsx);;CSV File (*.csv);;TSV File (*.tsv);;Markdown Sheet (*.mdsheet)",
+            "Excel Workbook (*.xlsx)",
+        )
+        if not out_path:
+            return False
+        if not os.path.splitext(out_path)[1]:
+            if "CSV" in chosen:
+                out_path += ".csv"
+            elif "TSV" in chosen:
+                out_path += ".tsv"
+            elif "Markdown" in chosen:
+                out_path += ".mdsheet"
+            else:
+                out_path += ".xlsx"
+
+        ok = tab.save_file(out_path)
+        if ok:
+            tab.tab_title = os.path.basename(out_path)  # type: ignore[attr-defined]
+            self._refresh_tab_title(tab)
+            self._update_format_badge(tab)
+            self._add_recent_file(out_path)
+            self.ai_dock.on_active_document_changed(out_path, is_spreadsheet=True)
+            self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
+        return ok
+
+    def export_pdf(self) -> None:
+        """Export the active Word document to PDF via QWebEnginePage.printToPdf."""
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(self, "Export PDF", "Open or select a Word document tab to export PDF.")
+            return
+
+        base_hint = doc.file_path or doc.source_file_path
+        initial = (
+            os.path.splitext(base_hint)[0] + ".pdf"
+            if base_hint
+            else os.path.join(self._default_dialog_dir(), f"{doc.tab_title}.pdf")
+        )
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export PDF",
+            initial,
+            "PDF Document (*.pdf)",
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".pdf"):
+            out_path += ".pdf"
+
+        def _on_pdf_done(finished_path: str, success: bool) -> None:
+            if success:
+                self.statusBar().showMessage(f"Exported PDF: {os.path.basename(finished_path)}", 5000)
+            else:
+                QMessageBox.warning(self, "Export PDF Failed", f"Could not write PDF to:\n{finished_path}")
+
+        doc.export_pdf(out_path, callback=_on_pdf_done)
+
+    def export_html(self) -> None:
+        """Export the active Word document to standalone HTML."""
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(self, "Export HTML", "Open or select a Word document tab to export HTML.")
+            return
+
+        base_hint = doc.file_path or doc.source_file_path
+        initial = (
+            os.path.splitext(base_hint)[0] + ".html"
+            if base_hint
+            else os.path.join(self._default_dialog_dir(), f"{doc.tab_title}.html")
+        )
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export HTML",
+            initial,
+            "HTML Document (*.html *.htm)",
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith((".html", ".htm")):
+            out_path += ".html"
+
+        payload = doc.get_payload_sync()
+        md_text = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+        base_dir = os.path.dirname(doc.file_path) if doc.file_path else None
+
+        try:
+            if EXPORT_MANAGER_AVAILABLE and export_manager is not None:
+                try:
+                    export_manager.export_to_html(
+                        md_text,
+                        out_path,
+                        theme=self.settings,
+                        base_path=base_dir,
+                        page_settings=payload.get("page_setup"),
+                    )
+                    self.statusBar().showMessage(f"Exported HTML: {os.path.basename(out_path)}", 5000)
+                    return
+                except RuntimeError:
+                    pass
+
+            # Clean fallback when markdown package / export_manager is unavailable
+            escaped = _html_mod.escape(md_text)
+            fallback_html = (
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                f"<title>{_html_mod.escape(doc.tab_title)}</title>"
+                "<style>body{font-family:Segoe UI,sans-serif;max-width:800px;margin:40px auto;"
+                "line-height:1.6;white-space:pre-wrap;}</style></head>"
+                f"<body>{escaped}</body></html>"
+            )
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write(fallback_html)
+            self.statusBar().showMessage(f"Exported HTML: {os.path.basename(out_path)}", 5000)
+        except Exception as exc:
+            QMessageBox.critical(self, "Export HTML Failed", str(exc))
+
+    # ------------------------------------------------------------------ Tab Lifecycle & Events
+
+    def _on_tab_close_requested(self, index: int) -> None:
+        if index < 0 or index >= self.tab_widget.count():
+            return
+        widget = self.tab_widget.widget(index)
+        if widget is None:
+            return
+
+        if not self._headless and self._tab_is_modified(widget):
+            name = self._tab_display_name(widget)
+            ans = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                f"'{name}' has unsaved changes. Save before closing?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return
+            if ans == QMessageBox.StandardButton.Save:
+                self.tab_widget.setCurrentIndex(index)
+                if not self.save_file():
+                    return
+
+        if isinstance(widget, WordDocumentTab):
+            self._tab_outlines.pop(id(widget), None)
+            self._tab_stats.pop(id(widget), None)
+            widget._mark_closed()
+        self.tab_widget.removeTab(index)
+        widget.deleteLater()
+
+        if self.tab_widget.count() == 0:
+            self.stats_label.setText("Words: 0 | Chars: 0")
+            self.format_badge_label.setText("—")
+            self._update_tc_badge(False, 0)
+            self.navigator_dock.update_outline([])
+            self.comments_dock.update_comments([])
+            self.comments_dock.update_track_changes([])
+            self.ai_dock.on_active_document_changed(None, is_spreadsheet=False)
+            self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
+
+    def _on_current_tab_changed(self, _index: int) -> None:
+        tab = self._current_tab()
+        if tab is None:
+            return
+        self._refresh_tab_title(tab)
+        self._update_format_badge(tab)
+
+        if isinstance(tab, WordDocumentTab):
+            self.ribbon.syncPageSetup(tab._page_setup)
+            self.ribbon.syncZoom(tab._zoom_pct)
+            self._sync_status_zoom_widgets(tab._zoom_pct)
+            self.ribbon.syncDockToggles(source_split=tab.source_pane.isVisible())
+            self._sync_dock_ui_state(source_split=tab.source_pane.isVisible())
+            self.navigator_dock.update_page_setup(tab._page_setup)
+            self.comments_dock.update_comments(tab._comments)
+            self.comments_dock.update_track_changes(tab._track_changes)
+            self.comments_dock.set_track_changes_enabled(tab._track_changes_enabled)
+            self._update_tc_badge(tab._track_changes_enabled, len(tab._track_changes))
+
+            cached_ol = self._tab_outlines.get(id(tab), [])
+            self.navigator_dock.update_outline(cached_ol)
+            cached_st = self._tab_stats.get(id(tab))
+            if isinstance(cached_st, dict):
+                self._on_word_stats(tab, cached_st)
+            else:
+                self.stats_label.setText("Words: 0 | Chars: 0 | Pages: 1")
+
+            doc_key = tab.file_path or tab.source_file_path or f"untitled:{id(tab)}"
+            self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=False)
+        elif isinstance(tab, QtSpreadsheetTab):
+            self.stats_label.setText("Spreadsheet Ready")
+            self._update_tc_badge(False, 0)
+            self.navigator_dock.update_outline([])
+            self.comments_dock.update_comments([])
+            self.comments_dock.update_track_changes([])
+            doc_key = tab.file_path or f"sheet:{id(tab)}"
+            self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=True)
+
+    def _update_format_badge(self, tab: QWidget) -> None:
+        fp = getattr(tab, "file_path", None)
+        if fp:
+            ext = os.path.splitext(fp)[1].lower() or ".txt"
+            self.format_badge_label.setText(ext)
+        elif isinstance(tab, QtSpreadsheetTab):
+            self.format_badge_label.setText(".xlsx")
+        elif isinstance(tab, WordDocumentTab):
+            self.format_badge_label.setText(tab.default_save_ext or ".docx")
+        else:
+            self.format_badge_label.setText("—")
+
+    # ------------------------------------------------------------------ Word & Sheet Signal Handlers
+
+    def _on_word_selection_state(self, tab: WordDocumentTab, state: dict) -> None:
+        if tab is not self._current_word_tab():
+            return
+        self.ribbon.syncSelectionState(state)
+        tc_on = bool(state.get("trackChangesEnabled", tab._track_changes_enabled))
+        tab._track_changes_enabled = tc_on
+        self.comments_dock.set_track_changes_enabled(tc_on)
+        self._update_tc_badge(tc_on, len(tab._track_changes))
+
+    def _on_word_outline(self, tab: WordDocumentTab, outline: list) -> None:
+        self._tab_outlines[id(tab)] = list(outline or [])
+        if tab is not self._current_word_tab():
+            return
+        self.navigator_dock.update_outline(outline)
+
+    def _on_word_stats(self, tab: WordDocumentTab, stats: dict) -> None:
+        self._tab_stats[id(tab)] = dict(stats or {})
+        if tab is not self._current_word_tab():
+            return
+        words = int(stats.get("words") or 0)
+        chars = int(stats.get("chars") or 0)
+        pages = max(1, int(stats.get("pages") or 1))
+        self.stats_label.setText(f"Words: {words:,} | Chars: {chars:,} | Pages: {pages}")
+        merged_stats = {**dict(stats), **dict(tab._page_setup)}
+        self.navigator_dock.update_stats(merged_stats)
+
+    def _on_word_track_changes(self, tab: WordDocumentTab, changes: list) -> None:
+        if tab is not self._current_word_tab():
+            return
+        self.comments_dock.update_track_changes(changes)
+        self._update_tc_badge(tab._track_changes_enabled, len(changes or []))
+
+    def _on_word_comment_clicked(self, tab: WordDocumentTab, comment_id: str) -> None:
+        if tab is not self._current_word_tab():
+            return
+        self.comments_dock.show()
+        self.comments_dock.raise_()
+        self.comments_dock.highlight_comment(comment_id)
+
+    def _on_sheet_selection_info(self, tab: QtSpreadsheetTab, info: str) -> None:
+        if tab is not self._current_sheet_tab():
+            return
+        self.stats_label.setText(info or "Ready")
+
+    # ------------------------------------------------------------------ Ribbon Command & Action Routing
+
+    def _handle_command(self, cmd: str, args: Any) -> None:
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            if cmd == "undo":
+                sheet.undo()
+            elif cmd == "redo":
+                sheet.redo()
+            return
+
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.exec_cmd(cmd, args)
+
+    def _persist_settings(self) -> None:
+        if not self._headless:
+            save_app_settings(self.settings)
+
+    def _handle_action(self, action: str, payload: Any) -> None:
+        if action == "new_doc":
+            self.new_document_tab()
+            return
+        if action == "new_sheet":
+            self.new_spreadsheet_tab()
+            return
+        if action == "open":
+            self.open_file()
+            return
+        if action == "save":
+            self.save_file()
+            return
+        if action == "save_as_docx":
+            self.save_file_as(".docx")
+            return
+        if action == "save_as_md":
+            self.save_file_as(".md")
+            return
+        if action == "export_pdf":
+            self.export_pdf()
+            return
+        if action == "export_html":
+            self.export_html()
+            return
+        if action == "toggle_theme":
+            self.settings = toggle_theme_mode(self.settings)
+            self._persist_settings()
+            self._apply_theme_to_window()
+            return
+        if action == "toggle_navigator_dock":
+            vis = bool(payload) if payload is not None else (not self.navigator_dock.isVisible())
+            self.navigator_dock.setVisible(vis)
+            if vis:
+                self.navigator_dock.raise_()
+            return
+        if action == "toggle_comments_dock":
+            vis = bool(payload) if payload is not None else (not self.comments_dock.isVisible())
+            self.comments_dock.setVisible(vis)
+            if vis:
+                self.comments_dock.raise_()
+            return
+        if action == "toggle_ai_dock":
+            vis = bool(payload) if payload is not None else (not self.ai_dock.isVisible())
+            self.ai_dock.setVisible(vis)
+            if vis:
+                self.ai_dock.raise_()
+            return
+        if action == "zoom_changed":
+            try:
+                self._set_zoom(int(payload))
+            except (TypeError, ValueError):
+                pass
+            return
+        if action == "ai_settings":
+            dlg = AISettingsQtDialog(self, self.ai_dock.settings)
+            dlg.settingsSaved.connect(self.ai_dock._on_settings_saved)
+            dlg.exec()
+            return
+        if action == "tts_read_selection":
+            self._tts_read_selection()
+            return
+        if action == "tts_read_doc":
+            self._tts_read_document()
+            return
+        if action == "tts_read_ai":
+            self._tts_read_last_ai()
+            return
+        if action == "tts_stop":
+            if self.tts_manager is not None:
+                self.tts_manager.stop()
+            return
+        if action == "tts_properties":
+            dlg = DictationPropertiesQtDialog(self, manager=self.tts_manager)
+            dlg.exec()
+            return
+
+        # Word-document-specific actions
+        doc = self._current_word_tab()
+        if doc is None:
+            return
+
+        if action == "insert_table":
+            if isinstance(payload, dict) and "rows" in payload and "cols" in payload:
+                doc.insert_table(int(payload["rows"]), int(payload["cols"]))
+            else:
+                dlg = _TableSizeDialog(self)
+                if dlg.exec() == QDialog.DialogCode.Accepted:
+                    r, c = dlg.values()
+                    doc.insert_table(r, c)
+        elif action == "insert_image":
+            self._insert_image_dialog(doc)
+        elif action == "insert_page_break":
+            doc.insert_page_break(None)
+        elif action == "insert_landscape_break":
+            doc.insert_page_break("landscape")
+        elif action == "insert_math":
+            block = bool(payload.get("block")) if isinstance(payload, dict) else False
+            dlg = _MathInputDialog(block=block, parent=self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                latex, is_blk = dlg.values()
+                if latex:
+                    doc.insert_math(latex, block=is_blk)
+        elif action == "insert_link":
+            url, ok = QInputDialog.getText(
+                self,
+                "Insert Hyperlink",
+                "Enter URL (leave blank to remove existing link):",
+            )
+            if ok:
+                cleaned = url.strip()
+                if cleaned:
+                    doc.exec_cmd("setLink", {"href": cleaned})
+                else:
+                    doc.exec_cmd("unsetLink", None)
+        elif action == "add_comment":
+            self._add_comment_to_word_tab(doc)
+        elif action == "toggle_track_changes":
+            enabled = bool(payload)
+            doc.set_track_changes(enabled)
+            self.comments_dock.set_track_changes_enabled(enabled)
+            self.ribbon.syncSelectionState({"trackChangesEnabled": enabled})
+            self._update_tc_badge(enabled, len(doc._track_changes))
+        elif action == "accept_change":
+            cid = self._resolve_active_change_id(doc)
+            if cid:
+                doc.accept_change(cid)
+        elif action == "reject_change":
+            cid = self._resolve_active_change_id(doc)
+            if cid:
+                doc.reject_change(cid)
+        elif action == "accept_all_changes":
+            doc.accept_all_changes()
+        elif action == "reject_all_changes":
+            doc.reject_all_changes()
+        elif action == "toggle_source_split":
+            doc.toggle_source_split()
+            vis = doc.source_pane.isVisible()
+            self._sync_dock_ui_state(source_split=vis)
+        elif action == "page_size_changed":
+            val = str(payload or "Letter")
+            self.settings["page_size"] = val
+            self._persist_settings()
+            doc.set_page_setup({"page_size": val})
+            self.navigator_dock.update_page_setup(doc._page_setup)
+        elif action == "page_margin_changed":
+            val = str(payload or "Normal")
+            self.settings["page_margin"] = val
+            self._persist_settings()
+            doc.set_page_setup({"margin": val})
+            self.navigator_dock.update_page_setup(doc._page_setup)
+        elif action == "page_orientation_changed":
+            val = "landscape" if str(payload).lower() == "landscape" else "portrait"
+            self.settings["page_orientation"] = val
+            self._persist_settings()
+            doc.set_page_setup({"orientation": val})
+            self.navigator_dock.update_page_setup(doc._page_setup)
+        elif action == "header_footer_dialog":
+            dlg = _HeaderFooterDialog(doc._page_setup, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                vals = dlg.values()
+                self.settings.update(vals)
+                self._persist_settings()
+                doc.set_page_setup(vals)
+        elif action == "find_replace":
+            doc.show_find_bar()
+        elif action == "ai_suggest_rewrite":
+            self._trigger_ai_rewrite_prompt(doc)
+
+    # ------------------------------------------------------------------ Comments & Track Changes Helpers
+
+    def _insert_image_dialog(self, doc: WordDocumentTab) -> None:
+        img_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Insert Picture",
+            self._default_dialog_dir(),
+            "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg);;All Files (*.*)",
+        )
+        if not img_path or not os.path.isfile(img_path):
+            return
+        mime, _ = mimetypes.guess_type(img_path)
+        if not mime or not mime.startswith("image/"):
+            mime = "image/png"
+        try:
+            with open(img_path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            doc.insert_image({"src": f"data:{mime};base64,{b64}", "alt": os.path.basename(img_path)})
+        except Exception as exc:
+            QMessageBox.critical(self, "Insert Image Failed", str(exc))
+
+    def _resolve_active_change_id(self, doc: WordDocumentTab) -> Optional[str]:
+        if doc.is_ready:
+            cid = doc._run_js_sync(
+                """(() => {
+                    const sel = window.getSelection && window.getSelection();
+                    const anchor = sel && sel.anchorNode;
+                    const el = anchor ? (anchor.nodeType === 1 ? anchor : anchor.parentElement) : null;
+                    const hit = el && el.closest ? el.closest('[data-change-id]') : null;
+                    return hit ? (hit.getAttribute('data-change-id') || '') : '';
+                })()"""
+            )
+            if cid:
+                return str(cid)
+        if doc._track_changes:
+            first = doc._track_changes[0]
+            if isinstance(first, dict):
+                return str(first.get("changeId") or first.get("id") or "") or None
+        return None
+
+    def _add_comment_to_word_tab(self, doc: WordDocumentTab) -> None:
+        text, ok = QInputDialog.getMultiLineText(
+            self,
+            "New Comment",
+            "Enter comment text for the current selection:",
+        )
+        if not ok or not text.strip():
+            return
+
+        cid = comments_manager.next_comment_id(doc._comments, "c")
+        res = doc.add_comment_on_selection(cid)
+        if not res.get("ok"):
+            QMessageBox.information(
+                self,
+                "Add Comment",
+                "Select text or place the cursor inside a word to attach a comment.",
+            )
+            return
+
+        author = str(self.settings.get("comment_author") or "User").strip() or "User"
+        quote = str(res.get("quote") or "")
+        thread = {
+            "id": cid,
+            "author": author,
+            "initials": comments_manager.make_initials(author),
+            "date": comments_manager.now_iso_utc(),
+            "text": text.strip(),
+            "quote": quote,
+            "context": quote,
+            "in_table": False,
+            "resolved": False,
+            "replies": [],
+        }
+        doc._comments.append(thread)
+        doc.set_comments_meta(doc._comments)
+        doc.set_dirty(True)
+        self.comments_dock.update_comments(doc._comments)
+        self.comments_dock.show()
+        self.comments_dock.raise_()
+        self.comments_dock.highlight_comment(cid)
+
+    def _prompt_author_name(self) -> None:
+        cur = str(self.settings.get("comment_author") or "User")
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Reviewer Author",
+            "Enter author name for comments and tracked changes:",
+            text=cur,
+        )
+        if not ok or not new_name.strip():
+            return
+        cleaned = new_name.strip()
+        self.settings["comment_author"] = cleaned
+        self._persist_settings()
+        self.comments_dock.set_author_name(cleaned)
+        for wtab in self._iter_word_tabs():
+            wtab.set_author(cleaned)
+
+    def _on_navigator_heading_clicked(self, index: int) -> None:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.scroll_to_heading(index)
+
+    def _on_jump_to_comment(self, cid: str) -> None:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.scroll_to_comment(cid)
+            self.comments_dock.highlight_comment(cid)
+
+    def _on_comment_reply_submitted(self, cid: str, reply_text: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None or not reply_text.strip():
+            return
+        author = str(self.settings.get("comment_author") or "User").strip() or "User"
+        for thread in doc._comments:
+            if isinstance(thread, dict) and str(thread.get("id") or "") == cid:
+                replies = thread.setdefault("replies", [])
+                replies.append(
+                    {
+                        "id": comments_manager.next_comment_id(replies, "r"),
+                        "author": author,
+                        "initials": comments_manager.make_initials(author),
+                        "date": comments_manager.now_iso_utc(),
+                        "text": reply_text.strip(),
+                    }
+                )
+                break
+        doc.set_comments_meta(doc._comments)
+        doc.set_dirty(True)
+        self.comments_dock.update_comments(doc._comments)
+
+    def _on_comment_resolve_toggled(self, cid: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            return
+        for thread in doc._comments:
+            if isinstance(thread, dict) and str(thread.get("id") or "") == cid:
+                thread["resolved"] = not bool(thread.get("resolved"))
+                break
+        doc.set_comments_meta(doc._comments)
+        doc.set_dirty(True)
+        self.comments_dock.update_comments(doc._comments)
+
+    def _on_comment_thread_deleted(self, cid: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            return
+        doc._comments = [
+            c for c in doc._comments if not (isinstance(c, dict) and str(c.get("id") or "") == cid)
+        ]
+        doc.remove_comment_mark(cid)
+        doc.set_comments_meta(doc._comments)
+        doc.set_dirty(True)
+        self.comments_dock.update_comments(doc._comments)
+
+    def _on_comment_reply_deleted(self, cid: str, rid: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            return
+        for thread in doc._comments:
+            if isinstance(thread, dict) and str(thread.get("id") or "") == cid:
+                thread["replies"] = [
+                    r
+                    for r in (thread.get("replies") or [])
+                    if not (isinstance(r, dict) and str(r.get("id") or "") == rid)
+                ]
+                break
+        doc.set_comments_meta(doc._comments)
+        doc.set_dirty(True)
+        self.comments_dock.update_comments(doc._comments)
+
+    def _on_jump_to_change(self, change_id: str) -> None:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.scroll_to_change(change_id)
+
+    def _on_accept_single_change(self, change_id: str) -> None:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.accept_change(change_id)
+
+    def _on_reject_single_change(self, change_id: str) -> None:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.reject_change(change_id)
+
+    # ------------------------------------------------------------------ AI Integration
+
+    def _provide_ai_context(self) -> Tuple[Optional[str], str, str, bool]:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc_key = doc.file_path or doc.source_file_path or f"untitled:{id(doc)}"
+            title = os.path.basename(doc.file_path) if doc.file_path else doc.tab_title
+            ctx = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+            return (doc_key, title, ctx, False)
+
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            doc_key = sheet.file_path or f"sheet:{id(sheet)}"
+            title = self._tab_display_name(sheet)
+            ctx = sheet.get_ai_context()
+            return (doc_key, title, ctx, True)
+
+        return (None, "", "", False)
+
+    def _trigger_ai_rewrite_prompt(self, doc: WordDocumentTab) -> None:
+        self.ai_dock.show()
+        self.ai_dock.raise_()
+        sel = doc.get_selected_text_sync().strip()
+        if sel:
+            prompt = (
+                "Please rewrite the following selected excerpt for clarity, flow, and conciseness. "
+                "Return only the revised text:\n\n"
+                f"```text\n{sel}\n```"
+            )
+        else:
+            prompt = (
+                "Please suggest an improved rewrite of the current document for clarity and flow. "
+                "Return only the revised Markdown text."
+            )
+        self.ai_dock.input_edit.setPlainText(prompt)
+        self.ai_dock.input_edit.setFocus()
+
+    def _on_ai_suggest_track_changes(self, ai_text: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(
+                self,
+                "Suggest Track Changes",
+                "Switch to a Word document tab to apply AI rewrite suggestions as Track Changes.",
+            )
+            return
+
+        revised = extract_ai_rewrite_text(ai_text or "")
+        if not revised.strip():
+            return
+
+        selected = doc.get_selected_text_sync()
+        if selected and selected.strip():
+            hunks = compute_track_change_hunks(selected, revised, author="AI Assistant")
+            ok = doc.apply_ai_suggestion(hunks, replace_selection=True)
+        else:
+            current_md = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+            if current_md.strip() and not self._headless:
+                ans = QMessageBox.question(
+                    self,
+                    "Apply AI Suggestion to Whole Document",
+                    "No text is currently selected.\n"
+                    "Compare AI suggestion against the entire document as Track Changes?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+            hunks = compute_track_change_hunks(current_md, revised, author="AI Assistant")
+            ok = doc.apply_ai_suggestion(hunks, replace_selection=False)
+
+        if ok:
+            self.comments_dock.show()
+            self.comments_dock.raise_()
+            self.comments_dock.tabs.setCurrentIndex(1)
+            self.statusBar().showMessage("Applied AI rewrite as Track Changes", 4000)
+
+    def _on_ai_insert_at_cursor(self, ai_text: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(
+                self,
+                "Insert at Cursor",
+                "Switch to a Word document tab to insert text at the cursor.",
+            )
+            return
+        doc.insert_text_at_cursor(ai_text or "")
+
+    def _on_ai_apply_sheet_patch(self, ai_text: str) -> None:
+        sheet = self._current_sheet_tab()
+        if sheet is None:
+            QMessageBox.information(
+                self,
+                "Apply to Sheet",
+                "Switch to a Spreadsheet tab to apply AI cell edits.",
+            )
+            return
+        applied, msg = sheet.apply_ai_patch(ai_text)
+        self.statusBar().showMessage(msg, 4000)
+        if applied == 0 and msg and msg != "Cancelled.":
+            QMessageBox.information(self, "Apply to Sheet", msg)
+
+    # ------------------------------------------------------------------ TTS Dictation
+
+    def _on_tts_status_threadsafe(self, msg: str) -> None:
+        self._ttsStatusSignal.emit(str(msg))
+
+    def _tts_ensure_available(self) -> bool:
+        if not TTS_AVAILABLE or self.tts_manager is None:
+            QMessageBox.information(
+                self,
+                "Dictation Unavailable",
+                "The TTS dictation module is unavailable because optional audio dependencies are missing.",
+            )
+            return False
+        if not REVERB_TTS_AVAILABLE:
+            QMessageBox.information(
+                self,
+                "Reverb-TTS Not Installed",
+                "The 'reverb-tts' package is not installed in this environment.\n"
+                "You can still configure Dictation Properties, or install reverb-tts to enable speech synthesis.",
+            )
+            return False
+        return True
+
+    def _tts_read_selection(self) -> None:
+        if not self._tts_ensure_available():
+            return
+        doc = self._current_word_tab()
+        if doc is not None:
+            sel = doc.get_selected_text_sync().strip()
+            if not sel:
+                QMessageBox.information(
+                    self,
+                    "Read Selection",
+                    "Please select text in the document to read aloud.",
+                )
+                return
+            self.tts_manager.speak(sel, clean_markdown=True, tag="selection")
+            return
+
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            coords = sheet._selected_coords()
+            vals = [
+                str(sheet.engine.get_value(r, c) or "")
+                for r, c in coords
+                if sheet.engine.get_value(r, c) not in (None, "")
+            ]
+            txt = ", ".join(vals).strip()
+            if not txt:
+                QMessageBox.information(self, "Read Selection", "Selected cells are empty.")
+                return
+            self.tts_manager.speak(txt, clean_markdown=False, tag="selection")
+
+    def _tts_read_document(self) -> None:
+        if not self._tts_ensure_available():
+            return
+        doc = self._current_word_tab()
+        if doc is not None:
+            md = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+            if not md.strip():
+                QMessageBox.information(self, "Read Document", "The document is empty.")
+                return
+            self.tts_manager.speak(md, clean_markdown=True, tag="document")
+            return
+
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            ctx = sheet.get_ai_context()
+            self.tts_manager.speak(ctx, clean_markdown=True, tag="document")
+
+    def _tts_read_last_ai(self) -> None:
+        if not self._tts_ensure_available():
+            return
+        reply = self.ai_dock.get_last_assistant_reply().strip()
+        if not reply:
+            QMessageBox.information(self, "Read AI Reply", "No assistant reply is available yet.")
+            return
+        self.tts_manager.speak(reply, clean_markdown=True, tag="ai_reply")
+
+    # ------------------------------------------------------------------ Theme & Zoom
+
+    def _apply_theme_preset(self, palette_name: str) -> None:
+        self.settings = apply_palette(self.settings, palette_name)
+        self._persist_settings()
+        self._apply_theme_to_window()
+
+    def _apply_theme_to_window(self) -> None:
+        self.setStyleSheet(build_qt_stylesheet(self.settings))
+        dark = is_dark_theme(self.settings)
+        self.ribbon.syncTheme(dark)
+        web_theme = build_web_theme_payload(self.settings)
+        for tab in self._iter_word_tabs():
+            tab.set_theme(web_theme)
+
+    def _set_zoom(self, pct: int) -> None:
+        clamped = max(50, min(200, int(pct)))
+        self.settings["zoom_pct"] = clamped
+        self._persist_settings()
+        self.ribbon.syncZoom(clamped)
+        self._sync_status_zoom_widgets(clamped)
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc.set_zoom(clamped)
+
+    def _step_zoom(self, delta: int) -> None:
+        cur = int(self.settings.get("zoom_pct", 100))
+        self._set_zoom(cur + delta)
+
+    # ------------------------------------------------------------------ Recent Files & Session
+
+    def _default_dialog_dir(self) -> str:
+        tab = self._current_tab()
+        fp = getattr(tab, "file_path", None) or getattr(tab, "source_file_path", None)
+        if fp and os.path.exists(os.path.dirname(fp)):
+            return os.path.dirname(fp)
+        return str(Path.home())
+
+    @staticmethod
+    def _load_recent_files() -> List[str]:
+        if not _RECENT_FILES_PATH.is_file():
+            return []
+        try:
+            with open(_RECENT_FILES_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                return [str(p) for p in data if isinstance(p, str) and p.strip()][:10]
+        except Exception:
+            pass
+        return []
+
+    def _save_recent_files(self) -> None:
+        if self._headless:
+            return
+        try:
+            with open(_RECENT_FILES_PATH, "w", encoding="utf-8") as fh:
+                json.dump(self._recent_files[:10], fh, indent=2)
+        except Exception:
+            pass
+
+    def _add_recent_file(self, filepath: str) -> None:
+        if not filepath:
+            return
+        abs_p = os.path.abspath(filepath)
+        norm = os.path.normcase(abs_p)
+        filtered = [p for p in self._recent_files if os.path.normcase(os.path.abspath(p)) != norm]
+        self._recent_files = [abs_p] + filtered[:9]
+        self._save_recent_files()
+        self._rebuild_recent_menu()
+
+    def _rebuild_recent_menu(self) -> None:
+        if not hasattr(self, "recent_menu"):
+            return
+        self.recent_menu.clear()
+        existing = [p for p in self._recent_files if os.path.isfile(p)]
+        if not existing:
+            empty_act = self.recent_menu.addAction("(No recent files)")
+            empty_act.setEnabled(False)
+            return
+        for p in existing:
+            self.recent_menu.addAction(
+                f"{os.path.basename(p)}  —  {p}",
+                lambda _chk=False, fp=p: self.open_file(fp),
+            )
+        self.recent_menu.addSeparator()
+        self.recent_menu.addAction("Clear Recent Files", self._clear_recent_files)
+
+    def _clear_recent_files(self) -> None:
+        self._recent_files = []
+        self._save_recent_files()
+        self._rebuild_recent_menu()
+
+    def restore_session_tabs(self) -> int:
+        """Restore saved session file paths cleanly; returns number of tabs opened."""
+        if not SESSION_MANAGER_AVAILABLE or session_manager is None:
+            return 0
+        opened = 0
+        try:
+            mgr = session_manager.get_session_manager()
+            if not mgr.has_saved_session():
+                return 0
+            state = mgr.load_session()
+            if not state.caching_enabled:
+                return 0
+            for tab_st in state.tabs:
+                fp = getattr(tab_st, "file_path", None)
+                if fp and os.path.isfile(fp):
+                    if self.open_file(fp) is not None:
+                        opened += 1
+            if opened and 0 <= state.active_tab_index < self.tab_widget.count():
+                self.tab_widget.setCurrentIndex(state.active_tab_index)
+        except Exception:
+            return opened
+        return opened
+
+    def _save_session_tabs(self) -> None:
+        if self._headless or not SESSION_MANAGER_AVAILABLE or session_manager is None:
+            return
+        try:
+            mgr = session_manager.get_session_manager()
+            if not mgr.is_caching_enabled():
+                return
+            mgr.state.tabs = []
+            for idx in range(self.tab_widget.count()):
+                w = self.tab_widget.widget(idx)
+                fp = getattr(w, "file_path", None)
+                if not fp:
+                    continue
+                tab_type = "spreadsheet" if isinstance(w, QtSpreadsheetTab) else "document"
+                mgr.add_tab(
+                    session_manager.TabState(
+                        file_path=fp,
+                        is_modified=self._tab_is_modified(w),
+                        tab_type=tab_type,
+                    )
+                )
+            mgr.set_active_tab(max(0, self.tab_widget.currentIndex()))
+            mgr.save_session()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ Help Dialogs
+
+    def _show_shortcuts_dialog(self) -> None:
+        QMessageBox.information(
+            self,
+            "Keyboard Shortcuts",
+            "Ctrl+N: New Word Document\n"
+            "Ctrl+Shift+N: New Spreadsheet\n"
+            "Ctrl+O: Open File\n"
+            "Ctrl+S: Save\n"
+            "Ctrl+Shift+S: Save As\n"
+            "Ctrl+W: Close Tab\n"
+            "Ctrl+F: Find & Replace\n"
+            "Ctrl+K: Insert Hyperlink\n"
+            "Ctrl+B / I / U: Bold / Italic / Underline\n"
+            "Ctrl+Z / Y: Undo / Redo",
+        )
+
+    def _show_about_dialog(self) -> None:
+        QMessageBox.about(
+            self,
+            "About MarkItDown Word & Spreadsheet Processor",
+            "PySide6 + TipTap WYSIWYG Word Processor & Formula Spreadsheet Shell.\n"
+            "Supports .docx (with comments & Track Changes), .md, .xlsx/.csv/.tsv/.mdsheet, "
+            "PDF/HTML export, AI Assistant, and Reverb-TTS voice dictation.",
+        )
+
+    # ------------------------------------------------------------------ Drag & Drop / Close
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            opened_any = False
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    path = url.toLocalFile()
+                    if path and os.path.isfile(path):
+                        self.open_file(path)
+                        opened_any = True
+            if opened_any:
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if not self._headless:
+            for idx in range(self.tab_widget.count()):
+                w = self.tab_widget.widget(idx)
+                if w is not None and self._tab_is_modified(w):
+                    name = self._tab_display_name(w)
+                    ans = QMessageBox.question(
+                        self,
+                        "Unsaved Changes",
+                        f"'{name}' has unsaved changes. Save before exiting?",
+                        QMessageBox.StandardButton.Save
+                        | QMessageBox.StandardButton.Discard
+                        | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Save,
+                    )
+                    if ans == QMessageBox.StandardButton.Cancel:
+                        event.ignore()
+                        return
+                    if ans == QMessageBox.StandardButton.Save:
+                        self.tab_widget.setCurrentIndex(idx)
+                        if not self.save_file():
+                            event.ignore()
+                            return
+
+        self._save_session_tabs()
+
+        if self.tts_manager is not None:
+            try:
+                self.tts_manager.remove_status_listener(self._on_tts_status_threadsafe)
+                self.tts_manager.stop()
+            except Exception:
+                pass
+
+        try:
+            self.ai_dock.cleanup()
+        except Exception:
+            pass
+
+        for tab in self._iter_word_tabs():
+            tab._mark_closed()
+
+        super().closeEvent(event)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Application entrypoint; registers ``app://`` scheme before QApplication creation."""
+    register_app_scheme()
+
+    args = list(sys.argv if argv is None else argv)
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(args)
+    app.setApplicationName("MarkItDown Word & Spreadsheet Processor")
+
+    window = NoteProcessorWindow()
+
+    cli_files = [a for a in args[1:] if a and not a.startswith("-") and os.path.isfile(a)]
+    if cli_files:
+        for fp in cli_files:
+            window.open_file(fp)
+    else:
+        restored = window.restore_session_tabs()
+        if restored == 0:
+            window.new_document_tab()
+
+    window.show()
+    return int(app.exec())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
