@@ -188,7 +188,7 @@ class DictationPropertiesQtDialog(QDialog):
             root.addWidget(warn)
 
         self._tabs = QTabWidget(self)
-        self._tabs.addTab(self._build_general_tab(), "Dictation & Voice")
+        self._tabs.addTab(self._build_general_tab(), "Dictation && Voice")
         self._tabs.addTab(self._build_cloning_tab(), "Voice Cloning (.npz)")
         root.addWidget(self._tabs, 1)
 
@@ -208,7 +208,7 @@ class DictationPropertiesQtDialog(QDialog):
         self._cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(self._cancel_btn)
 
-        self._save_btn = QPushButton("Save & Apply", self)
+        self._save_btn = QPushButton("Save && Apply", self)
         self._save_btn.setObjectName("PrimaryButton")
         self._save_btn.setDefault(True)
         self._save_btn.clicked.connect(self._save_and_close)
@@ -386,7 +386,7 @@ class DictationPropertiesQtDialog(QDialog):
         self._clone_transcript.setFixedHeight(74)
         t_form.addRow("Transcript:", self._clone_transcript)
 
-        self._train_btn = QPushButton("Encode & Save .npz Voice", grp_train)
+        self._train_btn = QPushButton("Encode && Save .npz Voice", grp_train)
         self._train_btn.clicked.connect(self._train_custom_voice)
         t_form.addRow("", self._train_btn)
 

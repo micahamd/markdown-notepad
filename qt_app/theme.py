@@ -336,12 +336,23 @@ QTabBar::tab:selected {{
     font-weight: 600;
 }}
 
+QTabBar::close-button {{
+    margin: 2px;
+}}
+
+QLabel#RibbonGroupCaption {{
+    font-size: 7.5pt;
+    color: {muted_fg};
+    background: transparent;
+}}
+
 QToolButton {{
     background-color: transparent;
     color: {fg};
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 4px 7px;
+    padding: 3px 6px;
+    min-height: 20px;
     spacing: 4px;
 }}
 
@@ -367,7 +378,22 @@ QToolButton:disabled {{
 
 QToolButton::menu-indicator {{
     image: none;
-    width: 8px;
+    width: 0px;
+}}
+
+QToolButton[popupMode="1"] {{
+    padding-right: 16px;
+}}
+
+QToolButton::menu-button {{
+    width: 14px;
+    border-left: 1px solid {border};
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+}}
+
+QToolButton::menu-button:hover {{
+    background-color: {hover_bg};
 }}
 
 QPushButton {{
@@ -440,7 +466,7 @@ QComboBox {{
     color: {fg};
     border: 1px solid {border};
     border-radius: 4px;
-    padding: 3px 8px;
+    padding: 2px 6px;
     min-height: 22px;
 }}
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
@@ -145,18 +145,18 @@ class _RibbonGroup(QWidget):
         outer.setSpacing(4)
 
         col = QVBoxLayout()
-        col.setContentsMargins(4, 2, 4, 1)
-        col.setSpacing(2)
+        col.setContentsMargins(6, 3, 6, 3)
+        col.setSpacing(4)
 
         self.body = QWidget(self)
         self.body_layout = QVBoxLayout(self.body)
         self.body_layout.setContentsMargins(0, 0, 0, 0)
-        self.body_layout.setSpacing(3)
+        self.body_layout.setSpacing(4)
         col.addWidget(self.body, 1)
 
         caption = QLabel(title, self)
+        caption.setObjectName("RibbonGroupCaption")
         caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        caption.setStyleSheet("font-size: 7.5pt; opacity: 0.72;")
         col.addWidget(caption)
 
         outer.addLayout(col)
@@ -181,7 +181,7 @@ class WordRibbon(QWidget):
         self._collapsed = False
         self._current_font_color = "#dc2626"
         self._current_highlight_color = "#fef08a"
-        self._expanded_tab_height = 104
+        self._expanded_tab_height = 136
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -233,10 +233,9 @@ class WordRibbon(QWidget):
         btn.setCheckable(checkable)
         btn.setAutoRaise(False)
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setMinimumHeight(24)
         if tooltip:
             btn.setToolTip(f"{tooltip} ({shortcut})" if shortcut else tooltip)
-        if shortcut:
-            btn.setShortcut(QKeySequence(shortcut))
         if min_width > 0:
             btn.setMinimumWidth(min_width)
         font = btn.font()
@@ -346,7 +345,8 @@ class WordRibbon(QWidget):
         self._font_family_cb.setEditable(True)
         self._font_family_cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._font_family_cb.addItems(_COMMON_WORD_FONTS)
-        self._font_family_cb.setMinimumWidth(138)
+        self._font_family_cb.setFixedHeight(26)
+        self._font_family_cb.setMinimumWidth(134)
         self._font_family_cb.setToolTip("Font Family")
         self._font_family_cb.textActivated.connect(
             lambda fam: self.commandTriggered.emit("setFontFamily", {"fontFamily": fam.strip()})
@@ -358,42 +358,53 @@ class WordRibbon(QWidget):
         self._font_size_cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._font_size_cb.addItems(_FONT_SIZES)
         self._font_size_cb.setCurrentText("11")
-        self._font_size_cb.setFixedWidth(56)
+        self._font_size_cb.setFixedHeight(26)
+        self._font_size_cb.setFixedWidth(58)
         self._font_size_cb.setToolTip("Font Size (pt)")
         self._font_size_cb.textActivated.connect(self._on_font_size_selected)
         font_top.addWidget(self._font_size_cb)
         grp_font.body_layout.addLayout(font_top)
 
         font_bot = QHBoxLayout()
-        font_bot.setSpacing(2)
+        font_bot.setSpacing(4)
 
-        self._bold_btn = self._make_btn("B", "Bold", checkable=True, bold=True, shortcut="Ctrl+B", min_width=26)
+        self._bold_btn = self._make_btn("B", "Bold", checkable=True, bold=True, shortcut="Ctrl+B")
         self._bold_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleBold", None))
         font_bot.addWidget(self._bold_btn)
 
-        self._italic_btn = self._make_btn("I", "Italic", checkable=True, italic=True, shortcut="Ctrl+I", min_width=26)
+        self._italic_btn = self._make_btn("I", "Italic", checkable=True, italic=True, shortcut="Ctrl+I")
         self._italic_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleItalic", None))
         font_bot.addWidget(self._italic_btn)
 
         self._underline_btn = self._make_btn(
-            "U", "Underline", checkable=True, underline=True, shortcut="Ctrl+U", min_width=26
+            "U", "Underline", checkable=True, underline=True, shortcut="Ctrl+U"
         )
         self._underline_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleUnderline", None))
         font_bot.addWidget(self._underline_btn)
 
-        self._strike_btn = self._make_btn("S", "Strikethrough", checkable=True, strike=True, min_width=26)
+        self._strike_btn = self._make_btn("S", "Strikethrough", checkable=True, strike=True)
         self._strike_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleStrike", None))
         font_bot.addWidget(self._strike_btn)
 
-        self._sub_btn = self._make_btn("x₂", "Subscript", checkable=True, min_width=26)
+        self._sub_btn = self._make_btn("x₂", "Subscript", checkable=True)
         self._sub_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleSubscript", None))
         font_bot.addWidget(self._sub_btn)
 
-        self._sup_btn = self._make_btn("x²", "Superscript", checkable=True, min_width=26)
+        self._sup_btn = self._make_btn("x²", "Superscript", checkable=True)
         self._sup_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleSuperscript", None))
         font_bot.addWidget(self._sup_btn)
 
-        self._color_btn = self._make_btn("A ▾", "Font Color")
+        for fmt_btn in (
+            self._bold_btn,
+            self._italic_btn,
+            self._underline_btn,
+            self._strike_btn,
+            self._sub_btn,
+            self._sup_btn,
+        ):
+            fmt_btn.setFixedSize(28, 24)
+
+        self._color_btn = self._make_btn("A", "Font Color", min_width=40)
         self._color_btn.setIcon(_color_swatch_icon(self._current_font_color))
         self._color_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._color_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -404,7 +415,7 @@ class WordRibbon(QWidget):
         self._color_btn.setMenu(color_menu)
         font_bot.addWidget(self._color_btn)
 
-        self._highlight_btn = self._make_btn("Highlight ▾", "Text Highlight Color")
+        self._highlight_btn = self._make_btn("Highlight", "Text Highlight Color", min_width=76)
         self._highlight_btn.setIcon(_color_swatch_icon(self._current_highlight_color))
         self._highlight_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._highlight_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -428,7 +439,7 @@ class WordRibbon(QWidget):
         # Group 3: Paragraph & Lists
         grp_para = _RibbonGroup("Paragraph", page)
         para_top = QHBoxLayout()
-        para_top.setSpacing(3)
+        para_top.setSpacing(4)
 
         self._bullet_btn = self._make_btn("• List", "Bulleted List", checkable=True)
         self._bullet_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleBulletList", None))
@@ -445,21 +456,22 @@ class WordRibbon(QWidget):
         self._line_spacing_cb = QComboBox(page)
         self._line_spacing_cb.addItems(_LINE_SPACINGS)
         self._line_spacing_cb.setCurrentText("1.15")
-        self._line_spacing_cb.setFixedWidth(62)
+        self._line_spacing_cb.setFixedHeight(26)
+        self._line_spacing_cb.setFixedWidth(64)
         self._line_spacing_cb.setToolTip("Line Spacing")
         self._line_spacing_cb.textActivated.connect(self._on_line_spacing_selected)
         para_top.addWidget(self._line_spacing_cb)
         grp_para.body_layout.addLayout(para_top)
 
         para_bot = QHBoxLayout()
-        para_bot.setSpacing(2)
+        para_bot.setSpacing(4)
         self._align_group = QButtonGroup(self)
         self._align_group.setExclusive(True)
         self._align_buttons: Dict[str, QToolButton] = {}
         for key, label, tip in (
-            ("left", "Align L", "Align Left"),
+            ("left", "Left", "Align Left"),
             ("center", "Center", "Center"),
-            ("right", "Align R", "Align Right"),
+            ("right", "Right", "Align Right"),
             ("justify", "Justify", "Justify"),
         ):
             abtn = self._make_btn(label, tip, checkable=True)
@@ -476,13 +488,14 @@ class WordRibbon(QWidget):
         grp_styles = _RibbonGroup("Styles", page, show_divider=False)
         self._style_cb = QComboBox(page)
         self._style_cb.addItems(["Normal", "Heading 1", "Heading 2", "Heading 3", "Heading 4"])
-        self._style_cb.setMinimumWidth(120)
+        self._style_cb.setFixedHeight(26)
+        self._style_cb.setMinimumWidth(124)
         self._style_cb.setToolTip("Paragraph / Heading Style")
         self._style_cb.textActivated.connect(self._on_style_selected)
         grp_styles.body_layout.addWidget(self._style_cb)
 
         quick_styles = QHBoxLayout()
-        quick_styles.setSpacing(3)
+        quick_styles.setSpacing(4)
         for lvl in (1, 2, 3):
             hb = self._make_btn(f"H{lvl}", f"Toggle Heading {lvl}")
             hb.clicked.connect(lambda _chk=False, lv=lvl: self.commandTriggered.emit("setHeading", {"level": lv}))
@@ -574,7 +587,7 @@ class WordRibbon(QWidget):
         btn_link.clicked.connect(lambda: self.actionTriggered.emit("insert_link", None))
         extra_row.addWidget(btn_link)
 
-        btn_math = self._make_btn("∑ Equation ▾", "Insert KaTeX Math Equation")
+        btn_math = self._make_btn("∑ Equation", "Insert KaTeX Math Equation")
         btn_math.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         btn_math.clicked.connect(lambda: self.actionTriggered.emit("insert_math", {"block": False}))
         math_menu = QMenu(btn_math)
@@ -605,6 +618,7 @@ class WordRibbon(QWidget):
         row.addWidget(QLabel("Size:", page))
         self._page_size_cb = QComboBox(page)
         self._page_size_cb.addItems(["Letter", "A4", "Legal", "Executive"])
+        self._page_size_cb.setFixedHeight(26)
         self._page_size_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_size_changed", val)
         )
@@ -613,6 +627,7 @@ class WordRibbon(QWidget):
         row.addWidget(QLabel("Orientation:", page))
         self._orientation_cb = QComboBox(page)
         self._orientation_cb.addItems(["Portrait", "Landscape"])
+        self._orientation_cb.setFixedHeight(26)
         self._orientation_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_orientation_changed", val.lower())
         )
@@ -621,6 +636,7 @@ class WordRibbon(QWidget):
         row.addWidget(QLabel("Margins:", page))
         self._margin_cb = QComboBox(page)
         self._margin_cb.addItems(["Normal", "Narrow", "Wide"])
+        self._margin_cb.setFixedHeight(26)
         self._margin_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_margin_changed", val)
         )
@@ -630,7 +646,7 @@ class WordRibbon(QWidget):
         lay.addWidget(grp_setup)
 
         grp_hf = _RibbonGroup("Header & Footer", page, show_divider=False)
-        btn_hf = self._make_btn("Header / Footer & Page Numbers...", "Configure Page Header, Footer, and Page Numbers")
+        btn_hf = self._make_btn("Header / Footer && Page Numbers...", "Configure Page Header, Footer, and Page Numbers")
         btn_hf.clicked.connect(lambda: self.actionTriggered.emit("header_footer_dialog", None))
         grp_hf.body_layout.addWidget(btn_hf)
         lay.addWidget(grp_hf)
@@ -681,7 +697,7 @@ class WordRibbon(QWidget):
         comm_row.addWidget(btn_new_c)
 
         self._comments_dock_btn = self._make_btn(
-            "Show Comments & Changes", "Toggle Comments & Track Changes Sidebar", checkable=True
+            "Show Comments && Changes", "Toggle Comments & Track Changes Sidebar", checkable=True
         )
         self._comments_dock_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_comments_dock", bool(checked))
@@ -738,6 +754,7 @@ class WordRibbon(QWidget):
         self._zoom_cb = QComboBox(page)
         self._zoom_cb.addItems(_ZOOM_LEVELS)
         self._zoom_cb.setCurrentText("100%")
+        self._zoom_cb.setFixedHeight(26)
         self._zoom_cb.setFixedWidth(74)
         self._zoom_cb.setToolTip("Page Zoom")
         self._zoom_cb.textActivated.connect(self._on_zoom_selected)
@@ -751,7 +768,7 @@ class WordRibbon(QWidget):
         lay.addWidget(grp_zoom)
 
         grp_find = _RibbonGroup("Search", page, show_divider=False)
-        btn_find = self._make_btn("🔍 Find & Replace", "Find & Replace (Ctrl+F)")
+        btn_find = self._make_btn("🔍 Find && Replace", "Find & Replace (Ctrl+F)")
         btn_find.clicked.connect(lambda: self.actionTriggered.emit("find_replace", None))
         grp_find.body_layout.addWidget(btn_find)
         lay.addWidget(grp_find)
@@ -816,7 +833,7 @@ class WordRibbon(QWidget):
         lay.addWidget(grp_tts)
 
         lay.addStretch(1)
-        self.tabs.addTab(page, "AI & Dictation")
+        self.tabs.addTab(page, "AI && Dictation")
 
     # ------------------------------------------------------------------ Internal Slots
 

@@ -99,7 +99,7 @@ class NavigatorDock(QDockWidget):
         )
         for row_idx, (label_txt, val_lbl) in enumerate(metrics):
             key_lbl = QLabel(label_txt, summary)
-            key_lbl.setStyleSheet("opacity: 0.78;")
+            key_lbl.setStyleSheet("font-weight: 600;")
             val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             grid.addWidget(key_lbl, row_idx, 0)
             grid.addWidget(val_lbl, row_idx, 1)

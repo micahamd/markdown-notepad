@@ -680,7 +680,9 @@ def _extract_run_marks(r_el: etree._Element) -> List[dict]:
     if font_name and not is_code:
         text_style_attrs['fontFamily'] = font_name.strip()
 
-    sz_el = rpr.find(_wtag('sz')) or rpr.find(_wtag('szCs'))
+    sz_el = rpr.find(_wtag('sz'))
+    if sz_el is None:
+        sz_el = rpr.find(_wtag('szCs'))
     if sz_el is not None:
         half_pts = _safe_int(sz_el.get(_wtag('val')))
         if half_pts and half_pts > 0 and not (is_code and half_pts == 18):

@@ -263,6 +263,9 @@ class WordDocumentTab(QWidget):
         self._active_loops: List[QEventLoop] = []
         self._pending_payload: Optional[dict] = None
         self._pending_theme: Optional[dict] = None
+        self._cached_char_count: int = 0
+        self._theme_dirty_for_web: bool = False
+        self._in_sync_js: bool = False
         self._comments: List[dict] = []
         self._track_changes: List[dict] = []
         self._page_setup: dict = copy.deepcopy(DEFAULT_PAGE_SETUP)
@@ -402,7 +405,7 @@ class WordDocumentTab(QWidget):
         self.bridge.contentChanged.connect(self._on_bridge_content_changed)
         self.bridge.selectionStateChanged.connect(self.selectionStateChanged)
         self.bridge.outlineUpdated.connect(self.outlineUpdated)
-        self.bridge.statsUpdated.connect(self.statsUpdated)
+        self.bridge.statsUpdated.connect(self._on_bridge_stats)
         self.bridge.trackChangesUpdated.connect(self._on_bridge_track_changes)
         self.bridge.commentClicked.connect(self.commentClicked)
 
@@ -452,6 +455,14 @@ class WordDocumentTab(QWidget):
             self.is_modified = True
             self.modifiedChanged.emit(True)
 
+    def _on_bridge_stats(self, stats: dict) -> None:
+        if isinstance(stats, dict) and "chars" in stats:
+            try:
+                self._cached_char_count = max(0, int(stats.get("chars") or 0))
+            except (TypeError, ValueError):
+                self._cached_char_count = 0
+        self.statsUpdated.emit(stats if isinstance(stats, dict) else {})
+
     def _on_bridge_track_changes(self, changes: list) -> None:
         self._track_changes = copy.deepcopy(list(changes or []))
         self.trackChangesUpdated.emit(list(self._track_changes))
@@ -473,7 +484,11 @@ class WordDocumentTab(QWidget):
             self._page.runJavaScript(script)
 
     def _run_js_sync(self, script: str, timeout_ms: int = 3000) -> Any:
-        if self._is_closed or getattr(self, "_page", None) is None:
+        if (
+            self._is_closed
+            or getattr(self, "_page", None) is None
+            or self._in_sync_js
+        ):
             return None
 
         result_box: Dict[str, Any] = {"done": False, "value": None}
@@ -493,18 +508,18 @@ class WordDocumentTab(QWidget):
 
         timer.timeout.connect(_on_timeout)
         self._active_loops.append(loop)
+        self._in_sync_js = True
         try:
             timer.start(max(50, int(timeout_ms)))
             self._page.runJavaScript(script, _on_result)
             if not result_box["done"] and not self._is_closed:
                 loop.exec()
         finally:
+            self._in_sync_js = False
             timer.stop()
             if loop in self._active_loops:
                 self._active_loops.remove(loop)
 
-        if not self._is_closed:
-            QCoreApplication.processEvents()
         return result_box["value"]
 
     @staticmethod
@@ -644,6 +659,26 @@ class WordDocumentTab(QWidget):
     # Public Document & Editor API (matching window.editorAPI)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _count_ast_chars(node: Any) -> int:
+        if not isinstance(node, dict):
+            return 0
+        total = 0
+        stack: List[Any] = [node]
+        while stack:
+            cur = stack.pop()
+            if not isinstance(cur, dict):
+                continue
+            if cur.get("type") == "text":
+                total += len(str(cur.get("text") or ""))
+            children = cur.get("content")
+            if isinstance(children, list):
+                stack.extend(children)
+        return total
+
+    def get_cached_char_count(self) -> int:
+        return self._cached_char_count
+
     def load_payload(self, payload: dict) -> None:
         data = copy.deepcopy(dict(payload or {}))
         self._comments = copy.deepcopy(list(data.get("comments") or []))
@@ -651,6 +686,7 @@ class WordDocumentTab(QWidget):
             **copy.deepcopy(DEFAULT_PAGE_SETUP),
             **dict(data.get("page_setup") or {}),
         }
+        self._cached_char_count = self._count_ast_chars(data.get("doc"))
 
         if not self.is_ready:
             self._pending_payload = data
@@ -755,10 +791,31 @@ class WordDocumentTab(QWidget):
 
     def set_theme(self, theme_dict: dict) -> None:
         self._pending_theme = dict(theme_dict or {})
-        if self.is_ready:
-            self._run_js(
-                f"window.editorAPI && window.editorAPI.setTheme({json.dumps(self._pending_theme)});"
-            )
+        if not self.is_ready or not self.isVisible():
+            self._theme_dirty_for_web = True
+            return
+        self._theme_dirty_for_web = False
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.setTheme({json.dumps(self._pending_theme)});"
+        )
+
+    def flush_pending_theme(self) -> None:
+        if (
+            not self._is_closed
+            and self._theme_dirty_for_web
+            and self.is_ready
+            and self._pending_theme is not None
+        ):
+            self._theme_dirty_for_web = False
+
+            def _push() -> None:
+                if self._is_closed or not self.is_ready or self._pending_theme is None:
+                    return
+                self._run_js(
+                    f"window.editorAPI && window.editorAPI.setTheme({json.dumps(self._pending_theme)});"
+                )
+
+            QTimer.singleShot(20, _push)
 
     def set_page_setup(self, setup: dict) -> None:
         merged = {**self._page_setup, **dict(setup or {})}

@@ -17,7 +17,7 @@ _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWidgets import (
@@ -305,6 +305,7 @@ class NoteProcessorWindow(QMainWindow):
         self._tab_outlines: Dict[int, list] = {}
         self._tab_stats: Dict[int, dict] = {}
         self._import_workers: List[_DocumentImportWorker] = []
+        self._theme_apply_pending: bool = False
 
         self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
         self.resize(1360, 880)
@@ -334,7 +335,7 @@ class NoteProcessorWindow(QMainWindow):
         self._build_menu_bar()
         self._build_status_bar()
         self._wire_signals()
-        self._apply_theme_to_window()
+        self._apply_theme_to_window(immediate=True)
 
     # ------------------------------------------------------------------ UI Setup
 
@@ -370,6 +371,8 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.hide()
 
         self.ai_dock.set_document_context_provider(self._provide_ai_context)
+        if hasattr(self.ai_dock, "set_document_size_provider"):
+            self.ai_dock.set_document_size_provider(self._provide_ai_context_size)
         self.ribbon.syncDockToggles(
             navigator=False,
             comments=False,
@@ -835,6 +838,8 @@ class NoteProcessorWindow(QMainWindow):
 
         tab = QtSpreadsheetTab(self)
         tab.tab_title = title  # type: ignore[attr-defined]
+        if hasattr(tab, "apply_theme"):
+            tab.apply_theme(is_dark_theme(self.settings))
         self._wire_sheet_tab(tab)
 
         idx = self.tab_widget.addTab(tab, title)
@@ -899,6 +904,8 @@ class NoteProcessorWindow(QMainWindow):
     def _open_spreadsheet_file(self, filepath: str) -> Optional[QtSpreadsheetTab]:
         tab = QtSpreadsheetTab(self)
         tab.tab_title = os.path.basename(filepath)  # type: ignore[attr-defined]
+        if hasattr(tab, "apply_theme"):
+            tab.apply_theme(is_dark_theme(self.settings))
         if not tab.load_file(filepath):
             tab.deleteLater()
             return None
@@ -1306,6 +1313,7 @@ class NoteProcessorWindow(QMainWindow):
         self._update_format_badge(tab)
 
         if isinstance(tab, WordDocumentTab):
+            tab.flush_pending_theme()
             self.ribbon.syncPageSetup(tab._page_setup)
             self.ribbon.syncZoom(tab._zoom_pct)
             self._sync_status_zoom_widgets(tab._zoom_pct)
@@ -1328,6 +1336,8 @@ class NoteProcessorWindow(QMainWindow):
             doc_key = tab.file_path or tab.source_file_path or f"untitled:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=False)
         elif isinstance(tab, QtSpreadsheetTab):
+            if hasattr(tab, "apply_theme"):
+                tab.apply_theme(is_dark_theme(self.settings))
             self.stats_label.setText("Spreadsheet Ready")
             self._update_tc_badge(False, 0)
             self.navigator_dock.update_outline([])
@@ -1787,6 +1797,19 @@ class NoteProcessorWindow(QMainWindow):
 
         return (None, "", "", False)
 
+    def _provide_ai_context_size(self) -> Tuple[Optional[str], int, bool]:
+        doc = self._current_word_tab()
+        if doc is not None:
+            doc_key = doc.file_path or doc.source_file_path or f"untitled:{id(doc)}"
+            return (doc_key, doc.get_cached_char_count(), False)
+
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            doc_key = sheet.file_path or f"sheet:{id(sheet)}"
+            return (doc_key, len(sheet.get_ai_context()), True)
+
+        return (None, 0, False)
+
     def _trigger_ai_rewrite_prompt(self, doc: WordDocumentTab) -> None:
         self.ai_dock.show()
         self.ai_dock.raise_()
@@ -1956,13 +1979,46 @@ class NoteProcessorWindow(QMainWindow):
         self._persist_settings()
         self._apply_theme_to_window()
 
-    def _apply_theme_to_window(self) -> None:
-        self.setStyleSheet(build_qt_stylesheet(self.settings))
+    def _apply_theme_to_window(self, immediate: bool = False) -> None:
+        if immediate:
+            self._do_apply_theme_to_window()
+            return
+        if self._theme_apply_pending:
+            return
+        self._theme_apply_pending = True
+        QTimer.singleShot(0, self._do_apply_theme_to_window)
+
+    def _do_apply_theme_to_window(self) -> None:
+        self._theme_apply_pending = False
+        qss = build_qt_stylesheet(self.settings)
+        app = QApplication.instance()
+        if app is not None and hasattr(app, "setStyleSheet"):
+            app.setStyleSheet(qss)
+            if self.styleSheet():
+                self.setStyleSheet("")
+        else:
+            self.setStyleSheet(qss)
+
         dark = is_dark_theme(self.settings)
         self.ribbon.syncTheme(dark)
+        if hasattr(self.ai_dock, "apply_theme"):
+            self.ai_dock.apply_theme(dark)
+        if hasattr(self.comments_dock, "apply_theme"):
+            self.comments_dock.apply_theme(dark)
+
+        for idx in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(idx)
+            if isinstance(w, QtSpreadsheetTab) and hasattr(w, "apply_theme"):
+                w.apply_theme(dark)
+
         web_theme = build_web_theme_payload(self.settings)
         for tab in self._iter_word_tabs():
-            tab.set_theme(web_theme)
+            tab._pending_theme = dict(web_theme)
+            tab._theme_dirty_for_web = True
+
+        cur_doc = self._current_word_tab()
+        if cur_doc is not None and cur_doc.is_ready:
+            QTimer.singleShot(30, cur_doc.flush_pending_theme)
 
     def _set_zoom(self, pct: int) -> None:
         clamped = max(50, min(200, int(pct)))

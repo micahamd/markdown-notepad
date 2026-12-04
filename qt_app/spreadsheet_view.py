@@ -666,6 +666,8 @@ class QtSpreadsheetTab(QWidget):
         self.file_path: Optional[str] = None
         self.meta: Dict[str, Any] = {}
         self._modified: bool = False
+        self._is_dark: bool = False
+        self._separators: List[QLabel] = []
 
         self.model = FormulaTableModel(rows=200, cols=26, parent=self)
         self.model.sheetModified.connect(self._on_model_modified)
@@ -766,15 +768,10 @@ class QtSpreadsheetTab(QWidget):
         self.cell_ref_label = QLabel("A1", self)
         self.cell_ref_label.setMinimumWidth(54)
         self.cell_ref_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cell_ref_label.setStyleSheet(
-            "QLabel { border: 1px solid #cbd5e1; border-radius: 3px; padding: 2px 6px; "
-            "font-weight: bold; background: #f8fafc; }"
-        )
         fx_row.addWidget(self.cell_ref_label)
 
-        fx_badge = QLabel("fx", self)
-        fx_badge.setStyleSheet("color: #64748b; font-style: italic; font-weight: bold;")
-        fx_row.addWidget(fx_badge)
+        self._fx_badge = QLabel("fx", self)
+        fx_row.addWidget(self._fx_badge)
 
         self.formula_edit = QLineEdit(self)
         self.formula_edit.setPlaceholderText("Enter value or formula (e.g. =SUM(A1:A10))")
@@ -806,6 +803,7 @@ class QtSpreadsheetTab(QWidget):
         self.table_view.pasteRequested.connect(self._paste_clipboard)
 
         root.addWidget(self.table_view, 1)
+        self.apply_theme(self._is_dark)
 
     def _tb_btn(
         self,
@@ -825,10 +823,30 @@ class QtSpreadsheetTab(QWidget):
             btn.setFont(f)
         return btn
 
-    @staticmethod
-    def _add_vsep(layout: QHBoxLayout) -> None:
-        sep = QLabel("|")
+    def apply_theme(self, dark: bool) -> None:
+        """Apply light or dark theme styling to spreadsheet formula bar and separators."""
+        self._is_dark = bool(dark)
+        if self._is_dark:
+            self.cell_ref_label.setStyleSheet(
+                "QLabel { border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; "
+                "font-weight: bold; background: #1e293b; color: #e2e8f0; }"
+            )
+            self._fx_badge.setStyleSheet("color: #94a3b8; font-style: italic; font-weight: bold;")
+            sep_style = "color: #475569; padding: 0px 2px;"
+        else:
+            self.cell_ref_label.setStyleSheet(
+                "QLabel { border: 1px solid #cbd5e1; border-radius: 3px; padding: 2px 6px; "
+                "font-weight: bold; background: #f8fafc; color: #0f172a; }"
+            )
+            self._fx_badge.setStyleSheet("color: #64748b; font-style: italic; font-weight: bold;")
+            sep_style = "color: #cbd5e1; padding: 0px 2px;"
+        for sep in self._separators:
+            sep.setStyleSheet(sep_style)
+
+    def _add_vsep(self, layout: QHBoxLayout) -> None:
+        sep = QLabel("|", self)
         sep.setStyleSheet("color: #cbd5e1; padding: 0px 2px;")
+        self._separators.append(sep)
         layout.addWidget(sep)
 
     def _setup_shortcuts(self) -> None:

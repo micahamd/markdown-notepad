@@ -15,7 +15,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
-from PySide6.QtCore import Qt, QSize, QThread, Signal, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QSize, QThread, Signal, QTimer
 from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -622,6 +623,119 @@ class _ForkPromptDialog(QDialog):
 
 
 # =============================================================================
+# Flow Layout & Viewport Width Helper
+# =============================================================================
+
+
+class _FlowLayout(QLayout):
+    """Standard Qt flow layout wrapping child widgets onto new rows cleanly."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        margin: int = 0,
+        h_spacing: int = 4,
+        v_spacing: int = 4,
+    ):
+        super().__init__(parent)
+        self.setContentsMargins(margin, margin, margin, margin)
+        self._h_spacing = int(h_spacing)
+        self._v_spacing = int(v_spacing)
+        self._item_list: List[Any] = []
+
+    def __del__(self) -> None:
+        while self._item_list:
+            self.takeAt(0)
+
+    def addItem(self, item) -> None:
+        self._item_list.append(item)
+
+    def count(self) -> int:
+        return len(self._item_list)
+
+    def itemAt(self, index: int):
+        if 0 <= index < len(self._item_list):
+            return self._item_list[index]
+        return None
+
+    def takeAt(self, index: int):
+        if 0 <= index < len(self._item_list):
+            return self._item_list.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._item_list:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        left, top, right, bottom = self.getContentsMargins()
+        effective = rect.adjusted(+left, +top, -right, -bottom)
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+
+        for item in self._item_list:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_spacing
+            if next_x - self._h_spacing > effective.right() and line_height > 0:
+                x = effective.x()
+                y = y + line_height + self._v_spacing
+                next_x = x + hint.width() + self._h_spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+
+        return y + line_height - rect.y() + bottom
+
+
+class _ViewportWidthFilter(QObject):
+    """Keep the scroll-area feed width constrained to the viewport width."""
+
+    def __init__(
+        self,
+        feed_widget: QWidget,
+        viewport: QWidget,
+        parent: Optional[QObject] = None,
+    ):
+        super().__init__(parent)
+        self._feed = feed_widget
+        self._vp = viewport
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self._vp and event.type() == QEvent.Type.Resize:
+            self._feed.setMaximumWidth(max(120, self._vp.width() - 4))
+        return super().eventFilter(obj, event)
+
+
+# =============================================================================
 # Message Card & Auto-Grow Input
 # =============================================================================
 
@@ -645,6 +759,7 @@ class _MessageCard(QFrame):
         active_branch_id: str = "b_main",
         is_spreadsheet: bool = False,
         streaming: bool = False,
+        dark: bool = False,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -653,25 +768,49 @@ class _MessageCard(QFrame):
         self._raw_content = message.content or ""
         self._role = message.role
         self._streaming = streaming
+        self._dark = bool(dark)
 
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-        if self._role == "user":
-            bg = "#eef4ff"
-            border = "#c7d8f8"
-            role_label = "You"
-            role_color = "#1d4ed8"
-        elif self._role == "assistant":
-            bg = "#f8fafc"
-            border = "#cbd5e1"
-            role_label = "AI Assistant"
-            role_color = "#0f766e"
+        if self._dark:
+            if self._role == "user":
+                bg = "#1e293b"
+                border = "#334155"
+                role_label = "You"
+                role_color = "#93c5fd"
+            elif self._role == "assistant":
+                bg = "#0f172a"
+                border = "#334155"
+                role_label = "AI Assistant"
+                role_color = "#34d399"
+            else:
+                bg = "#451a03"
+                border = "#b45309"
+                role_label = "System"
+                role_color = "#fcd34d"
+            meta_color = "#94a3b8"
+            branch_color = "#cbd5e1"
+            body_color = "#e2e8f0"
         else:
-            bg = "#fef3c7"
-            border = "#f59e0b"
-            role_label = "System"
-            role_color = "#92400e"
+            if self._role == "user":
+                bg = "#eef4ff"
+                border = "#c7d8f8"
+                role_label = "You"
+                role_color = "#1d4ed8"
+            elif self._role == "assistant":
+                bg = "#f8fafc"
+                border = "#cbd5e1"
+                role_label = "AI Assistant"
+                role_color = "#0f766e"
+            else:
+                bg = "#fef3c7"
+                border = "#f59e0b"
+                role_label = "System"
+                role_color = "#92400e"
+            meta_color = "#64748b"
+            branch_color = "#334155"
+            body_color = "#0f172a"
 
         self.setStyleSheet(
             f"_MessageCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 6px; }}"
@@ -691,12 +830,12 @@ class _MessageCard(QFrame):
         ts = _format_timestamp(message.timestamp)
         if ts:
             ts_lbl = QLabel(ts, self)
-            ts_lbl.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
+            ts_lbl.setStyleSheet(f"color: {meta_color}; font-size: 11px; border: none; background: transparent;")
             hdr.addWidget(ts_lbl)
 
         if message.images:
             img_lbl = QLabel(f"[{len(message.images)} img]", self)
-            img_lbl.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
+            img_lbl.setStyleSheet(f"color: {meta_color}; font-size: 11px; border: none; background: transparent;")
             hdr.addWidget(img_lbl)
 
         hdr.addStretch(1)
@@ -713,7 +852,7 @@ class _MessageCard(QFrame):
             hdr.addWidget(prev_btn)
 
             branch_lbl = QLabel(f"Branch {pos} / {total}", self)
-            branch_lbl.setStyleSheet("color: #334155; font-size: 11px; border: none; background: transparent;")
+            branch_lbl.setStyleSheet(f"color: {branch_color}; font-size: 11px; border: none; background: transparent;")
             hdr.addWidget(branch_lbl)
 
             next_btn = self._mini_btn(">", "Next branch at this turn")
@@ -736,7 +875,7 @@ class _MessageCard(QFrame):
         self.body_label.setOpenExternalLinks(True)
         self.body_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.body_label.setMinimumWidth(1)
-        self.body_label.setStyleSheet("color: #0f172a; border: none; background: transparent;")
+        self.body_label.setStyleSheet(f"color: {body_color}; border: none; background: transparent;")
         self.set_content(self._raw_content, streaming=streaming)
         root.addWidget(self.body_label)
 
@@ -744,15 +883,14 @@ class _MessageCard(QFrame):
         if self._role == "assistant":
             self.actions_widget = QWidget(self)
             self.actions_widget.setStyleSheet("border: none; background: transparent;")
-            act_layout = QHBoxLayout(self.actions_widget)
-            act_layout.setContentsMargins(0, 2, 0, 0)
-            act_layout.setSpacing(4)
+            act_layout = _FlowLayout(self.actions_widget, margin=0, h_spacing=4, v_spacing=4)
 
             self.suggest_btn = self._action_btn(
-                "Suggest in Doc (Track Changes)",
+                "Suggest Changes",
                 "Review reply as track changes in the active document",
             )
             self.suggest_btn.clicked.connect(lambda: self.suggestRequested.emit(self._raw_content))
+            self.suggest_btn.setVisible(not is_spreadsheet)
             act_layout.addWidget(self.suggest_btn)
 
             self.insert_btn = self._action_btn(
@@ -760,6 +898,7 @@ class _MessageCard(QFrame):
                 "Insert reply text at current editor cursor",
             )
             self.insert_btn.clicked.connect(lambda: self.insertRequested.emit(self._raw_content))
+            self.insert_btn.setVisible(not is_spreadsheet)
             act_layout.addWidget(self.insert_btn)
 
             self.apply_sheet_btn = self._action_btn(
@@ -775,55 +914,68 @@ class _MessageCard(QFrame):
             act_layout.addWidget(self.copy_btn)
 
             self.fork_btn = self._action_btn(
-                "Fork & Regenerate",
+                "Fork && Regenerate",
                 "Non-destructively fork a new branch from this turn and regenerate",
             )
             self.fork_btn.clicked.connect(lambda: self.forkRequested.emit(self._msg_index))
             act_layout.addWidget(self.fork_btn)
 
-            act_layout.addStretch(1)
             self.actions_widget.setVisible(not streaming and bool(self._raw_content.strip()))
             root.addWidget(self.actions_widget)
         elif self._role == "user":
-            act_layout = QHBoxLayout()
-            act_layout.setContentsMargins(0, 0, 0, 0)
-            act_layout.setSpacing(4)
+            user_actions = QWidget(self)
+            user_actions.setStyleSheet("border: none; background: transparent;")
+            act_layout = _FlowLayout(user_actions, margin=0, h_spacing=4, v_spacing=4)
             copy_btn = self._action_btn("Copy", "Copy prompt to clipboard")
             copy_btn.clicked.connect(lambda: self.copyRequested.emit(self._raw_content))
             act_layout.addWidget(copy_btn)
-            fork_btn = self._action_btn("Fork", "Fork a new branch from this prompt")
+            fork_btn = self._action_btn("Fork && Regenerate", "Fork a new branch from this prompt")
             fork_btn.clicked.connect(lambda: self.forkRequested.emit(self._msg_index))
             act_layout.addWidget(fork_btn)
-            act_layout.addStretch(1)
-            root.addLayout(act_layout)
+            root.addWidget(user_actions)
 
     def _mini_btn(self, text: str, tooltip: str) -> QPushButton:
         btn = QPushButton(text, self)
         btn.setToolTip(tooltip)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFixedHeight(20)
-        btn.setStyleSheet(
-            "QPushButton { background: transparent; border: 1px solid #cbd5e1; "
-            "border-radius: 3px; padding: 0px 5px; font-size: 11px; color: #334155; }"
-            "QPushButton:hover { background: #e2e8f0; }"
-        )
+        if self._dark:
+            btn.setStyleSheet(
+                "QPushButton { background: transparent; border: 1px solid #475569; "
+                "border-radius: 3px; padding: 0px 5px; font-size: 11px; color: #cbd5e1; }"
+                "QPushButton:hover { background: #334155; }"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton { background: transparent; border: 1px solid #cbd5e1; "
+                "border-radius: 3px; padding: 0px 5px; font-size: 11px; color: #334155; }"
+                "QPushButton:hover { background: #e2e8f0; }"
+            )
         return btn
 
     def _action_btn(self, text: str, tooltip: str, accent: bool = False) -> QPushButton:
         btn = QPushButton(text, self)
         btn.setToolTip(tooltip)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if accent:
+            bg = "#0f766e"
+            fg = "#ffffff"
+            border = "#14b8a6" if self._dark else "#0f766e"
+            hover = "#115e59"
+        elif self._dark:
+            bg = "#1e293b"
+            fg = "#e2e8f0"
+            border = "#475569"
+            hover = "#334155"
+        else:
+            bg = "#ffffff"
+            fg = "#1e293b"
+            border = "#cbd5e1"
+            hover = "#f1f5f9"
         btn.setStyleSheet(
-            "QPushButton { background: "
-            + ("#0f766e" if accent else "#ffffff")
-            + "; color: "
-            + ("#ffffff" if accent else "#1e293b")
-            + "; border: 1px solid "
-            + ("#0f766e" if accent else "#cbd5e1")
-            + "; border-radius: 4px; padding: 2px 7px; font-size: 11px; }"
-            "QPushButton:hover { background: "
-            + ("#115e59" if accent else "#f1f5f9")
-            + "; }"
+            f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 4px; padding: 2px 7px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background: {hover}; }}"
         )
         return btn
 
@@ -917,8 +1069,10 @@ class AIChatDock(QDockWidget):
         self.llm_client: Optional[LLMClient] = None
 
         self._context_provider: Optional[Callable[[], Tuple[Optional[str], str, str, bool]]] = None
+        self._size_provider: Optional[Callable[[], Tuple[Optional[str], int, bool]]] = None
         self._current_doc_key: Optional[str] = None
         self._is_spreadsheet: bool = False
+        self._is_dark: bool = False
         self._active_branch_id: str = "b_main"
         self._messages: List[ChatMessage] = []
         self._attachments: List[Dict[str, Any]] = []
@@ -964,17 +1118,19 @@ class AIChatDock(QDockWidget):
         self.llm_client = new_client
 
     def _setup_ui(self) -> None:
+        self.setMinimumWidth(285)
         container = QWidget(self)
         self.setWidget(container)
         root = QVBoxLayout(container)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
-        # ---- Header bar: Provider, Model, + New Chat, Settings ----------
+        # ---- Header Row 1: Provider & Model ----------------------------
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(4)
 
         self.provider_combo = QComboBox(container)
+        self.provider_combo.setFixedWidth(84)
         for key, label in _PROVIDER_LABELS:
             short = key.upper() if key in ("agy", "cli") else key.capitalize()
             self.provider_combo.addItem(short, userData=key)
@@ -983,6 +1139,7 @@ class AIChatDock(QDockWidget):
         hdr_row.addWidget(self.provider_combo)
 
         self.model_combo = QComboBox(container)
+        self.model_combo.setMinimumWidth(140)
         self.model_combo.setEditable(True)
         self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -990,16 +1147,37 @@ class AIChatDock(QDockWidget):
         self.model_combo.currentTextChanged.connect(self._on_header_model_changed)
         hdr_row.addWidget(self.model_combo, 1)
 
+        root.addLayout(hdr_row)
+
+        # ---- Header Row 2: New Chat, Settings, Token Meter -------------
+        hdr_row2 = QHBoxLayout()
+        hdr_row2.setSpacing(4)
+
         self.new_chat_btn = QPushButton("+ New Chat", container)
         self.new_chat_btn.setToolTip("Start a new conversation branch without deleting previous history")
         self.new_chat_btn.clicked.connect(self._on_new_chat)
-        hdr_row.addWidget(self.new_chat_btn)
+        hdr_row2.addWidget(self.new_chat_btn)
 
         self.settings_btn = QPushButton("Settings", container)
         self.settings_btn.clicked.connect(self._open_settings)
-        hdr_row.addWidget(self.settings_btn)
+        hdr_row2.addWidget(self.settings_btn)
 
-        root.addLayout(hdr_row)
+        hdr_row2.addStretch(1)
+
+        self.token_meter_label = QLabel("~0 tokens", container)
+        self.token_meter_label.setStyleSheet("color: #64748b; font-size: 11px;")
+        hdr_row2.addWidget(self.token_meter_label)
+
+        root.addLayout(hdr_row2)
+
+        # ---- Header Row 3: Active Document Context Checkbox ------------
+        ctx_row = QHBoxLayout()
+        ctx_row.setSpacing(6)
+        self.include_doc_cb = QCheckBox("Include active document context", container)
+        self.include_doc_cb.setChecked(True)
+        self.include_doc_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
+        ctx_row.addWidget(self.include_doc_cb, 1)
+        root.addLayout(ctx_row)
 
         # ---- Branch bar (shown when >1 branches exist) -----------------
         self.branch_bar = QWidget(container)
@@ -1013,29 +1191,20 @@ class AIChatDock(QDockWidget):
         self.branch_bar.setVisible(False)
         root.addWidget(self.branch_bar)
 
-        # ---- Live Context & Token Meter --------------------------------
-        ctx_row = QHBoxLayout()
-        ctx_row.setSpacing(6)
-        self.include_doc_cb = QCheckBox("Include active document context", container)
-        self.include_doc_cb.setChecked(True)
-        self.include_doc_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
-        ctx_row.addWidget(self.include_doc_cb, 1)
-
-        self.token_meter_label = QLabel("~0 tokens", container)
-        self.token_meter_label.setStyleSheet("color: #64748b; font-size: 11px;")
-        ctx_row.addWidget(self.token_meter_label)
-        root.addLayout(ctx_row)
-
         # ---- Message History Feed (QScrollArea) ------------------------
         self.scroll_area = QScrollArea(container)
         self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_area.setFrameShape(QFrame.Shape.StyledPanel)
         self.feed_widget = QWidget(self.scroll_area)
+        self.feed_widget.setMinimumWidth(0)
         self.feed_layout = QVBoxLayout(self.feed_widget)
         self.feed_layout.setContentsMargins(6, 6, 6, 6)
         self.feed_layout.setSpacing(8)
         self.feed_layout.addStretch(1)
         self.scroll_area.setWidget(self.feed_widget)
+        self._vp_filter = _ViewportWidthFilter(self.feed_widget, self.scroll_area.viewport(), self)
+        self.scroll_area.viewport().installEventFilter(self._vp_filter)
         root.addWidget(self.scroll_area, 1)
 
         # ---- Attachment Pill Bar ---------------------------------------
@@ -1090,6 +1259,23 @@ class AIChatDock(QDockWidget):
         """Register callback returning ``(doc_key, title, context_text, is_spreadsheet)``."""
         self._context_provider = fn
         self._schedule_context_refresh(10)
+
+    def set_document_size_provider(
+        self,
+        fn: Optional[Callable[[], Tuple[Optional[str], int, bool]]],
+    ) -> None:
+        """Register lightweight callback returning ``(doc_key, char_count, is_spreadsheet)``."""
+        self._size_provider = fn
+        self._schedule_context_refresh(10)
+
+    def apply_theme(self, dark: bool) -> None:
+        """Apply light or dark theme styling to the AI dock and message feed."""
+        self._is_dark = bool(dark)
+        muted = "#94a3b8" if self._is_dark else "#64748b"
+        self.status_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
+        self._refresh_context_meter()
+        self._rebuild_attachment_pills()
+        self._render_messages()
 
     def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
         """Switch active document history and refresh sheet/doc context."""
@@ -1154,6 +1340,9 @@ class AIChatDock(QDockWidget):
             cur = self.settings.agy_model if prov == "agy" else self.settings.model
             if cur:
                 self.model_combo.setCurrentText(cur)
+            if self.model_combo.lineEdit() is not None:
+                self.model_combo.lineEdit().setCursorPosition(0)
+                self.model_combo.lineEdit().deselect()
         self.model_combo.blockSignals(False)
 
     def _on_header_provider_changed(self) -> None:
@@ -1225,11 +1414,22 @@ class AIChatDock(QDockWidget):
         def _tok(s: Optional[str]) -> int:
             return (len(s) + 3) // 4 if s else 0
 
+        def _tok_from_len(n: int) -> int:
+            chars = int(n or 0)
+            return (chars + 3) // 4 if chars > 0 else 0
+
         system_tokens = _tok(self.settings.system_prompt)
         doc_tokens = 0
         if self.include_doc_cb.isChecked():
-            _, _, ctx_text, _ = self._read_doc_context()
-            doc_tokens = _tok(ctx_text)
+            if self._size_provider is not None:
+                try:
+                    _, doc_chars, _ = self._size_provider()
+                    doc_tokens = _tok_from_len(doc_chars)
+                except Exception:
+                    doc_tokens = 0
+            else:
+                _, _, ctx_text, _ = self._read_doc_context()
+                doc_tokens = _tok(ctx_text)
 
         hist_msgs = self._history_for_api()
         history_tokens = sum(_tok(m.get("content", "")) for m in hist_msgs)
@@ -1260,11 +1460,11 @@ class AIChatDock(QDockWidget):
         tok = est["total"]
         text = f"~{tok:,} tokens"
         if tok >= 100000:
-            color = "#dc2626"
+            color = "#f87171" if self._is_dark else "#dc2626"
         elif tok >= 32000:
-            color = "#d97706"
+            color = "#fbbf24" if self._is_dark else "#d97706"
         else:
-            color = "#64748b"
+            color = "#94a3b8" if self._is_dark else "#64748b"
         self.token_meter_label.setText(text)
         self.token_meter_label.setStyleSheet(f"color: {color}; font-size: 11px;")
         self.token_meter_label.setToolTip(
@@ -1369,12 +1569,17 @@ class AIChatDock(QDockWidget):
             return
 
         self.attachments_bar.setVisible(True)
+        pill_bg = "#1e293b" if self._is_dark else "#e2e8f0"
+        pill_border = "#334155" if self._is_dark else "#cbd5e1"
+        pill_fg = "#e2e8f0" if self._is_dark else "#1e293b"
+        rm_fg = "#94a3b8" if self._is_dark else "#475569"
+        rm_hover = "#f87171" if self._is_dark else "#dc2626"
         for att in self._attachments:
             att_id = att["id"]
             pill = QFrame(self.attachments_bar)
             pill.setFrameShape(QFrame.Shape.StyledPanel)
             pill.setStyleSheet(
-                "QFrame { background: #e2e8f0; border: 1px solid #cbd5e1; border-radius: 10px; }"
+                f"QFrame {{ background: {pill_bg}; border: 1px solid {pill_border}; border-radius: 10px; }}"
             )
             pl = QHBoxLayout(pill)
             pl.setContentsMargins(6, 2, 4, 2)
@@ -1382,15 +1587,15 @@ class AIChatDock(QDockWidget):
 
             badge = "[IMG]" if att["type"] == "image" else "[FILE]"
             lbl = QLabel(f"{badge} {att['name']} ({_format_bytes(att['raw_bytes'])})", pill)
-            lbl.setStyleSheet("border: none; background: transparent; font-size: 11px; color: #1e293b;")
+            lbl.setStyleSheet(f"border: none; background: transparent; font-size: 11px; color: {pill_fg};")
             pl.addWidget(lbl)
 
             rm_btn = QPushButton("✕", pill)
             rm_btn.setFixedSize(16, 16)
             rm_btn.setToolTip(f"Remove {att['name']}")
             rm_btn.setStyleSheet(
-                "QPushButton { border: none; background: transparent; font-size: 10px; color: #475569; }"
-                "QPushButton:hover { color: #dc2626; }"
+                f"QPushButton {{ border: none; background: transparent; font-size: 10px; color: {rm_fg}; }}"
+                f"QPushButton:hover {{ color: {rm_hover}; }}"
             )
             rm_btn.clicked.connect(lambda _checked=False, aid=att_id: self._remove_attachment(aid))
             pl.addWidget(rm_btn)
@@ -1446,7 +1651,8 @@ class AIChatDock(QDockWidget):
                 self.feed_widget,
             )
             empty_lbl.setWordWrap(True)
-            empty_lbl.setStyleSheet("color: #64748b; padding: 12px;")
+            empty_color = "#94a3b8" if self._is_dark else "#64748b"
+            empty_lbl.setStyleSheet(f"color: {empty_color}; padding: 12px;")
             self.feed_layout.insertWidget(0, empty_lbl)
             return
 
@@ -1474,6 +1680,7 @@ class AIChatDock(QDockWidget):
             active_branch_id=self._active_branch_id,
             is_spreadsheet=self._is_spreadsheet,
             streaming=streaming,
+            dark=self._is_dark,
             parent=self.feed_widget,
         )
         card.copyRequested.connect(self._copy_text)

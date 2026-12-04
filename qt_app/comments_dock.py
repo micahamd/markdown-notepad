@@ -93,8 +93,10 @@ class CommentsReviewDock(QDockWidget):
         self._highlighted_comment_id: Optional[str] = None
         self._reply_open_cid: Optional[str] = None
         self._comment_cards: Dict[str, QFrame] = {}
+        self._is_dark: bool = False
 
         self._build_ui()
+        self._apply_chrome_theme()
         self._refresh_comments_ui()
         self._refresh_track_changes_ui()
 
@@ -137,11 +139,6 @@ class CommentsReviewDock(QDockWidget):
         self.author_btn = QPushButton(f"Author: {self._author_name}", tab)
         self.author_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.author_btn.setToolTip("Change reviewer author name")
-        self.author_btn.setStyleSheet(
-            "QPushButton { border: 1px solid #cbd5e1; border-radius: 11px; "
-            "padding: 3px 10px; font-size: 11px; text-align: left; }"
-            "QPushButton:hover { border-color: #7c3aed; }"
-        )
         self.author_btn.clicked.connect(self.set_author_requested.emit)
 
         self.add_comment_btn = QPushButton("+ Add Comment", tab)
@@ -166,17 +163,10 @@ class CommentsReviewDock(QDockWidget):
         self._filter_group.setExclusive(True)
         self._filter_buttons: Dict[str, QPushButton] = {}
 
-        filter_style = (
-            "QPushButton { border: 1px solid #d1d5db; border-radius: 4px; "
-            "padding: 3px 8px; font-size: 11px; }"
-            "QPushButton:checked { background-color: #6d28d9; color: #ffffff; "
-            "border-color: #6d28d9; font-weight: 600; }"
-        )
         for mode, label in (("all", "All (0)"), ("open", "Open (0)"), ("resolved", "Resolved (0)")):
             btn = QPushButton(label, tab)
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(filter_style)
             btn.setChecked(mode == self._filter_mode)
             btn.clicked.connect(lambda _checked=False, m=mode: self._set_filter_mode(m))
             self._filter_group.addButton(btn)
@@ -189,6 +179,7 @@ class CommentsReviewDock(QDockWidget):
         # Scrollable comment thread cards
         self.comments_scroll = QScrollArea(tab)
         self.comments_scroll.setWidgetResizable(True)
+        self.comments_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.comments_scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         self._comments_container = QWidget(self.comments_scroll)
@@ -218,22 +209,10 @@ class CommentsReviewDock(QDockWidget):
 
         self.accept_all_btn = QPushButton("Accept All", tab)
         self.accept_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.accept_all_btn.setStyleSheet(
-            "QPushButton { background-color: #dcfce7; color: #166534; "
-            "border: 1px solid #86efac; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
-            "QPushButton:hover { background-color: #bbf7d0; }"
-            "QPushButton:disabled { opacity: 0.5; }"
-        )
         self.accept_all_btn.clicked.connect(self.acceptAllRequested.emit)
 
         self.reject_all_btn = QPushButton("Reject All", tab)
         self.reject_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reject_all_btn.setStyleSheet(
-            "QPushButton { background-color: #fee2e2; color: #991b1b; "
-            "border: 1px solid #fca5a5; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
-            "QPushButton:hover { background-color: #fecaca; }"
-            "QPushButton:disabled { opacity: 0.5; }"
-        )
         self.reject_all_btn.clicked.connect(self.rejectAllRequested.emit)
 
         ctrl_row.addWidget(self.track_changes_checkbox)
@@ -245,6 +224,7 @@ class CommentsReviewDock(QDockWidget):
         # Scrollable tracked changes list
         self.changes_scroll = QScrollArea(tab)
         self.changes_scroll.setWidgetResizable(True)
+        self.changes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.changes_scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         self._changes_container = QWidget(self.changes_scroll)
@@ -261,6 +241,66 @@ class CommentsReviewDock(QDockWidget):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def apply_theme(self, dark: bool) -> None:
+        """Apply light or dark theme styling to dock controls and cards."""
+        self._is_dark = bool(dark)
+        self._apply_chrome_theme()
+        self._refresh_comments_ui()
+        self._refresh_track_changes_ui()
+
+    def _apply_chrome_theme(self) -> None:
+        if self._is_dark:
+            self.author_btn.setStyleSheet(
+                "QPushButton { background-color: #1e293b; color: #e2e8f0; "
+                "border: 1px solid #334155; border-radius: 11px; "
+                "padding: 3px 10px; font-size: 11px; text-align: left; }"
+                "QPushButton:hover { border-color: #8b5cf6; }"
+            )
+            filter_style = (
+                "QPushButton { background-color: #1e293b; color: #e2e8f0; "
+                "border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+                "QPushButton:checked { background-color: #6d28d9; color: #ffffff; "
+                "border-color: #7c3aed; font-weight: 600; }"
+            )
+            self.accept_all_btn.setStyleSheet(
+                "QPushButton { background-color: #14532d; color: #bbf7d0; "
+                "border: 1px solid #166534; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+                "QPushButton:hover { background-color: #166534; }"
+                "QPushButton:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; }"
+            )
+            self.reject_all_btn.setStyleSheet(
+                "QPushButton { background-color: #7f1d1d; color: #fecaca; "
+                "border: 1px solid #991b1b; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+                "QPushButton:hover { background-color: #991b1b; }"
+                "QPushButton:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; }"
+            )
+        else:
+            self.author_btn.setStyleSheet(
+                "QPushButton { border: 1px solid #cbd5e1; border-radius: 11px; "
+                "padding: 3px 10px; font-size: 11px; text-align: left; }"
+                "QPushButton:hover { border-color: #7c3aed; }"
+            )
+            filter_style = (
+                "QPushButton { border: 1px solid #d1d5db; border-radius: 4px; "
+                "padding: 3px 8px; font-size: 11px; }"
+                "QPushButton:checked { background-color: #6d28d9; color: #ffffff; "
+                "border-color: #6d28d9; font-weight: 600; }"
+            )
+            self.accept_all_btn.setStyleSheet(
+                "QPushButton { background-color: #dcfce7; color: #166534; "
+                "border: 1px solid #86efac; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+                "QPushButton:hover { background-color: #bbf7d0; }"
+                "QPushButton:disabled { background-color: #f1f5f9; color: #94a3b8; border-color: #cbd5e1; }"
+            )
+            self.reject_all_btn.setStyleSheet(
+                "QPushButton { background-color: #fee2e2; color: #991b1b; "
+                "border: 1px solid #fca5a5; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+                "QPushButton:hover { background-color: #fecaca; }"
+                "QPushButton:disabled { background-color: #f1f5f9; color: #94a3b8; border-color: #cbd5e1; }"
+            )
+        for btn in self._filter_buttons.values():
+            btn.setStyleSheet(filter_style)
 
     def set_author_name(self, name: str) -> None:
         cleaned = (name or "").strip() or "Reviewer"
@@ -349,7 +389,8 @@ class CommentsReviewDock(QDockWidget):
             empty_lbl = QLabel(empty_msg, self._comments_container)
             empty_lbl.setWordWrap(True)
             empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_lbl.setStyleSheet("color: #6b7280; padding: 24px 12px;")
+            empty_color = "#94a3b8" if self._is_dark else "#6b7280"
+            empty_lbl.setStyleSheet(f"color: {empty_color}; padding: 24px 12px;")
             self._comments_layout.addWidget(empty_lbl)
             self._comments_layout.addStretch(1)
             return
@@ -366,11 +407,63 @@ class CommentsReviewDock(QDockWidget):
 
         card = QFrame(self._comments_container)
         card.setObjectName("commentCard")
-        border_color = "#7c3aed" if highlighted else "#d1d5db"
-        border_width = "2px" if highlighted else "1px"
-        bg_color = "rgba(124, 58, 237, 0.05)" if highlighted else (
-            "rgba(148, 163, 184, 0.08)" if resolved else "transparent"
-        )
+        if self._is_dark:
+            border_color = "#8b5cf6" if highlighted else "#334155"
+            border_width = "2px" if highlighted else "1px"
+            bg_color = "#1e1b4b" if highlighted else (
+                "#182230" if resolved else "#1e293b"
+            )
+            quote_style = (
+                "QPushButton { background-color: #292524; color: #fcd34d; border: 1px solid #44403c; "
+                "border-radius: 4px; padding: 4px 7px; font-style: italic; font-size: 11px; "
+                "text-align: left; }"
+                "QPushButton:hover { background-color: #44403c; }"
+            )
+            author_style = "color: #f1f5f9; font-weight: 700; font-size: 12px; border: none; background: transparent;"
+            date_style = "color: #94a3b8; font-size: 10px; border: none; background: transparent;"
+            resolved_style = (
+                "background-color: #14532d; color: #bbf7d0; border-radius: 8px; "
+                "padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            )
+            body_style = "color: #e2e8f0; border: none; background: transparent;"
+            act_style = (
+                "QPushButton { background-color: #0f172a; color: #e2e8f0; "
+                "padding: 2px 8px; font-size: 11px; border-radius: 4px; border: 1px solid #475569; }"
+                "QPushButton:hover { background-color: #334155; }"
+            )
+            del_style = (
+                "QPushButton { background-color: #450a0a; color: #fca5a5; "
+                "padding: 2px 8px; font-size: 11px; border-radius: 4px; border: 1px solid #991b1b; }"
+                "QPushButton:hover { background-color: #7f1d1d; }"
+            )
+        else:
+            border_color = "#7c3aed" if highlighted else "#d1d5db"
+            border_width = "2px" if highlighted else "1px"
+            bg_color = "rgba(124, 58, 237, 0.05)" if highlighted else (
+                "rgba(148, 163, 184, 0.08)" if resolved else "transparent"
+            )
+            quote_style = (
+                "QPushButton { background-color: #fef3c7; color: #78350f; border: none; "
+                "border-radius: 4px; padding: 4px 7px; font-style: italic; font-size: 11px; "
+                "text-align: left; }"
+                "QPushButton:hover { background-color: #fde68a; }"
+            )
+            author_style = "font-weight: 700; font-size: 12px;"
+            date_style = "color: #6b7280; font-size: 10px;"
+            resolved_style = (
+                "background-color: #dcfce7; color: #166534; border-radius: 8px; "
+                "padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            )
+            body_style = ""
+            act_style = (
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "border: 1px solid #d1d5db; }"
+            )
+            del_style = (
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "border: 1px solid #fca5a5; color: #b91c1c; }"
+            )
+
         card.setStyleSheet(
             f"QFrame#commentCard {{ border: {border_width} solid {border_color}; "
             f"border-radius: 6px; background-color: {bg_color}; }}"
@@ -391,12 +484,7 @@ class CommentsReviewDock(QDockWidget):
         quote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         quote_btn.setToolTip("Jump to commented text")
         quote_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        quote_btn.setStyleSheet(
-            "QPushButton { background-color: #fef3c7; color: #78350f; border: none; "
-            "border-radius: 4px; padding: 4px 7px; font-style: italic; font-size: 11px; "
-            "text-align: left; }"
-            "QPushButton:hover { background-color: #fde68a; }"
-        )
+        quote_btn.setStyleSheet(quote_style)
         quote_btn.clicked.connect(lambda _checked=False, c=cid: self.jumpToComment.emit(c))
         card_layout.addWidget(quote_btn)
 
@@ -406,22 +494,19 @@ class CommentsReviewDock(QDockWidget):
         meta_row.setSpacing(6)
 
         author_lbl = QLabel(str(thread.get("author") or "Reviewer"), card)
-        author_lbl.setStyleSheet("font-weight: 700; font-size: 12px;")
+        author_lbl.setStyleSheet(author_style)
         meta_row.addWidget(author_lbl)
         meta_row.addStretch(1)
 
         short_dt = _format_short_date(str(thread.get("date") or ""))
         if short_dt:
             date_lbl = QLabel(short_dt, card)
-            date_lbl.setStyleSheet("color: #6b7280; font-size: 10px;")
+            date_lbl.setStyleSheet(date_style)
             meta_row.addWidget(date_lbl)
 
         if resolved:
             resolved_pill = QLabel("Resolved", card)
-            resolved_pill.setStyleSheet(
-                "background-color: #dcfce7; color: #166534; border-radius: 8px; "
-                "padding: 1px 6px; font-size: 10px; font-weight: 700;"
-            )
+            resolved_pill.setStyleSheet(resolved_style)
             meta_row.addWidget(resolved_pill)
 
         card_layout.addLayout(meta_row)
@@ -430,6 +515,8 @@ class CommentsReviewDock(QDockWidget):
         body_lbl = QLabel(str(thread.get("text") or ""), card)
         body_lbl.setWordWrap(True)
         body_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if body_style:
+            body_lbl.setStyleSheet(body_style)
         card_layout.addWidget(body_lbl)
 
         # Indented replies
@@ -456,6 +543,12 @@ class CommentsReviewDock(QDockWidget):
         reply_input.setPlaceholderText("Write a reply...")
         post_btn = QPushButton("Post", reply_row_widget)
         post_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if self._is_dark:
+            reply_input.setStyleSheet(
+                "QLineEdit { background-color: #0f172a; color: #e2e8f0; "
+                "border: 1px solid #475569; border-radius: 4px; padding: 3px 6px; }"
+            )
+            post_btn.setStyleSheet(act_style)
 
         def _submit_reply() -> None:
             txt = reply_input.text().strip()
@@ -482,14 +575,8 @@ class CommentsReviewDock(QDockWidget):
         delete_btn = QPushButton("Delete", card)
         for btn in (reply_btn, resolve_btn, delete_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(
-                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-                "border: 1px solid #d1d5db; }"
-            )
-        delete_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-            "border: 1px solid #fca5a5; color: #b91c1c; }"
-        )
+            btn.setStyleSheet(act_style)
+        delete_btn.setStyleSheet(del_style)
 
         def _toggle_reply() -> None:
             show = not reply_row_widget.isVisible()
@@ -520,8 +607,9 @@ class CommentsReviewDock(QDockWidget):
     ) -> QFrame:
         rid = str(reply.get("id") or "")
         frame = QFrame(parent)
+        accent = "#8b5cf6" if self._is_dark else "#7c3aed"
         frame.setStyleSheet(
-            "QFrame { border-left: 2px solid #7c3aed; padding-left: 6px; }"
+            f"QFrame {{ border-left: 2px solid {accent}; padding-left: 6px; background: transparent; }}"
         )
         vbox = QVBoxLayout(frame)
         vbox.setContentsMargins(6, 2, 2, 2)
@@ -532,24 +620,34 @@ class CommentsReviewDock(QDockWidget):
         hdr.setSpacing(4)
 
         author_lbl = QLabel(str(reply.get("author") or "Reviewer"), frame)
-        author_lbl.setStyleSheet("font-weight: 700; font-size: 11px; border: none;")
+        if self._is_dark:
+            author_lbl.setStyleSheet("color: #f1f5f9; font-weight: 700; font-size: 11px; border: none;")
+        else:
+            author_lbl.setStyleSheet("font-weight: 700; font-size: 11px; border: none;")
         hdr.addWidget(author_lbl)
         hdr.addStretch(1)
 
         r_dt = _format_short_date(str(reply.get("date") or ""))
         if r_dt:
             dt_lbl = QLabel(r_dt, frame)
-            dt_lbl.setStyleSheet("color: #6b7280; font-size: 10px; border: none;")
+            dt_color = "#94a3b8" if self._is_dark else "#6b7280"
+            dt_lbl.setStyleSheet(f"color: {dt_color}; font-size: 10px; border: none;")
             hdr.addWidget(dt_lbl)
 
         del_btn = QPushButton("×", frame)
         del_btn.setFixedSize(20, 20)
         del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         del_btn.setToolTip("Delete reply")
-        del_btn.setStyleSheet(
-            "QPushButton { border: none; color: #6b7280; font-weight: 700; font-size: 12px; }"
-            "QPushButton:hover { color: #b91c1c; }"
-        )
+        if self._is_dark:
+            del_btn.setStyleSheet(
+                "QPushButton { border: none; color: #94a3b8; font-weight: 700; font-size: 12px; background: transparent; }"
+                "QPushButton:hover { color: #f87171; }"
+            )
+        else:
+            del_btn.setStyleSheet(
+                "QPushButton { border: none; color: #6b7280; font-weight: 700; font-size: 12px; }"
+                "QPushButton:hover { color: #b91c1c; }"
+            )
         del_btn.clicked.connect(
             lambda _checked=False, c=cid, r=rid: self.deleteReplyRequested.emit(c, r)
         )
@@ -559,7 +657,10 @@ class CommentsReviewDock(QDockWidget):
         text_lbl = QLabel(str(reply.get("text") or ""), frame)
         text_lbl.setWordWrap(True)
         text_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        text_lbl.setStyleSheet("font-size: 11px; border: none;")
+        if self._is_dark:
+            text_lbl.setStyleSheet("color: #e2e8f0; font-size: 11px; border: none;")
+        else:
+            text_lbl.setStyleSheet("font-size: 11px; border: none;")
         vbox.addWidget(text_lbl)
 
         return frame
@@ -590,7 +691,8 @@ class CommentsReviewDock(QDockWidget):
             )
             empty_lbl.setWordWrap(True)
             empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_lbl.setStyleSheet("color: #6b7280; padding: 24px 12px;")
+            empty_color = "#94a3b8" if self._is_dark else "#6b7280"
+            empty_lbl.setStyleSheet(f"color: {empty_color}; padding: 24px 12px;")
             self._changes_layout.addWidget(empty_lbl)
             self._changes_layout.addStretch(1)
             return
@@ -606,9 +708,14 @@ class CommentsReviewDock(QDockWidget):
 
         card = QFrame(self._changes_container)
         card.setObjectName("trackChangeCard")
-        card.setStyleSheet(
-            "QFrame#trackChangeCard { border: 1px solid #d1d5db; border-radius: 6px; }"
-        )
+        if self._is_dark:
+            card.setStyleSheet(
+                "QFrame#trackChangeCard { border: 1px solid #334155; border-radius: 6px; background-color: #1e293b; }"
+            )
+        else:
+            card.setStyleSheet(
+                "QFrame#trackChangeCard { border: 1px solid #d1d5db; border-radius: 6px; }"
+            )
         layout = QVBoxLayout(card)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -618,27 +725,43 @@ class CommentsReviewDock(QDockWidget):
         hdr.setSpacing(6)
 
         badge = QLabel("DELETED" if is_del else "INSERTED", card)
-        if is_del:
-            badge.setStyleSheet(
-                "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; "
-                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
-            )
+        if self._is_dark:
+            if is_del:
+                badge.setStyleSheet(
+                    "background-color: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; "
+                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                )
+            else:
+                badge.setStyleSheet(
+                    "background-color: #14532d; color: #bbf7d0; border: 1px solid #166534; "
+                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                )
         else:
-            badge.setStyleSheet(
-                "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; "
-                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
-            )
+            if is_del:
+                badge.setStyleSheet(
+                    "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; "
+                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                )
+            else:
+                badge.setStyleSheet(
+                    "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; "
+                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                )
         hdr.addWidget(badge)
 
         author_lbl = QLabel(str(change.get("author") or "Reviewer"), card)
-        author_lbl.setStyleSheet("font-weight: 600; font-size: 11px;")
+        if self._is_dark:
+            author_lbl.setStyleSheet("color: #f1f5f9; font-weight: 600; font-size: 11px; border: none; background: transparent;")
+        else:
+            author_lbl.setStyleSheet("font-weight: 600; font-size: 11px;")
         hdr.addWidget(author_lbl)
         hdr.addStretch(1)
 
         dt = _format_short_date(str(change.get("date") or ""))
         if dt:
             dt_lbl = QLabel(dt, card)
-            dt_lbl.setStyleSheet("color: #6b7280; font-size: 10px;")
+            dt_color = "#94a3b8" if self._is_dark else "#6b7280"
+            dt_lbl.setStyleSheet(f"color: {dt_color}; font-size: 10px; border: none; background: transparent;")
             hdr.addWidget(dt_lbl)
 
         layout.addLayout(hdr)
@@ -654,10 +777,16 @@ class CommentsReviewDock(QDockWidget):
         snippet_lbl = QLabel(snippet, card)
         snippet_lbl.setWordWrap(True)
         snippet_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        if is_del:
-            snippet_lbl.setStyleSheet("color: #991b1b; text-decoration: line-through;")
+        if self._is_dark:
+            if is_del:
+                snippet_lbl.setStyleSheet("color: #fca5a5; text-decoration: line-through; border: none; background: transparent;")
+            else:
+                snippet_lbl.setStyleSheet("color: #86efac; border: none; background: transparent;")
         else:
-            snippet_lbl.setStyleSheet("color: #166534;")
+            if is_del:
+                snippet_lbl.setStyleSheet("color: #991b1b; text-decoration: line-through;")
+            else:
+                snippet_lbl.setStyleSheet("color: #166534;")
         layout.addWidget(snippet_lbl)
 
         act_row = QHBoxLayout()
@@ -672,18 +801,35 @@ class CommentsReviewDock(QDockWidget):
         accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        jump_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-            "border: 1px solid #d1d5db; }"
-        )
-        accept_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-            "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; }"
-        )
-        reject_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-            "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }"
-        )
+        if self._is_dark:
+            jump_btn.setStyleSheet(
+                "QPushButton { background-color: #0f172a; color: #e2e8f0; "
+                "padding: 2px 8px; font-size: 11px; border-radius: 4px; border: 1px solid #475569; }"
+                "QPushButton:hover { background-color: #334155; }"
+            )
+            accept_btn.setStyleSheet(
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #14532d; color: #bbf7d0; border: 1px solid #166534; }"
+                "QPushButton:hover { background-color: #166534; }"
+            )
+            reject_btn.setStyleSheet(
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; }"
+                "QPushButton:hover { background-color: #991b1b; }"
+            )
+        else:
+            jump_btn.setStyleSheet(
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "border: 1px solid #d1d5db; }"
+            )
+            accept_btn.setStyleSheet(
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; }"
+            )
+            reject_btn.setStyleSheet(
+                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }"
+            )
 
         jump_btn.clicked.connect(lambda _checked=False, c=cid: self.jumpToChange.emit(c))
         accept_btn.clicked.connect(
