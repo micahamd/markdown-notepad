@@ -1384,6 +1384,7 @@ class AIChatDock(QDockWidget):
     suggestTrackChangesRequested = Signal(str)
     insertAtCursorRequested = Signal(str)
     applySheetPatchRequested = Signal(str)
+    busyStateChanged = Signal(bool, str)
 
     def __init__(
         self,
@@ -1424,6 +1425,7 @@ class AIChatDock(QDockWidget):
         self._stream_msg: Optional[ChatMessage] = None
         self._stream_card: Optional[_MessageCard] = None
         self._stream_text: str = ""
+        self._stream_first_chunk_reported: bool = False
 
         self._ctx_timer = QTimer(self)
         self._ctx_timer.setSingleShot(True)
@@ -1468,7 +1470,7 @@ class AIChatDock(QDockWidget):
         hdr_row.setSpacing(4)
 
         self.provider_combo = QComboBox(container)
-        self.provider_combo.setFixedWidth(84)
+        self.provider_combo.setFixedWidth(96)
         for key, label in _PROVIDER_LABELS:
             short = key.upper() if key in ("agy", "cli") else key.capitalize()
             self.provider_combo.addItem(short, userData=key)
@@ -2320,12 +2322,14 @@ class AIChatDock(QDockWidget):
         self._gen_doc_key = self._current_doc_key
         self._gen_branch_id = self._active_branch_id
         self._stream_text = ""
+        self._stream_first_chunk_reported = False
         self._stream_msg = ChatMessage(role="assistant", content="")
         self._messages.append(self._stream_msg)
         self._render_messages()
 
         self.send_btn.setText("Cancel")
         self.status_label.setText("Generating…")
+        self.busyStateChanged.emit(True, "AI Assistant: Generating response...")
 
         prov = self.settings.provider
         active_model = self.settings.agy_model if prov in ("agy", "antigravity") else self.settings.model
@@ -2354,6 +2358,9 @@ class AIChatDock(QDockWidget):
         self._worker.start()
 
     def _on_stream_chunk(self, chunk: str) -> None:
+        if not self._stream_first_chunk_reported:
+            self._stream_first_chunk_reported = True
+            self.busyStateChanged.emit(True, "AI Assistant: Streaming response...")
         self._stream_text += chunk
         if self._stream_msg is not None:
             self._stream_msg.content = self._stream_text
@@ -2367,8 +2374,10 @@ class AIChatDock(QDockWidget):
 
     def _finalize_stream(self, status_text: str) -> None:
         self._is_generating = False
+        self._stream_first_chunk_reported = False
         self.send_btn.setText("Send")
         self.status_label.setText(status_text)
+        self.busyStateChanged.emit(False, f"AI Assistant: {status_text}")
 
         msg = self._stream_msg
         final_text = self._stream_text

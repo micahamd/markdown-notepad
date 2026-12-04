@@ -422,6 +422,7 @@ class WordDocumentTab(QWidget):
         self.bridge.statsUpdated.connect(self._on_bridge_stats)
         self.bridge.trackChangesUpdated.connect(self._on_bridge_track_changes)
         self.bridge.commentClicked.connect(self.commentClicked)
+        self.web_view.loadFinished.connect(self._apply_native_zoom)
 
         self.web_view.setUrl(QUrl("app://editor/index.html"))
 
@@ -446,6 +447,7 @@ class WordDocumentTab(QWidget):
 
         if self._pending_theme is not None:
             self.set_theme(self._pending_theme)
+        self._apply_native_zoom()
         if self._zoom_pct != 100:
             self.set_zoom(self._zoom_pct)
         if self._author != "User":
@@ -846,8 +848,15 @@ class WordDocumentTab(QWidget):
             include_comments=include_comments,
         )
 
+    def _apply_native_zoom(self, _ok: bool = True) -> None:
+        if self._is_closed or getattr(self, "web_view", None) is None:
+            return
+        factor = max(0.25, min(3.0, self._zoom_pct / 100.0))
+        self.web_view.setZoomFactor(factor)
+
     def set_zoom(self, pct: int) -> None:
         self._zoom_pct = max(25, min(300, int(pct)))
+        self._apply_native_zoom()
         if self.is_ready:
             self._run_js(f"window.editorAPI && window.editorAPI.setZoom({self._zoom_pct});")
 

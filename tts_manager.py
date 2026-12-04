@@ -863,11 +863,16 @@ class ReverbTTSManager:
             if not needs_load:
                 return self._tts
 
+            init_msg = f"Initiating Reverb-TTS model ({desired_variant}, device={desired_device})..."
+            self._emit_status(init_msg)
+            if status_cb:
+                status_cb(init_msg)
+
             tts_cls, _voice_cls = self._ensure_reverb_imported()
 
             with self._state_lock:
                 self._is_loading = True
-            msg = f"Loading Reverb-TTS ({desired_variant}, device={desired_device})..."
+            msg = f"Loading Reverb-TTS weights ({desired_variant}, device={desired_device})..."
             self._emit_status(msg)
             if status_cb:
                 status_cb(msg)
@@ -1264,6 +1269,11 @@ class ReverbTTSManager:
         """Start non-blocking background dictation for `text`. Returns False if nothing to speak."""
         self.stop()
 
+        prep_msg = "Preparing text for dictation..."
+        self._emit_status(prep_msg)
+        if status_cb:
+            status_cb(prep_msg)
+
         raw = text or ""
         spoken = clean_markdown_for_speech(raw, skip_code_blocks=self.settings.skip_code_blocks) if clean_markdown else raw.strip()
         chunks = split_into_dictation_chunks(
@@ -1277,6 +1287,11 @@ class ReverbTTSManager:
             if status_cb:
                 status_cb(msg)
             return False
+
+        seg_msg = f"Segmented text ({len(chunks)} segment(s)); initiating dictation..."
+        self._emit_status(seg_msg)
+        if status_cb:
+            status_cb(seg_msg)
 
         cancel_event = threading.Event()
         with self._state_lock:
@@ -1303,6 +1318,10 @@ class ReverbTTSManager:
                 self.ensure_model_loaded(status_cb=status_cb)
                 if cancel_event.is_set():
                     return
+                v_msg = "Loading voice profile..."
+                self._emit_status(v_msg)
+                if status_cb:
+                    status_cb(v_msg)
                 voice_obj = self.get_active_voice()
                 total = len(chunks)
                 for i, chunk in enumerate(chunks):
@@ -1363,7 +1382,7 @@ class ReverbTTSManager:
                 if should_clear:
                     self._set_speaking(False, tag=None)
                     if not errored:
-                        end_msg = "Dictation stopped" if cancelled else "Ready"
+                        end_msg = "Dictation stopped" if cancelled else "Dictation complete"
                         self._emit_status(end_msg)
                         if status_cb:
                             status_cb(end_msg)

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QProgressDialog,
     QPushButton,
     QRadioButton,
@@ -297,6 +298,7 @@ class NoteProcessorWindow(QMainWindow):
     """Main PySide6 Word & Spreadsheet Processor window."""
 
     _ttsStatusSignal = Signal(str)
+    _ttsStateSignal = Signal(bool)
 
     def __init__(
         self,
@@ -315,6 +317,7 @@ class NoteProcessorWindow(QMainWindow):
         self._tab_stats: Dict[int, dict] = {}
         self._import_workers: List[_DocumentImportWorker] = []
         self._theme_apply_pending: bool = False
+        self._active_processes: Dict[str, str] = {}
 
         self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
         self.resize(1360, 880)
@@ -332,10 +335,12 @@ class NoteProcessorWindow(QMainWindow):
 
         # Optional TTS Manager
         self.tts_manager: Any = get_tts_manager() if TTS_AVAILABLE else None
-        self._ttsStatusSignal.connect(lambda msg: self.statusBar().showMessage(msg, 4000))
+        self._ttsStatusSignal.connect(self._on_tts_status_ui)
+        self._ttsStateSignal.connect(self._on_tts_state_ui)
         if self.tts_manager is not None:
             try:
                 self.tts_manager.add_status_listener(self._on_tts_status_threadsafe)
+                self.tts_manager.add_state_listener(self._on_tts_state_threadsafe)
             except Exception:
                 pass
 
@@ -637,6 +642,26 @@ class NoteProcessorWindow(QMainWindow):
         sb = self.statusBar()
         sb.setSizeGripEnabled(True)
 
+        # Persistent live stage indicator for long-running processes (Dictation, AI, Export)
+        self.activity_pill = QWidget(self)
+        self.activity_pill.setObjectName("ProcessActivityPill")
+        act_lay = QHBoxLayout(self.activity_pill)
+        act_lay.setContentsMargins(6, 1, 8, 1)
+        act_lay.setSpacing(6)
+
+        self.activity_progress = QProgressBar(self.activity_pill)
+        self.activity_progress.setRange(0, 0)
+        self.activity_progress.setTextVisible(False)
+        self.activity_progress.setFixedSize(64, 11)
+        act_lay.addWidget(self.activity_progress)
+
+        self.activity_label = QLabel("", self.activity_pill)
+        self.activity_label.setStyleSheet("font-weight: 600;")
+        act_lay.addWidget(self.activity_label)
+
+        self.activity_pill.hide()
+        sb.addWidget(self.activity_pill)
+
         self.stats_label = QLabel("Page 1 of 1 | Words: 0 | Chars: 0", self)
         sb.addPermanentWidget(self.stats_label)
 
@@ -687,12 +712,33 @@ class NoteProcessorWindow(QMainWindow):
         self.zoom_combo.setEditable(True)
         self.zoom_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.zoom_combo.addItems(_ZOOM_PRESETS)
-        self.zoom_combo.setFixedWidth(74)
+        self.zoom_combo.setFixedWidth(84)
         self._sync_status_zoom_widgets(init_zoom)
         sb.addPermanentWidget(self.zoom_combo)
 
         self.zoom_slider.valueChanged.connect(lambda val: self._set_zoom(int(val)))
         self.zoom_combo.textActivated.connect(self._on_status_zoom_text)
+
+    def set_process_activity(self, key: str, active: bool, message: str = "") -> None:
+        """Show or clear a persistent non-expiring status-bar activity indicator."""
+        clean_key = str(key or "task").strip() or "task"
+        clean_msg = str(message or "").strip()
+        if active:
+            self._active_processes[clean_key] = clean_msg or "Working..."
+            self.activity_label.setText(self._active_processes[clean_key])
+            self.activity_pill.setVisible(True)
+            return
+
+        self._active_processes.pop(clean_key, None)
+        if self._active_processes:
+            latest_msg = list(self._active_processes.values())[-1]
+            self.activity_label.setText(latest_msg)
+            self.activity_pill.setVisible(True)
+        else:
+            self.activity_label.setText("")
+            self.activity_pill.hide()
+            if clean_msg:
+                self.statusBar().showMessage(clean_msg, 4000)
 
     def _wire_signals(self) -> None:
         self.tab_widget.currentChanged.connect(self._on_current_tab_changed)
@@ -743,6 +789,9 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.suggestTrackChangesRequested.connect(self._on_ai_suggest_track_changes)
         self.ai_dock.insertAtCursorRequested.connect(self._on_ai_insert_at_cursor)
         self.ai_dock.applySheetPatchRequested.connect(self._on_ai_apply_sheet_patch)
+        self.ai_dock.busyStateChanged.connect(
+            lambda active, msg: self.set_process_activity("ai", bool(active), str(msg or ""))
+        )
 
     # ------------------------------------------------------------------ Tab Helpers
 
@@ -1189,6 +1238,8 @@ class NoteProcessorWindow(QMainWindow):
         out_path: str,
         is_markdown: bool,
     ) -> bool:
+        fmt_label = "Markdown" if is_markdown else "Word (.docx)"
+        self.set_process_activity("export", True, f"Saving {fmt_label}...")
         payload = tab.get_payload_sync()
         try:
             if is_markdown:
@@ -1203,8 +1254,11 @@ class NoteProcessorWindow(QMainWindow):
                 payload["theme_accent"] = self._active_accent()
                 prosemirror_to_docx(payload, out_path)
         except Exception as exc:
+            self.set_process_activity("export", False, "")
             QMessageBox.critical(self, "Save Failed", f"Could not save '{out_path}':\n{exc}")
             return False
+
+        self.set_process_activity("export", False, f"Saved {os.path.basename(out_path)}")
 
         tab.file_path = out_path
         tab.source_file_path = out_path
@@ -1277,10 +1331,14 @@ class NoteProcessorWindow(QMainWindow):
 
         def _on_pdf_done(finished_path: str, success: bool) -> None:
             if success:
-                self.statusBar().showMessage(f"Exported PDF: {os.path.basename(finished_path)}", 5000)
+                self.set_process_activity(
+                    "export", False, f"Exported PDF: {os.path.basename(finished_path)}"
+                )
             else:
+                self.set_process_activity("export", False, "")
                 QMessageBox.warning(self, "Export PDF Failed", f"Could not write PDF to:\n{finished_path}")
 
+        self.set_process_activity("export", True, "Exporting PDF...")
         doc.export_pdf(out_path, callback=_on_pdf_done)
 
     def export_html(self) -> None:
@@ -1307,6 +1365,7 @@ class NoteProcessorWindow(QMainWindow):
         if not out_path.lower().endswith((".html", ".htm")):
             out_path += ".html"
 
+        self.set_process_activity("export", True, "Exporting HTML...")
         payload = doc.get_payload_sync()
         md_text = doc.get_markdown_sync(include_deleted=False, include_comments=False)
         base_dir = os.path.dirname(doc.file_path) if doc.file_path else None
@@ -1321,7 +1380,9 @@ class NoteProcessorWindow(QMainWindow):
                         base_path=base_dir,
                         page_settings=payload.get("page_setup"),
                     )
-                    self.statusBar().showMessage(f"Exported HTML: {os.path.basename(out_path)}", 5000)
+                    self.set_process_activity(
+                        "export", False, f"Exported HTML: {os.path.basename(out_path)}"
+                    )
                     return
                 except RuntimeError:
                     pass
@@ -1337,8 +1398,11 @@ class NoteProcessorWindow(QMainWindow):
             )
             with open(out_path, "w", encoding="utf-8") as fh:
                 fh.write(fallback_html)
-            self.statusBar().showMessage(f"Exported HTML: {os.path.basename(out_path)}", 5000)
+            self.set_process_activity(
+                "export", False, f"Exported HTML: {os.path.basename(out_path)}"
+            )
         except Exception as exc:
+            self.set_process_activity("export", False, "")
             QMessageBox.critical(self, "Export HTML Failed", str(exc))
 
     # ------------------------------------------------------------------ Tab Lifecycle & Events
@@ -1600,6 +1664,8 @@ class NoteProcessorWindow(QMainWindow):
             self._tts_read_last_ai()
             return
         if action == "tts_stop":
+            self.set_process_activity("dictation", False, "Stopping dictation...")
+            self.ribbon.setDictationState(False)
             if self.tts_manager is not None:
                 self.tts_manager.stop()
             return
@@ -2214,6 +2280,36 @@ class NoteProcessorWindow(QMainWindow):
     def _on_tts_status_threadsafe(self, msg: str) -> None:
         self._ttsStatusSignal.emit(str(msg))
 
+    def _on_tts_state_threadsafe(self, speaking: bool) -> None:
+        self._ttsStateSignal.emit(bool(speaking))
+
+    def _on_tts_status_ui(self, msg: str) -> None:
+        text = str(msg or "").strip()
+        if not text:
+            return
+        lower = text.lower()
+        is_terminal = (
+            lower in ("ready", "dictation complete", "dictation stopped", "nothing readable to dictate.")
+            or lower.startswith("tts error:")
+            or lower.startswith("audio playback error:")
+            or lower.startswith("saved custom voice")
+        )
+        if is_terminal:
+            self.set_process_activity("dictation", False, text)
+            self.ribbon.setDictationState(False)
+        else:
+            self.set_process_activity("dictation", True, text)
+            self.ribbon.setDictationState(True, text)
+
+    def _on_tts_state_ui(self, speaking: bool) -> None:
+        if speaking:
+            cur_msg = self._active_processes.get("dictation") or "Preparing dictation..."
+            self.set_process_activity("dictation", True, cur_msg)
+            self.ribbon.setDictationState(True, cur_msg)
+        else:
+            self.set_process_activity("dictation", False)
+            self.ribbon.setDictationState(False)
+
     def _tts_ensure_available(self) -> bool:
         if not TTS_AVAILABLE or self.tts_manager is None:
             QMessageBox.information(
@@ -2235,17 +2331,26 @@ class NoteProcessorWindow(QMainWindow):
     def _tts_read_selection(self) -> None:
         if not self._tts_ensure_available():
             return
+        self.set_process_activity("dictation", True, "Preparing dictation...")
+        self.ribbon.setDictationState(True, "Preparing dictation...")
+        QApplication.processEvents()
+
         doc = self._current_word_tab()
         if doc is not None:
             sel = doc.get_selected_text_sync().strip()
             if not sel:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
                 QMessageBox.information(
                     self,
                     "Read Selection",
                     "Please select text in the document to read aloud.",
                 )
                 return
-            self.tts_manager.speak(sel, clean_markdown=True, tag="selection")
+            started = self.tts_manager.speak(sel, clean_markdown=True, tag="selection")
+            if not started:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
             return
 
         sheet = self._current_sheet_tab()
@@ -2258,26 +2363,51 @@ class NoteProcessorWindow(QMainWindow):
             ]
             txt = ", ".join(vals).strip()
             if not txt:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
                 QMessageBox.information(self, "Read Selection", "Selected cells are empty.")
                 return
-            self.tts_manager.speak(txt, clean_markdown=False, tag="selection")
+            started = self.tts_manager.speak(txt, clean_markdown=False, tag="selection")
+            if not started:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
+            return
+
+        self.set_process_activity("dictation", False)
+        self.ribbon.setDictationState(False)
 
     def _tts_read_document(self) -> None:
         if not self._tts_ensure_available():
             return
+        self.set_process_activity("dictation", True, "Preparing document dictation...")
+        self.ribbon.setDictationState(True, "Preparing document dictation...")
+        QApplication.processEvents()
+
         doc = self._current_word_tab()
         if doc is not None:
             md = doc.get_markdown_sync(include_deleted=False, include_comments=False)
             if not md.strip():
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
                 QMessageBox.information(self, "Read Document", "The document is empty.")
                 return
-            self.tts_manager.speak(md, clean_markdown=True, tag="document")
+            started = self.tts_manager.speak(md, clean_markdown=True, tag="document")
+            if not started:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
             return
 
         sheet = self._current_sheet_tab()
         if sheet is not None:
             ctx = sheet.get_ai_context()
-            self.tts_manager.speak(ctx, clean_markdown=True, tag="document")
+            started = self.tts_manager.speak(ctx, clean_markdown=True, tag="document")
+            if not started:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
+            return
+
+        self.set_process_activity("dictation", False)
+        self.ribbon.setDictationState(False)
 
     def _tts_read_last_ai(self) -> None:
         if not self._tts_ensure_available():
@@ -2286,7 +2416,13 @@ class NoteProcessorWindow(QMainWindow):
         if not reply:
             QMessageBox.information(self, "Read AI Reply", "No assistant reply is available yet.")
             return
-        self.tts_manager.speak(reply, clean_markdown=True, tag="ai_reply")
+        self.set_process_activity("dictation", True, "Preparing AI reply dictation...")
+        self.ribbon.setDictationState(True, "Preparing AI reply dictation...")
+        QApplication.processEvents()
+        started = self.tts_manager.speak(reply, clean_markdown=True, tag="ai_reply")
+        if not started:
+            self.set_process_activity("dictation", False)
+            self.ribbon.setDictationState(False)
 
     # ------------------------------------------------------------------ Theme & Zoom
 
@@ -2570,6 +2706,7 @@ class NoteProcessorWindow(QMainWindow):
         if self.tts_manager is not None:
             try:
                 self.tts_manager.remove_status_listener(self._on_tts_status_threadsafe)
+                self.tts_manager.remove_state_listener(self._on_tts_state_threadsafe)
                 self.tts_manager.stop()
             except Exception:
                 pass

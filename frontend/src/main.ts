@@ -339,10 +339,7 @@ function setZoom(pct: number): number {
   if (!Number.isFinite(raw) || raw <= 0) return Math.round(currentZoom * 100);
   const scale = raw >= 10 ? raw / 100 : raw;
   currentZoom = Math.min(3.0, Math.max(0.25, scale));
-  document.documentElement.style.setProperty('--zoom', String(currentZoom));
-  if (pageSheetEl) {
-    pageSheetEl.style.zoom = String(currentZoom);
-  }
+  document.documentElement.style.setProperty('--zoom', '1');
   return Math.round(currentZoom * 100);
 }
 
@@ -359,6 +356,7 @@ const _THEME_CSS_VARS = [
   '--table-stripe-bg',
   '--table-border',
   '--table-selected-bg',
+  '--selection-bg',
   '--blockquote-bg',
 ] as const;
 
@@ -399,6 +397,8 @@ function setTheme(themeObj: string | Record<string, unknown>): void {
       table_border: '--table-border',
       tableSelectedBg: '--table-selected-bg',
       table_selected_bg: '--table-selected-bg',
+      selectionBg: '--selection-bg',
+      selection_bg: '--selection-bg',
       blockquoteBg: '--blockquote-bg',
       blockquote_bg: '--blockquote-bg',
     };

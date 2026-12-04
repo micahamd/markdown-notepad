@@ -398,17 +398,9 @@ export const ResizableImage = Image.extend({
       let latestW = 0;
       let latestH = 0;
 
-      const getZoom = () => {
-        const sheet = document.getElementById('page-sheet');
-        if (!sheet) return 1;
-        const z = parseFloat(sheet.style.zoom || '1');
-        return Number.isFinite(z) && z > 0 ? z : 1;
-      };
-
       const onMouseMove = (ev: MouseEvent) => {
         if (!dragging) return;
-        const zoom = getZoom();
-        const dx = (ev.clientX - startX) / zoom;
+        const dx = ev.clientX - startX;
         latestW = Math.max(32, Math.round(startW + dx));
         latestH = Math.max(24, Math.round(latestW / aspectRatio));
         img.style.width = `${latestW}px`;
@@ -439,9 +431,8 @@ export const ResizableImage = Image.extend({
         ev.preventDefault();
         ev.stopPropagation();
         const rect = img.getBoundingClientRect();
-        const zoom = getZoom();
-        startW = Math.max(32, currentNode.attrs.width || Math.round(rect.width / zoom) || 200);
-        const curH = Math.max(24, currentNode.attrs.height || Math.round(rect.height / zoom) || 150);
+        startW = Math.max(32, currentNode.attrs.width || Math.round(rect.width) || 200);
+        const curH = Math.max(24, currentNode.attrs.height || Math.round(rect.height) || 150);
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           aspectRatio = img.naturalWidth / img.naturalHeight;
         } else {

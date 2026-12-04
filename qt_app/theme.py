@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 SETTINGS_PATH = Path.home() / ".markitdown_notepad_settings.json"
+_ICONS_DIR = Path(__file__).resolve().parent / "assets" / "icons"
 
 THEME_PALETTES: Dict[str, Dict[str, str]] = {
     "Royal Purple": {
@@ -300,6 +301,7 @@ def build_web_theme_payload(settings: Dict[str, Any]) -> Dict[str, Any]:
     table_border = _shade_hex(desk_bg, -0.18) if not dark else "#334155"
     table_selected_bg = f"rgba({r}, {g}, {b}, 0.18)"
     blockquote_bg = _shade_hex(accent, 0.95) if not dark else f"rgba({r}, {g}, {b}, 0.10)"
+    selection_bg = f"rgba({r}, {g}, {b}, 0.28)" if dark else f"rgba({r}, {g}, {b}, 0.22)"
 
     return {
         "mode": "dark" if dark else "light",
@@ -322,6 +324,7 @@ def build_web_theme_payload(settings: Dict[str, Any]) -> Dict[str, Any]:
         "table_border": table_border,
         "table_selected_bg": table_selected_bg,
         "blockquote_bg": blockquote_bg,
+        "selection_bg": selection_bg,
     }
 
 
@@ -364,6 +367,10 @@ def build_qt_stylesheet(settings: Dict[str, Any]) -> str:
         scroll_thumb = _shade_hex(desk_bg, -0.22)
         table_alt = _shade_hex(ribbon_bg, 0.45)
         table_hdr = ribbon_bg
+
+    chevron_icon = (_ICONS_DIR / ("chevron-down-light.png" if dark else "chevron-down-dark.png")).as_posix()
+    dropdown_bg = _shade_hex(ribbon_bg, 0.14 if dark else -0.06)
+    dropdown_hover_bg = hover_bg
 
     return f"""
 QMainWindow, QDialog {{
@@ -458,18 +465,27 @@ QToolButton::menu-indicator {{
 }}
 
 QToolButton[popupMode="1"] {{
-    padding-right: 16px;
+    padding-right: 22px;
 }}
 
 QToolButton::menu-button {{
-    width: 14px;
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 18px;
+    background-color: {dropdown_bg};
     border-left: 1px solid {border};
     border-top-right-radius: 4px;
     border-bottom-right-radius: 4px;
 }}
 
 QToolButton::menu-button:hover {{
-    background-color: {hover_bg};
+    background-color: {dropdown_hover_bg};
+}}
+
+QToolButton::menu-arrow {{
+    image: url("{chevron_icon}");
+    width: 9px;
+    height: 9px;
 }}
 
 QPushButton {{
@@ -542,7 +558,7 @@ QComboBox {{
     color: {fg};
     border: 1px solid {border};
     border-radius: 4px;
-    padding: 2px 6px;
+    padding: 2px 26px 2px 7px;
     min-height: 22px;
 }}
 
@@ -551,8 +567,23 @@ QComboBox:hover {{
 }}
 
 QComboBox::drop-down {{
-    border: none;
-    width: 18px;
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    background-color: {dropdown_bg};
+    border-left: 1px solid {border};
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+}}
+
+QComboBox::drop-down:hover {{
+    background-color: {dropdown_hover_bg};
+}}
+
+QComboBox::down-arrow {{
+    image: url("{chevron_icon}");
+    width: 10px;
+    height: 10px;
 }}
 
 QComboBox QAbstractItemView {{

@@ -23,6 +23,7 @@ body[data-theme='light'] {
   --table-header-bg: #f1f5f9;
   --table-stripe-bg: #f8fafc;
   --table-selected-bg: rgba(37, 99, 235, 0.12);
+  --selection-bg: rgba(37, 99, 235, 0.22);
   --editor-font: 'Calibri', 'Segoe UI', Georgia, sans-serif;
   --editor-font-size: 11.5pt;
   --tc-ins-fg: #065f46;
@@ -64,6 +65,7 @@ body[data-theme='dark'] {
   --table-header-bg: #243044;
   --table-stripe-bg: rgba(255, 255, 255, 0.035);
   --table-selected-bg: rgba(96, 165, 250, 0.22);
+  --selection-bg: rgba(96, 165, 250, 0.30);
   --tc-ins-fg: #6ee7b7;
   --tc-ins-bg: rgba(16, 185, 129, 0.18);
   --tc-ins-line: #34d399;
@@ -132,7 +134,6 @@ body {
   border-radius: 2px;
   display: flex;
   flex-direction: column;
-  zoom: var(--zoom);
   transition: width 160ms ease, box-shadow 160ms ease;
 }
 
@@ -293,6 +294,13 @@ body {
   color: var(--page-fg);
   word-wrap: break-word;
   overflow-wrap: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.ProseMirror ::selection {
+  background: var(--selection-bg, var(--table-selected-bg));
 }
 
 .ProseMirror p.is-editor-empty:first-child::before {
@@ -979,7 +987,6 @@ body[data-theme='dark'] .sheet-break-band {
     min-height: auto !important;
     box-shadow: none !important;
     border: none !important;
-    zoom: 1 !important;
     background: #ffffff !important;
     color: #000000 !important;
   }

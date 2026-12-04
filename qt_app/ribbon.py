@@ -364,10 +364,12 @@ class WordRibbon(QWidget):
         qa_read_menu.addAction("Dictation Properties...", lambda: self.actionTriggered.emit("tts_properties", None))
         btn_qa_read.setMenu(qa_read_menu)
         lay.addWidget(btn_qa_read)
+        self._qa_read_btn = btn_qa_read
 
         btn_qa_stop = self._make_btn("⏹ Stop", "Stop active voice dictation")
         btn_qa_stop.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
         lay.addWidget(btn_qa_stop)
+        self._qa_stop_btn = btn_qa_stop
 
         self._qa_theme_btn = self._make_btn(
             "Theme: Light", "Toggle Light / Dark Theme or Choose Preset"
@@ -436,7 +438,7 @@ class WordRibbon(QWidget):
         self._font_size_cb.addItems(_FONT_SIZES)
         self._font_size_cb.setCurrentText("11")
         self._font_size_cb.setFixedHeight(26)
-        self._font_size_cb.setFixedWidth(58)
+        self._font_size_cb.setFixedWidth(68)
         self._font_size_cb.setToolTip("Font Size (pt)")
         self._font_size_cb.textActivated.connect(self._on_font_size_selected)
         font_top.addWidget(self._font_size_cb)
@@ -481,7 +483,7 @@ class WordRibbon(QWidget):
         ):
             fmt_btn.setFixedSize(28, 24)
 
-        self._color_btn = self._make_btn("A", "Font Color", min_width=40)
+        self._color_btn = self._make_btn("A", "Font Color", min_width=54)
         self._color_btn.setIcon(_color_swatch_icon(self._current_font_color))
         self._color_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._color_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -492,7 +494,7 @@ class WordRibbon(QWidget):
         self._color_btn.setMenu(color_menu)
         font_bot.addWidget(self._color_btn)
 
-        self._highlight_btn = self._make_btn("Highlight", "Text Highlight Color", min_width=76)
+        self._highlight_btn = self._make_btn("Highlight", "Text Highlight Color", min_width=90)
         self._highlight_btn.setIcon(_color_swatch_icon(self._current_highlight_color))
         self._highlight_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._highlight_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -534,7 +536,7 @@ class WordRibbon(QWidget):
         self._line_spacing_cb.addItems(_LINE_SPACINGS)
         self._line_spacing_cb.setCurrentText("1.15")
         self._line_spacing_cb.setFixedHeight(26)
-        self._line_spacing_cb.setFixedWidth(64)
+        self._line_spacing_cb.setFixedWidth(74)
         self._line_spacing_cb.setToolTip("Line Spacing")
         self._line_spacing_cb.textActivated.connect(self._on_line_spacing_selected)
         para_top.addWidget(self._line_spacing_cb)
@@ -627,10 +629,12 @@ class WordRibbon(QWidget):
         btn_home_read = self._make_btn("🔊 Read Selection", "Read selected text aloud")
         btn_home_read.clicked.connect(lambda: self.actionTriggered.emit("tts_read_selection", None))
         ai_bot.addWidget(btn_home_read)
+        self._home_read_btn = btn_home_read
 
         btn_home_stop = self._make_btn("⏹ Stop", "Stop active dictation")
         btn_home_stop.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
         ai_bot.addWidget(btn_home_stop)
+        self._home_stop_btn = btn_home_stop
         grp_ai_voice.body_layout.addLayout(ai_bot)
         lay.addWidget(grp_ai_voice)
 
@@ -956,7 +960,7 @@ class WordRibbon(QWidget):
         self._zoom_cb.addItems(_ZOOM_LEVELS)
         self._zoom_cb.setCurrentText("100%")
         self._zoom_cb.setFixedHeight(26)
-        self._zoom_cb.setFixedWidth(74)
+        self._zoom_cb.setFixedWidth(84)
         self._zoom_cb.setToolTip("Page Zoom")
         self._zoom_cb.textActivated.connect(self._on_zoom_selected)
         z_row.addWidget(self._zoom_cb)
@@ -1013,18 +1017,22 @@ class WordRibbon(QWidget):
         btn_read_sel = self._make_btn("🔊 Read Selection", "Read selected text aloud")
         btn_read_sel.clicked.connect(lambda: self.actionTriggered.emit("tts_read_selection", None))
         tts_row.addWidget(btn_read_sel)
+        self._tts_read_sel_btn = btn_read_sel
 
         btn_read_doc = self._make_btn("📖 Read Document", "Read entire document aloud")
         btn_read_doc.clicked.connect(lambda: self.actionTriggered.emit("tts_read_doc", None))
         tts_row.addWidget(btn_read_doc)
+        self._tts_read_doc_btn = btn_read_doc
 
         btn_read_ai = self._make_btn("💬 Read AI Reply", "Read latest AI reply aloud")
         btn_read_ai.clicked.connect(lambda: self.actionTriggered.emit("tts_read_ai", None))
         tts_row.addWidget(btn_read_ai)
+        self._tts_read_ai_btn = btn_read_ai
 
         btn_stop = self._make_btn("⏹ Stop", "Stop active voice dictation")
         btn_stop.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
         tts_row.addWidget(btn_stop)
+        self._tts_stop_btn = btn_stop
 
         btn_props = self._make_btn("⚙ Dictation Properties...", "Configure TTS voice, cloning (.npz), speed, and device")
         btn_props.clicked.connect(lambda: self.actionTriggered.emit("tts_properties", None))
@@ -1306,3 +1314,21 @@ class WordRibbon(QWidget):
                 btn.setChecked(bool(val))
             finally:
                 btn.blockSignals(False)
+
+    def setDictationState(self, active: bool, stage_text: str = "") -> None:
+        """Update ribbon dictation indicators, tooltips, and stop-button emphasis."""
+        stop_buttons = (self._qa_stop_btn, self._home_stop_btn, self._tts_stop_btn)
+        if active:
+            self._qa_read_btn.setText("🔊 Dictating...")
+            if stage_text:
+                for btn in (self._qa_read_btn, self._home_read_btn, self._tts_read_sel_btn):
+                    btn.setToolTip(stage_text)
+            for stop_btn in stop_buttons:
+                stop_btn.setStyleSheet("QToolButton { color: #dc2626; font-weight: 700; }")
+        else:
+            self._qa_read_btn.setText("🔊 Read")
+            self._qa_read_btn.setToolTip("Voice Dictation (Click to Read Selection)")
+            self._home_read_btn.setToolTip("Read selected text aloud")
+            self._tts_read_sel_btn.setToolTip("Read selected text aloud")
+            for stop_btn in stop_buttons:
+                stop_btn.setStyleSheet("")
