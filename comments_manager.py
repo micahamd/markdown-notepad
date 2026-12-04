@@ -7,8 +7,17 @@ import os
 import re
 import shutil
 import tempfile
-import tkinter as tk
-from tkinter import simpledialog, ttk
+try:
+    import tkinter as tk
+    from tkinter import simpledialog, ttk
+    TKINTER_AVAILABLE = True
+except ImportError:
+    tk = None
+    simpledialog = None
+    ttk = None
+    TKINTER_AVAILABLE = False
+
+_TK_FRAME_BASE = ttk.Frame if TKINTER_AVAILABLE else object
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 import zipfile
 
@@ -1043,7 +1052,7 @@ def _format_short_date(raw_date: str) -> str:
     return text
 
 
-class CommentsPanel(ttk.Frame):
+class CommentsPanel(_TK_FRAME_BASE):
     """Themed sidebar panel displaying threaded document comments and replies."""
 
     def __init__(
@@ -1624,7 +1633,7 @@ class CommentsPanel(ttk.Frame):
 
     def _build_reply_row(
         self,
-        parent: tk.Frame,
+        parent: "tk.Frame",
         tid: str,
         reply: dict,
         card_bg: str,
@@ -1698,7 +1707,7 @@ class CommentsPanel(ttk.Frame):
         self._reply_open_tid = None if self._reply_open_tid == tid else tid
         self._render_cards()
 
-    def _build_inline_reply_row(self, card: tk.Frame, tid: str, card_bg: str):
+    def _build_inline_reply_row(self, card: "tk.Frame", tid: str, card_bg: str):
         pal = self._palette
         row = tk.Frame(card, bg=card_bg, pady=4)
         row.pack(fill=tk.X, pady=(4, 0))

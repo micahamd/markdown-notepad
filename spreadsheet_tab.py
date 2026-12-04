@@ -17,9 +17,24 @@ import math
 import os
 import re
 from typing import Dict, List, Tuple, Any, Optional, Set, Union, Callable
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, colorchooser
-import tkinter.font as tkfont
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog, colorchooser
+    import tkinter.font as tkfont
+    TKINTER_AVAILABLE = True
+except ImportError:
+    tk = None
+    ttk = None
+    messagebox = None
+    filedialog = None
+    colorchooser = None
+    tkfont = None
+    TKINTER_AVAILABLE = False
+
+_TK_TOPLEVEL_BASE = tk.Toplevel if TKINTER_AVAILABLE else object
+_TK_CANVAS_BASE = tk.Canvas if TKINTER_AVAILABLE else object
+_TK_TEXT_BASE = tk.Text if TKINTER_AVAILABLE else object
+_TK_FRAME_BASE = ttk.Frame if TKINTER_AVAILABLE else object
 
 try:
     import openpyxl
@@ -100,12 +115,12 @@ CELL_FONT_PALETTE: List[Tuple[str, str]] = [
 ]
 
 
-class _ColorPalettePopup(tk.Toplevel):
+class _ColorPalettePopup(_TK_TOPLEVEL_BASE):
     """Lightweight Excel-style swatch grid popup for cell Fill/Highlight or Font color."""
 
     def __init__(
         self,
-        anchor_widget: tk.Widget,
+        anchor_widget: "tk.Widget",
         palette: List[Tuple[str, str]],
         reset_label: str,
         on_select: Callable[[Optional[str]], None],
@@ -1950,7 +1965,7 @@ class FormulaEngine:
 # Virtualized 2D Canvas Grid Widget
 # =============================================================================
 
-class SpreadsheetGrid(tk.Canvas):
+class SpreadsheetGrid(_TK_CANVAS_BASE):
     """High-performance virtualized 2D canvas grid with Royal Purple accents."""
 
     DEFAULT_COL_WIDTH = 88
@@ -2132,7 +2147,7 @@ class SpreadsheetGrid(tk.Canvas):
         weight: str = "normal",
         slant: str = "roman",
         underline: int = 0,
-    ) -> tkfont.Font:
+    ) -> "tkfont.Font":
         key = (family, size, weight, slant, int(bool(underline)))
         if key not in self._font_cache:
             self._font_cache[key] = tkfont.Font(
@@ -4815,10 +4830,10 @@ class SpreadsheetGrid(tk.Canvas):
             self.on_modified_cb()
 
 
-class FormulaBarText(tk.Text):
+class FormulaBarText(_TK_TEXT_BASE):
     """Word-wrapped multi-line formula/cell preview editor synced with a StringVar."""
 
-    def __init__(self, parent, textvariable: Optional[tk.StringVar] = None,
+    def __init__(self, parent, textvariable: Optional["tk.StringVar"] = None,
                  height_change_cb: Optional[Callable[[], None]] = None, **kwargs):
         kwargs.setdefault("wrap", tk.WORD)
         kwargs.setdefault("height", 1)
@@ -4893,7 +4908,7 @@ class FormulaBarText(tk.Text):
 # SpreadsheetTab Container (Notebook Page)
 # =============================================================================
 
-class SpreadsheetTab(ttk.Frame):
+class SpreadsheetTab(_TK_FRAME_BASE):
     """Complete Excel-like spreadsheet tab with formula bar, grid, and AI bridge."""
 
     def __init__(self, parent, theme: Optional[Dict] = None, on_modified_callback: Optional[Callable] = None,
@@ -6466,7 +6481,7 @@ class SpreadsheetPatchParser:
         return patches
 
 
-class SpreadsheetDiffDialog(tk.Toplevel):
+class SpreadsheetDiffDialog(_TK_TOPLEVEL_BASE):
     """Side-by-side or tabular preview dialog for reviewing proposed AI spreadsheet changes."""
 
     def __init__(self, parent, tab: SpreadsheetTab, patches: Dict[str, str], on_apply: Optional[Callable] = None):

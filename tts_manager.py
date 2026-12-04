@@ -26,8 +26,18 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+    TKINTER_AVAILABLE = True
+except ImportError:
+    tk = None
+    ttk = None
+    messagebox = None
+    filedialog = None
+    TKINTER_AVAILABLE = False
+
+_TK_TOPLEVEL_BASE = tk.Toplevel if TKINTER_AVAILABLE else object
 
 REVERB_TTS_AVAILABLE = importlib.util.find_spec("reverb_tts") is not None
 TORCH_AVAILABLE = importlib.util.find_spec("torch") is not None
@@ -1416,7 +1426,7 @@ def get_tts_manager() -> ReverbTTSManager:
 # Dictation Properties Dialog
 # =============================================================================
 
-class DictationPropertiesDialog(tk.Toplevel):
+class DictationPropertiesDialog(_TK_TOPLEVEL_BASE):
     """Configuration dialog for Reverb-TTS speakers, languages, voice cloning, and parameters."""
 
     def __init__(

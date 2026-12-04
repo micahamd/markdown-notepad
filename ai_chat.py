@@ -29,8 +29,22 @@ from typing import List, Dict, Any, Optional, Callable, Iterator, Tuple
 from dataclasses import dataclass, field, asdict
 from abc import ABC, abstractmethod
 import uuid
-import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext, filedialog, font, simpledialog
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, scrolledtext, filedialog, font, simpledialog
+    TKINTER_AVAILABLE = True
+except ImportError:
+    tk = None
+    ttk = None
+    messagebox = None
+    scrolledtext = None
+    filedialog = None
+    font = None
+    simpledialog = None
+    TKINTER_AVAILABLE = False
+
+_TK_TOPLEVEL_BASE = tk.Toplevel if TKINTER_AVAILABLE else object
+_TK_FRAME_BASE = tk.Frame if TKINTER_AVAILABLE else object
 
 # Try to import PIL for image handling
 try:
@@ -106,6 +120,8 @@ except ImportError:
 
 def get_available_fonts():
     """Get list of available system fonts for tkinter"""
+    if not TKINTER_AVAILABLE or font is None:
+        return []
     try:
         return sorted(font.families())
     except Exception:
@@ -3632,7 +3648,7 @@ def get_llm_client(settings: AISettings) -> Optional[LLMClient]:
 # AI Settings Dialog
 # =============================================================================
 
-class AISettingsDialog(tk.Toplevel):
+class AISettingsDialog(_TK_TOPLEVEL_BASE):
     """Dialog for configuring AI providers, generation parameters, instruction harnesses, and actions."""
 
     PROVIDER_DESCRIPTIONS = {
@@ -4791,7 +4807,7 @@ _TABLE_ROW_RE = re.compile(r'^\s*\|.*\|\s*$')
 _TABLE_SEP_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$')
 
 
-class ChatSidebar(tk.Frame):
+class ChatSidebar(_TK_FRAME_BASE):
     """
     Collapsible AI chat sidebar widget.
 
@@ -5727,7 +5743,7 @@ class ChatSidebar(tk.Frame):
         finally:
             menu.grab_release()
 
-    def _show_text_widget_context_menu(self, widget: tk.Text, event):
+    def _show_text_widget_context_menu(self, widget: "tk.Text", event):
         """Right-click Cut / Copy / Paste / Select All menu for editable chat Text widgets."""
         has_sel = bool(widget.tag_ranges(tk.SEL))
         is_normal = (str(widget.cget('state')) == tk.NORMAL)

@@ -1,0 +1,2086 @@
+"""Headless DOCX <-> ProseMirror JSON AST converter with comments, tracked changes, tables, and page setup."""
+
+import base64
+import copy
+import io
+import os
+import posixpath
+import re
+import tempfile
+import zipfile
+from typing import Any, Dict, List, Optional, Tuple
+
+from lxml import etree
+
+try:
+    from docx import Document as DocxDocument
+    from docx.enum.section import WD_ORIENT, WD_SECTION
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Cm, Inches, Pt, RGBColor
+    DOCX_AVAILABLE = True
+except ImportError:
+    DocxDocument = None  # type: ignore
+    DOCX_AVAILABLE = False
+
+import comments_manager
+
+
+# ---------------------------------------------------------------------------
+# Constants & Page Geometry
+# ---------------------------------------------------------------------------
+
+DEFAULT_PAGE_SETUP: Dict[str, Any] = {
+    'page_size': 'Letter',
+    'orientation': 'portrait',
+    'margin': 'Normal',
+    'header_text': '',
+    'footer_text': '',
+    'show_page_numbers': True,
+}
+
+PAGE_DIMENSIONS: Dict[str, Tuple[float, float]] = {
+    'Letter': (8.5, 11.0),
+    'A4': (8.27, 11.69),
+    'Legal': (8.5, 14.0),
+    'Executive': (7.25, 10.5),
+    'Narrow': (7.0, 11.0),
+    'Wide': (10.0, 11.0),
+}
+
+MARGIN_INCHES: Dict[str, float] = {
+    'Normal': 1.0,
+    'Narrow': 0.5,
+    'Wide': 1.5,
+}
+
+_PAGE_SIZE_CANON = {k.lower(): k for k in PAGE_DIMENSIONS}
+_MARGIN_CANON = {k.lower(): k for k in MARGIN_INCHES}
+
+W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
+WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+PIC_NS = 'http://schemas.openxmlformats.org/drawingml/2006/picture'
+V_NS = 'urn:schemas-microsoft-com:vml'
+W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml'
+W15_NS = 'http://schemas.microsoft.com/office/word/2012/wordml'
+XML_NS = 'http://www.w3.org/XML/1998/namespace'
+
+_TWIPS_PER_INCH = 1440.0
+_EMU_PER_PX = 9525.0
+
+_MONO_FONTS = {
+    'consolas', 'courier new', 'courier', 'monaco', 'menlo',
+    'cascadia mono', 'cascadia code', 'fira code', 'jetbrains mono',
+    'lucida console', 'dejavu sans mono',
+}
+
+_HIGHLIGHT_TO_HEX = {
+    'yellow': '#fef08a',
+    'green': '#bbf7d0',
+    'cyan': '#a5f3fc',
+    'magenta': '#f5d0fe',
+    'blue': '#bfdbfe',
+    'red': '#fecaca',
+    'darkblue': '#93c5fd',
+    'darkcyan': '#67e8f9',
+    'darkgreen': '#86efac',
+    'darkmagenta': '#e879f9',
+    'darkred': '#fca5a5',
+    'darkyellow': '#fde047',
+    'darkgray': '#d1d5db',
+    'lightgray': '#e5e7eb',
+    'black': '#334155',
+}
+
+_MIME_BY_EXT = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.webp': 'image/webp',
+    '.svg': 'image/svg+xml',
+    '.tif': 'image/tiff',
+    '.tiff': 'image/tiff',
+}
+
+_ORDERED_NUM_FMTS = {
+    'decimal', 'lowerletter', 'upperletter', 'lowerroman',
+    'upperroman', 'decimalzero', 'ordinal', 'cardinaltext',
+    'ordinaltext', 'chineseCounting', 'ideographDigital',
+}
+
+
+def _wtag(local: str) -> str:
+    return f'{{{W_NS}}}{local}'
+
+
+def _normalize_hex(val: Optional[str]) -> Optional[str]:
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s.startswith('#'):
+        s = '#' + s
+    m = re.fullmatch(r'#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})', s)
+    if not m:
+        return None
+    h = m.group(1).lower()
+    if len(h) == 3:
+        h = ''.join(ch * 2 for ch in h)
+    return f'#{h}'
+
+
+def _is_bool_prop_on(el: Optional[etree._Element]) -> bool:
+    if el is None:
+        return False
+    val = el.get(_wtag('val'))
+    if val is None:
+        return True
+    return val.strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def _safe_int(val: Optional[str], default: Optional[int] = None) -> Optional[int]:
+    if val is None:
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# DOCX -> ProseMirror Helpers
+# ---------------------------------------------------------------------------
+
+def _build_cid_to_thread_id(
+    zf: zipfile.ZipFile,
+    names: set,
+    parser: etree.XMLParser,
+    doc_root: Optional[etree._Element],
+) -> Dict[str, str]:
+    """Map every Word numeric comment w:id to canonical root thread ID ('c1', 'c2', ...)."""
+    if 'word/comments.xml' not in names:
+        return {}
+    try:
+        comments_root = etree.fromstring(zf.read('word/comments.xml'), parser)
+    except Exception:
+        return {}
+
+    ext_by_para: Dict[str, Tuple[Optional[str], bool]] = {}
+    if 'word/commentsExtended.xml' in names:
+        try:
+            ext_root = etree.fromstring(zf.read('word/commentsExtended.xml'), parser)
+            for ns in dict.fromkeys((W15_NS, comments_manager.W15_NS)):
+                for ex in ext_root.findall(f'.//{{{ns}}}commentEx'):
+                    pid = ex.get(f'{{{ns}}}paraId')
+                    if pid:
+                        ext_by_para[pid] = (
+                            ex.get(f'{{{ns}}}paraIdParent'),
+                            ex.get(f'{{{ns}}}done', '0') in ('1', 'true', 'True'),
+                        )
+        except Exception:
+            pass
+
+    doc_order_map: Dict[str, int] = {}
+    if doc_root is not None:
+        _, _, _, doc_order_map = comments_manager._walk_document_xml(doc_root)
+
+    raw_comments: Dict[str, dict] = {}
+    para_id_to_cid: Dict[str, str] = {}
+    cid_para_ids: Dict[str, List[str]] = {}
+    xml_order: List[str] = []
+
+    for xml_idx, c_el in enumerate(comments_root.findall(f'.//{_wtag("comment")}')):
+        cid = c_el.get(_wtag('id'))
+        if cid is None:
+            continue
+        p_ids: List[str] = []
+        for p_el in c_el.findall(_wtag('p')):
+            pid = p_el.get(f'{{{W14_NS}}}paraId')
+            if pid:
+                para_id_to_cid[pid] = cid
+                p_ids.append(pid)
+        raw_comments[cid] = {'xml_idx': xml_idx}
+        cid_para_ids[cid] = p_ids
+        xml_order.append(cid)
+
+    if not raw_comments:
+        return {}
+
+    def _find_parent_pid(cid: str) -> Optional[str]:
+        for pid in reversed(cid_para_ids.get(cid, [])):
+            if pid in ext_by_para:
+                return ext_by_para[pid][0]
+        return None
+
+    def _resolve_root(cid: str) -> str:
+        cur = cid
+        visited = {cur}
+        while True:
+            parent_pid = _find_parent_pid(cur)
+            if not parent_pid:
+                break
+            parent_cid = para_id_to_cid.get(parent_pid)
+            if not parent_cid or parent_cid in visited or parent_cid not in raw_comments:
+                break
+            visited.add(parent_cid)
+            cur = parent_cid
+        return cur
+
+    grouped: Dict[str, List[str]] = {}
+    for cid in xml_order:
+        rc = _resolve_root(cid)
+        grouped.setdefault(rc, []).append(cid)
+
+    ordered_roots = sorted(
+        grouped.keys(),
+        key=lambda rc: (
+            doc_order_map.get(rc, 10**9),
+            raw_comments[rc]['xml_idx'],
+        ),
+    )
+
+    cid_to_thread: Dict[str, str] = {}
+    for t_idx, rc in enumerate(ordered_roots, start=1):
+        tid = f'c{t_idx}'
+        for cid in grouped[rc]:
+            cid_to_thread[cid] = tid
+    return cid_to_thread
+
+
+def _parse_rels(zf: zipfile.ZipFile, names: set, parser: etree.XMLParser) -> Dict[str, Dict[str, str]]:
+    rels: Dict[str, Dict[str, str]] = {}
+    rel_path = 'word/_rels/document.xml.rels'
+    if rel_path not in names:
+        return rels
+    try:
+        root = etree.fromstring(zf.read(rel_path), parser)
+        for el in root.findall(f'{{{REL_NS}}}Relationship'):
+            rid = el.get('Id')
+            if rid:
+                rels[rid] = {
+                    'target': el.get('Target') or '',
+                    'type': el.get('Type') or '',
+                    'target_mode': el.get('TargetMode') or '',
+                }
+    except Exception:
+        pass
+    return rels
+
+
+def _parse_styles(zf: zipfile.ZipFile, names: set, parser: etree.XMLParser) -> Dict[str, str]:
+    """Return mapping of styleId -> lowercased style name."""
+    styles: Dict[str, str] = {}
+    if 'word/styles.xml' not in names:
+        return styles
+    try:
+        root = etree.fromstring(zf.read('word/styles.xml'), parser)
+        for st in root.findall(_wtag('style')):
+            sid = st.get(_wtag('styleId'))
+            name_el = st.find(_wtag('name'))
+            sname = (name_el.get(_wtag('val')) if name_el is not None else '') or ''
+            if sid:
+                styles[sid] = (sname or sid).strip().lower()
+    except Exception:
+        pass
+    return styles
+
+
+def _parse_style_num_prs(zf: zipfile.ZipFile, names: set, parser: etree.XMLParser) -> Dict[str, Tuple[str, int]]:
+    """Return mapping of styleId -> (numId, ilvl) for paragraph styles carrying <w:numPr>."""
+    style_nums: Dict[str, Tuple[str, int]] = {}
+    if 'word/styles.xml' not in names:
+        return style_nums
+    try:
+        root = etree.fromstring(zf.read('word/styles.xml'), parser)
+        based_on: Dict[str, str] = {}
+        for st in root.findall(_wtag('style')):
+            sid = st.get(_wtag('styleId'))
+            if not sid:
+                continue
+            bo_el = st.find(_wtag('basedOn'))
+            if bo_el is not None:
+                bo_val = bo_el.get(_wtag('val'))
+                if bo_val:
+                    based_on[sid] = bo_val
+            ppr = st.find(_wtag('pPr'))
+            if ppr is not None:
+                num_pr = ppr.find(_wtag('numPr'))
+                if num_pr is not None:
+                    nid_el = num_pr.find(_wtag('numId'))
+                    ilvl_el = num_pr.find(_wtag('ilvl'))
+                    nid = nid_el.get(_wtag('val')) if nid_el is not None else None
+                    if nid and nid != '0':
+                        ilvl = _safe_int(ilvl_el.get(_wtag('val')) if ilvl_el is not None else None, 0) or 0
+                        style_nums[sid] = (nid, ilvl)
+        # Resolve one-hop/multi-hop basedOn inheritance when child style omits numPr
+        for sid in list(based_on.keys()):
+            if sid in style_nums:
+                continue
+            cur = based_on.get(sid)
+            seen = {sid}
+            while cur and cur not in seen:
+                if cur in style_nums:
+                    style_nums[sid] = style_nums[cur]
+                    break
+                seen.add(cur)
+                cur = based_on.get(cur)
+    except Exception:
+        pass
+    return style_nums
+
+
+def _parse_numbering(zf: zipfile.ZipFile, names: set, parser: etree.XMLParser) -> Dict[str, Dict[int, str]]:
+    """Return mapping of numId -> {ilvl: 'orderedList' | 'bulletList'}."""
+    result: Dict[str, Dict[int, str]] = {}
+    if 'word/numbering.xml' not in names:
+        return result
+    try:
+        root = etree.fromstring(zf.read('word/numbering.xml'), parser)
+    except Exception:
+        return result
+
+    abstract_lvls: Dict[str, Dict[int, str]] = {}
+    for ab in root.findall(_wtag('abstractNum')):
+        ab_id = ab.get(_wtag('abstractNumId'))
+        if ab_id is None:
+            continue
+        lvl_map: Dict[int, str] = {}
+        for lvl in ab.findall(_wtag('lvl')):
+            ilvl = _safe_int(lvl.get(_wtag('ilvl')), 0) or 0
+            fmt_el = lvl.find(_wtag('numFmt'))
+            fmt_val = (fmt_el.get(_wtag('val')) if fmt_el is not None else 'bullet') or 'bullet'
+            list_type = 'orderedList' if fmt_val.strip().lower() in _ORDERED_NUM_FMTS else 'bulletList'
+            lvl_map[ilvl] = list_type
+        abstract_lvls[ab_id] = lvl_map
+
+    for num in root.findall(_wtag('num')):
+        num_id = num.get(_wtag('numId'))
+        if num_id is None:
+            continue
+        ab_ref = num.find(_wtag('abstractNumId'))
+        ab_id = ab_ref.get(_wtag('val')) if ab_ref is not None else None
+        lvl_map = dict(abstract_lvls.get(ab_id or '', {}))
+        for ov in num.findall(_wtag('lvlOverride')):
+            ilvl = _safe_int(ov.get(_wtag('ilvl')), 0) or 0
+            lvl = ov.find(_wtag('lvl'))
+            if lvl is not None:
+                fmt_el = lvl.find(_wtag('numFmt'))
+                if fmt_el is not None:
+                    fmt_val = fmt_el.get(_wtag('val')) or 'bullet'
+                    lvl_map[ilvl] = 'orderedList' if fmt_val.strip().lower() in _ORDERED_NUM_FMTS else 'bulletList'
+        result[num_id] = lvl_map
+    return result
+
+
+def _detect_page_size(w_in: float, h_in: float) -> str:
+    short_in, long_in = min(w_in, h_in), max(w_in, h_in)
+    best_name = 'Letter'
+    best_dist = 999.0
+    for name, (pw, ph) in PAGE_DIMENSIONS.items():
+        ps, pl = min(pw, ph), max(pw, ph)
+        dist = abs(short_in - ps) + abs(long_in - pl)
+        if dist < best_dist:
+            best_dist = dist
+            best_name = name
+    return best_name if best_dist <= 0.4 else 'Letter'
+
+
+def _detect_margin_name(margin_in: float) -> str:
+    if margin_in < 0.72:
+        return 'Narrow'
+    if margin_in >= 1.25:
+        return 'Wide'
+    return 'Normal'
+
+
+def _extract_sectpr_orientation(sect_pr: Optional[etree._Element]) -> Optional[str]:
+    if sect_pr is None:
+        return None
+    pg_sz = sect_pr.find(_wtag('pgSz'))
+    if pg_sz is None:
+        return None
+    orient = (pg_sz.get(_wtag('orient')) or '').strip().lower()
+    if orient in ('portrait', 'landscape'):
+        return orient
+    w = _safe_int(pg_sz.get(_wtag('w')))
+    h = _safe_int(pg_sz.get(_wtag('h')))
+    if w and h:
+        return 'landscape' if w > h else 'portrait'
+    return None
+
+
+def _extract_hf_text_and_page_flag(xml_bytes: bytes, parser: etree.XMLParser) -> Tuple[str, bool]:
+    """Extract clean header/footer text (excluding PAGE/NUMPAGES field artifacts) and detect PAGE field."""
+    try:
+        root = etree.fromstring(xml_bytes, parser)
+    except Exception:
+        return '', False
+
+    has_page_field = False
+    para_texts: List[str] = []
+
+    for p_el in root.findall(f'.//{_wtag("p")}'):
+        chunks: List[str] = []
+        in_field = False
+        in_page_num_result = False
+        field_instr_buf = ''
+
+        for el in p_el.iter():
+            tag = el.tag
+            if tag == _wtag('fldSimple'):
+                instr = (el.get(_wtag('instr')) or '').upper()
+                if 'PAGE' in instr:
+                    has_page_field = True
+            elif tag == _wtag('fldChar'):
+                ftype = (el.get(_wtag('fldCharType')) or '').lower()
+                if ftype == 'begin':
+                    in_field = True
+                    in_page_num_result = False
+                    field_instr_buf = ''
+                elif ftype == 'separate':
+                    if 'PAGE' in field_instr_buf.upper():
+                        has_page_field = True
+                        in_page_num_result = True
+                elif ftype == 'end':
+                    in_field = False
+                    in_page_num_result = False
+                    field_instr_buf = ''
+            elif tag == _wtag('instrText'):
+                txt = el.text or ''
+                field_instr_buf += txt
+                if 'PAGE' in txt.upper():
+                    has_page_field = True
+            elif tag == _wtag('t'):
+                if not in_page_num_result:
+                    chunks.append(el.text or '')
+            elif tag == _wtag('tab'):
+                if not in_page_num_result:
+                    chunks.append(' ')
+
+        line = ''.join(chunks).strip()
+        # Clean leftover "Page  of " scaffolding when PAGE/NUMPAGES fields were stripped
+        if has_page_field and re.fullmatch(r'(?:page|p\.?)?\s*(?:of\s*)?', line, re.IGNORECASE):
+            line = ''
+        if line:
+            para_texts.append(line)
+
+    return ' '.join(para_texts).strip(), has_page_field
+
+
+def _collect_body_sect_orients(body: Optional[etree._Element]) -> List[Optional[str]]:
+    """Collect orientations for every <w:sectPr> in <w:body> in section order."""
+    if body is None:
+        return []
+    orients: List[Optional[str]] = []
+    for child in body:
+        if child.tag == _wtag('p'):
+            ppr = child.find(_wtag('pPr'))
+            if ppr is not None:
+                sp = ppr.find(_wtag('sectPr'))
+                if sp is not None:
+                    orients.append(_extract_sectpr_orientation(sp))
+        elif child.tag == _wtag('sectPr'):
+            orients.append(_extract_sectpr_orientation(child))
+    return orients
+
+
+def _parse_page_setup(
+    zf: zipfile.ZipFile,
+    names: set,
+    parser: etree.XMLParser,
+    body: Optional[etree._Element],
+    rels: Dict[str, Dict[str, str]],
+) -> Dict[str, Any]:
+    setup = copy.deepcopy(DEFAULT_PAGE_SETUP)
+    sect_pr = body.find(_wtag('sectPr')) if body is not None else None
+    all_orients = _collect_body_sect_orients(body)
+    if sect_pr is not None:
+        pg_sz = sect_pr.find(_wtag('pgSz'))
+        if pg_sz is not None:
+            w_tw = _safe_int(pg_sz.get(_wtag('w')))
+            h_tw = _safe_int(pg_sz.get(_wtag('h')))
+            if w_tw and h_tw:
+                setup['page_size'] = _detect_page_size(w_tw / _TWIPS_PER_INCH, h_tw / _TWIPS_PER_INCH)
+            orient = _extract_sectpr_orientation(sect_pr)
+            if orient:
+                setup['orientation'] = orient
+
+        pg_mar = sect_pr.find(_wtag('pgMar'))
+        if pg_mar is not None:
+            left_tw = _safe_int(pg_mar.get(_wtag('left')))
+            top_tw = _safe_int(pg_mar.get(_wtag('top')))
+            ref_tw = left_tw if left_tw is not None else top_tw
+            if ref_tw is not None:
+                setup['margin'] = _detect_margin_name(ref_tw / _TWIPS_PER_INCH)
+
+    # First section determines initial document orientation in multi-section docs
+    if all_orients and all_orients[0] in ('portrait', 'landscape'):
+        setup['orientation'] = all_orients[0]
+
+    header_parts: List[str] = []
+    footer_parts: List[str] = []
+    if sect_pr is not None:
+        for ref_tag, bucket in ((_wtag('headerReference'), header_parts), (_wtag('footerReference'), footer_parts)):
+            for ref in sect_pr.findall(ref_tag):
+                rid = ref.get(f'{{{R_NS}}}id')
+                if rid and rid in rels:
+                    target = rels[rid]['target'].lstrip('/')
+                    if not target.startswith('word/'):
+                        target = posixpath.normpath(posixpath.join('word', target))
+                    if target in names:
+                        bucket.append(target)
+
+    if not header_parts:
+        header_parts = sorted(n for n in names if re.fullmatch(r'word/header\d*\.xml', n))
+    if not footer_parts:
+        footer_parts = sorted(n for n in names if re.fullmatch(r'word/footer\d*\.xml', n))
+
+    saw_page_field = False
+    saw_hf_xml = False
+    for hp in header_parts:
+        saw_hf_xml = True
+        txt, has_pg = _extract_hf_text_and_page_flag(zf.read(hp), parser)
+        if has_pg:
+            saw_page_field = True
+        if txt and not setup['header_text']:
+            setup['header_text'] = txt
+
+    for fp in footer_parts:
+        saw_hf_xml = True
+        txt, has_pg = _extract_hf_text_and_page_flag(zf.read(fp), parser)
+        if has_pg:
+            saw_page_field = True
+        if txt and not setup['footer_text']:
+            setup['footer_text'] = txt
+
+    if saw_hf_xml:
+        setup['show_page_numbers'] = saw_page_field
+    return setup
+
+
+def _resolve_zip_image_data_uri(
+    zf: zipfile.ZipFile,
+    names: set,
+    rels: Dict[str, Dict[str, str]],
+    r_id: Optional[str],
+) -> Optional[str]:
+    if not r_id or r_id not in rels:
+        return None
+    target = rels[r_id]['target']
+    if not target:
+        return None
+    norm = target.replace('\\', '/').lstrip('/')
+    if not norm.startswith('word/'):
+        norm = posixpath.normpath(posixpath.join('word', norm))
+    if norm not in names:
+        # fallback search by basename in word/media/
+        bname = posixpath.basename(norm)
+        cand = f'word/media/{bname}'
+        if cand in names:
+            norm = cand
+        else:
+            return None
+    try:
+        raw = zf.read(norm)
+    except Exception:
+        return None
+    ext = os.path.splitext(norm)[1].lower()
+    mime = _MIME_BY_EXT.get(ext, 'image/png')
+    b64 = base64.b64encode(raw).decode('ascii')
+    return f'data:{mime};base64,{b64}'
+
+
+def _marks_key(marks: List[dict]) -> str:
+    import json
+    return json.dumps(marks, sort_keys=True, ensure_ascii=False)
+
+
+def _merge_inline_nodes(nodes: List[dict]) -> List[dict]:
+    merged: List[dict] = []
+    for node in nodes:
+        if node.get('type') == 'text':
+            if not node.get('text'):
+                continue
+            marks = node.get('marks') or []
+            if merged and merged[-1].get('type') == 'text' and _marks_key(merged[-1].get('marks') or []) == _marks_key(marks):
+                merged[-1]['text'] += node['text']
+                continue
+            clean_node: Dict[str, Any] = {'type': 'text', 'text': node['text']}
+            if marks:
+                clean_node['marks'] = marks
+            merged.append(clean_node)
+        else:
+            merged.append(node)
+    return merged
+
+
+def _extract_run_marks(r_el: etree._Element) -> List[dict]:
+    marks: List[dict] = []
+    rpr = r_el.find(_wtag('rPr'))
+    if rpr is None:
+        return marks
+
+    rstyle_el = rpr.find(_wtag('rStyle'))
+    rstyle_val = (rstyle_el.get(_wtag('val')) if rstyle_el is not None else '') or ''
+
+    if _is_bool_prop_on(rpr.find(_wtag('b'))) or _is_bool_prop_on(rpr.find(_wtag('bCs'))):
+        marks.append({'type': 'bold'})
+    if _is_bool_prop_on(rpr.find(_wtag('i'))) or _is_bool_prop_on(rpr.find(_wtag('iCs'))):
+        marks.append({'type': 'italic'})
+
+    u_el = rpr.find(_wtag('u'))
+    if u_el is not None:
+        u_val = (u_el.get(_wtag('val')) or 'single').strip().lower()
+        if u_val not in ('none', '0', 'false'):
+            marks.append({'type': 'underline'})
+
+    if _is_bool_prop_on(rpr.find(_wtag('strike'))) or _is_bool_prop_on(rpr.find(_wtag('dstrike'))):
+        marks.append({'type': 'strike'})
+
+    vert_el = rpr.find(_wtag('vertAlign'))
+    if vert_el is not None:
+        vval = (vert_el.get(_wtag('val')) or '').strip().lower()
+        if vval == 'superscript':
+            marks.append({'type': 'superscript'})
+        elif vval == 'subscript':
+            marks.append({'type': 'subscript'})
+
+    rfonts = rpr.find(_wtag('rFonts'))
+    font_name = None
+    if rfonts is not None:
+        font_name = (
+            rfonts.get(_wtag('ascii'))
+            or rfonts.get(_wtag('hAnsi'))
+            or rfonts.get(_wtag('cs'))
+        )
+
+    is_code = rstyle_val.strip().lower() in ('code', 'htmlcode', 'verbatimchar', 'inlinecode')
+    if font_name and font_name.strip().lower() in _MONO_FONTS:
+        is_code = True
+
+    if is_code:
+        marks.append({'type': 'code'})
+
+    text_style_attrs: Dict[str, Any] = {}
+    color_el = rpr.find(_wtag('color'))
+    if color_el is not None:
+        cval = (color_el.get(_wtag('val')) or '').strip()
+        if cval and cval.lower() != 'auto':
+            norm_c = _normalize_hex(cval)
+            if norm_c:
+                text_style_attrs['color'] = norm_c
+
+    if font_name and not is_code:
+        text_style_attrs['fontFamily'] = font_name.strip()
+
+    sz_el = rpr.find(_wtag('sz')) or rpr.find(_wtag('szCs'))
+    if sz_el is not None:
+        half_pts = _safe_int(sz_el.get(_wtag('val')))
+        if half_pts and half_pts > 0 and not (is_code and half_pts == 18):
+            pt = half_pts / 2.0
+            text_style_attrs['fontSize'] = f'{int(pt) if pt == int(pt) else pt}pt'
+
+    if text_style_attrs:
+        marks.append({'type': 'textStyle', 'attrs': text_style_attrs})
+
+    hl_el = rpr.find(_wtag('highlight'))
+    if hl_el is not None:
+        hval = (hl_el.get(_wtag('val')) or '').strip().lower()
+        if hval and hval != 'none':
+            hl_hex = _HIGHLIGHT_TO_HEX.get(hval, '#fef08a')
+            marks.append({'type': 'highlight', 'attrs': {'color': hl_hex}})
+    else:
+        shd_el = rpr.find(_wtag('shd'))
+        if shd_el is not None and not is_code:
+            fill = (shd_el.get(_wtag('fill')) or '').strip()
+            if fill and fill.lower() not in ('auto', 'clear', 'ffffff'):
+                norm_hl = _normalize_hex(fill)
+                if norm_hl:
+                    marks.append({'type': 'highlight', 'attrs': {'color': norm_hl}})
+
+    return marks
+
+
+def _extract_drawing_node(
+    drawing_el: etree._Element,
+    zf: zipfile.ZipFile,
+    names: set,
+    rels: Dict[str, Dict[str, str]],
+    para_align: Optional[str],
+) -> Optional[dict]:
+    blip = drawing_el.find(f'.//{{{A_NS}}}blip')
+    r_id = None
+    if blip is not None:
+        r_id = blip.get(f'{{{R_NS}}}embed') or blip.get(f'{{{R_NS}}}link')
+    if not r_id:
+        imagedata = drawing_el.find(f'.//{{{V_NS}}}imagedata')
+        if imagedata is not None:
+            r_id = imagedata.get(f'{{{R_NS}}}id')
+    if not r_id:
+        return None
+
+    data_uri = _resolve_zip_image_data_uri(zf, names, rels, r_id)
+    if not data_uri:
+        return None
+
+    attrs: Dict[str, Any] = {'src': data_uri}
+    doc_pr = drawing_el.find(f'.//{{{WP_NS}}}docPr')
+    alt = ''
+    if doc_pr is not None:
+        alt = (doc_pr.get('descr') or doc_pr.get('title') or doc_pr.get('name') or '').strip()
+    if alt:
+        attrs['alt'] = alt
+
+    extent = drawing_el.find(f'.//{{{WP_NS}}}extent')
+    if extent is None:
+        extent = drawing_el.find(f'.//{{{A_NS}}}ext')
+    if extent is not None:
+        cx = _safe_int(extent.get('cx'))
+        cy = _safe_int(extent.get('cy'))
+        if cx and cx > 0:
+            attrs['width'] = max(1, round(cx / _EMU_PER_PX))
+        if cy and cy > 0:
+            attrs['height'] = max(1, round(cy / _EMU_PER_PX))
+
+    if para_align in ('left', 'center', 'right'):
+        attrs['align'] = para_align
+
+    return {'type': 'image', 'attrs': attrs}
+
+
+def _dedupe_marks(marks: List[dict]) -> List[dict]:
+    seen = set()
+    out: List[dict] = []
+    for m in marks:
+        key = _marks_key([m])
+        if key not in seen:
+            seen.add(key)
+            out.append(m)
+    return out
+
+
+def _parse_paragraph_segments(
+    p_el: etree._Element,
+    zf: zipfile.ZipFile,
+    names: set,
+    rels: Dict[str, Dict[str, str]],
+    cid_to_thread: Dict[str, str],
+    active_comments: List[str],
+    para_align: Optional[str],
+) -> List[List[dict]]:
+    """Parse a <w:p> into one or more inline node lists (splitting on page breaks)."""
+    segments: List[List[dict]] = [[]]
+
+    def _emit_inline(node: dict):
+        segments[-1].append(node)
+
+    def _emit_text(txt: str, marks: List[dict]):
+        if not txt:
+            return
+        node: Dict[str, Any] = {'type': 'text', 'text': txt}
+        all_marks = list(marks)
+        for tid in active_comments:
+            all_marks.append({'type': 'comment', 'attrs': {'commentId': tid}})
+        if all_marks:
+            node['marks'] = _dedupe_marks(all_marks)
+        _emit_inline(node)
+
+    def _walk_run(r_el: etree._Element, extra_marks: List[dict]):
+        base_marks = _extract_run_marks(r_el) + extra_marks
+        for child in r_el:
+            tag = child.tag
+            if tag in (_wtag('t'), _wtag('delText')):
+                _emit_text(child.text or '', base_marks)
+            elif tag == _wtag('tab'):
+                _emit_text('\t', base_marks)
+            elif tag == _wtag('noBreakHyphen'):
+                _emit_text('-', base_marks)
+            elif tag in (_wtag('br'), _wtag('cr')):
+                br_type = (child.get(_wtag('type')) or '').strip().lower()
+                if br_type == 'page':
+                    segments.append([])
+                else:
+                    _emit_inline({'type': 'hardBreak'})
+            elif tag in (_wtag('drawing'), _wtag('pict')):
+                img_node = _extract_drawing_node(child, zf, names, rels, para_align)
+                if img_node is not None:
+                    _emit_inline(img_node)
+
+    def _walk_container(container: etree._Element, extra_marks: List[dict]):
+        for child in container:
+            tag = child.tag
+            if tag == _wtag('pPr'):
+                continue
+            if tag == _wtag('commentRangeStart'):
+                cid = child.get(_wtag('id'))
+                tid = cid_to_thread.get(cid or '')
+                if tid and tid not in active_comments:
+                    active_comments.append(tid)
+            elif tag == _wtag('commentRangeEnd'):
+                cid = child.get(_wtag('id'))
+                tid = cid_to_thread.get(cid or '')
+                if tid and tid in active_comments:
+                    active_comments.remove(tid)
+            elif tag == _wtag('r'):
+                _walk_run(child, extra_marks)
+            elif tag == _wtag('hyperlink'):
+                rid = child.get(f'{{{R_NS}}}id')
+                anchor = child.get(_wtag('anchor'))
+                href = ''
+                if rid and rid in rels:
+                    href = rels[rid]['target']
+                elif anchor:
+                    href = f'#{anchor}'
+                link_marks = list(extra_marks)
+                if href:
+                    link_marks.append({'type': 'link', 'attrs': {'href': href}})
+                _walk_container(child, link_marks)
+            elif tag == _wtag('ins'):
+                ins_id = child.get(_wtag('id')) or ''
+                ins_mark = {
+                    'type': 'insertion',
+                    'attrs': {
+                        'changeId': f'docx-ins-{ins_id}' if ins_id else 'docx-ins',
+                        'author': child.get(_wtag('author')) or '',
+                        'date': child.get(_wtag('date')) or '',
+                    },
+                }
+                _walk_container(child, extra_marks + [ins_mark])
+            elif tag == _wtag('del'):
+                del_id = child.get(_wtag('id')) or ''
+                del_mark = {
+                    'type': 'deletion',
+                    'attrs': {
+                        'changeId': f'docx-del-{del_id}' if del_id else 'docx-del',
+                        'author': child.get(_wtag('author')) or '',
+                        'date': child.get(_wtag('date')) or '',
+                    },
+                }
+                _walk_container(child, extra_marks + [del_mark])
+            elif tag in (_wtag('sdt'), _wtag('sdtContent'), _wtag('fldSimple'), _wtag('smartTag')):
+                _walk_container(child, extra_marks)
+
+    _walk_container(p_el, [])
+    return [_merge_inline_nodes(seg) for seg in segments]
+
+
+def _extract_para_attrs(p_el: etree._Element) -> Tuple[Dict[str, Any], Optional[str], Optional[Tuple[str, int]], Optional[str]]:
+    """Extract paragraph attrs, styleId, (numId, ilvl), and section-break orientation."""
+    attrs: Dict[str, Any] = {}
+    ppr = p_el.find(_wtag('pPr'))
+    style_id: Optional[str] = None
+    num_info: Optional[Tuple[str, int]] = None
+    sect_orient: Optional[str] = None
+    has_sect_break = False
+
+    if ppr is not None:
+        pstyle = ppr.find(_wtag('pStyle'))
+        if pstyle is not None:
+            style_id = pstyle.get(_wtag('val'))
+
+        jc = ppr.find(_wtag('jc'))
+        if jc is not None:
+            jval = (jc.get(_wtag('val')) or '').strip().lower()
+            if jval in ('left', 'start'):
+                attrs['textAlign'] = 'left'
+            elif jval == 'center':
+                attrs['textAlign'] = 'center'
+            elif jval in ('right', 'end'):
+                attrs['textAlign'] = 'right'
+            elif jval in ('both', 'distribute'):
+                attrs['textAlign'] = 'justify'
+
+        spacing = ppr.find(_wtag('spacing'))
+        if spacing is not None:
+            line_val = _safe_int(spacing.get(_wtag('line')))
+            line_rule = (spacing.get(_wtag('lineRule')) or 'auto').strip().lower()
+            if line_val and line_rule == 'auto':
+                attrs['lineHeight'] = round(line_val / 240.0, 2)
+            before_val = _safe_int(spacing.get(_wtag('before')))
+            if before_val is not None:
+                attrs['spaceBefore'] = round(before_val / 20.0, 1)
+            after_val = _safe_int(spacing.get(_wtag('after')))
+            if after_val is not None:
+                attrs['spaceAfter'] = round(after_val / 20.0, 1)
+
+        num_pr = ppr.find(_wtag('numPr'))
+        if num_pr is not None:
+            num_id_el = num_pr.find(_wtag('numId'))
+            ilvl_el = num_pr.find(_wtag('ilvl'))
+            nid = num_id_el.get(_wtag('val')) if num_id_el is not None else None
+            if nid and nid != '0':
+                ilvl = _safe_int(ilvl_el.get(_wtag('val')) if ilvl_el is not None else None, 0) or 0
+                num_info = (nid, ilvl)
+
+        sect_pr = ppr.find(_wtag('sectPr'))
+        if sect_pr is not None:
+            has_sect_break = True
+            sect_orient = _extract_sectpr_orientation(sect_pr)
+
+    return attrs, style_id, num_info, ((sect_orient or '') if has_sect_break else None)
+
+
+def _make_paragraph_or_image_blocks(
+    inline_nodes: List[dict],
+    para_attrs: Dict[str, Any],
+    style_name: str,
+) -> Tuple[str, dict]:
+    """Return ('heading'|'blockquote'|'codeBlock'|'image'|'paragraph', block_dict)."""
+    # Check if paragraph contains only image node(s)
+    if inline_nodes and all(n.get('type') == 'image' for n in inline_nodes):
+        if len(inline_nodes) == 1:
+            return 'image', inline_nodes[0]
+
+    sn = (style_name or '').strip().lower()
+    m_h = re.match(r'^heading\s*([1-6])$', sn)
+    if m_h:
+        level = int(m_h.group(1))
+        h_attrs: Dict[str, Any] = {'level': level}
+        if 'textAlign' in para_attrs:
+            h_attrs['textAlign'] = para_attrs['textAlign']
+        blk: Dict[str, Any] = {'type': 'heading', 'attrs': h_attrs}
+        if inline_nodes:
+            blk['content'] = inline_nodes
+        return 'heading', blk
+
+    if sn == 'title':
+        h_attrs = {'level': 1}
+        if 'textAlign' in para_attrs:
+            h_attrs['textAlign'] = para_attrs['textAlign']
+        blk = {'type': 'heading', 'attrs': h_attrs}
+        if inline_nodes:
+            blk['content'] = inline_nodes
+        return 'heading', blk
+
+    if sn == 'subtitle':
+        h_attrs = {'level': 2}
+        if 'textAlign' in para_attrs:
+            h_attrs['textAlign'] = para_attrs['textAlign']
+        blk = {'type': 'heading', 'attrs': h_attrs}
+        if inline_nodes:
+            blk['content'] = inline_nodes
+        return 'heading', blk
+
+    if sn in ('quote', 'intensequote', 'intense quote', 'blocktext', 'block text'):
+        p_blk: Dict[str, Any] = {'type': 'paragraph'}
+        if para_attrs:
+            p_blk['attrs'] = para_attrs
+        if inline_nodes:
+            p_blk['content'] = inline_nodes
+        return 'blockquote', p_blk
+
+    if sn in ('code', 'htmlcode', 'sourcecode', 'macrotext', 'verbatim'):
+        plain = ''.join(
+            n.get('text', '') if n.get('type') == 'text' else ('\n' if n.get('type') == 'hardBreak' else '')
+            for n in inline_nodes
+        )
+        cb: Dict[str, Any] = {'type': 'codeBlock', 'attrs': {'language': ''}}
+        if plain:
+            cb['content'] = [{'type': 'text', 'text': plain}]
+        return 'codeBlock', cb
+
+    p_blk = {'type': 'paragraph'}
+    if para_attrs:
+        p_blk['attrs'] = para_attrs
+    if inline_nodes:
+        p_blk['content'] = inline_nodes
+    return 'paragraph', p_blk
+
+
+def _parse_table_element(
+    tbl_el: etree._Element,
+    zf: zipfile.ZipFile,
+    names: set,
+    rels: Dict[str, Dict[str, str]],
+    numbering: Dict[str, Dict[int, str]],
+    styles: Dict[str, str],
+    cid_to_thread: Dict[str, str],
+    active_comments: List[str],
+    style_num_prs: Optional[Dict[str, Tuple[str, int]]] = None,
+) -> dict:
+    tr_els = tbl_el.findall(_wtag('tr'))
+    # First pass: inspect cell coordinates and vMerge spans
+    row_grid_cells: List[List[dict]] = []
+    # Map (row_idx, col_idx) -> cell descriptor dict in row_grid_cells
+    coord_map: Dict[Tuple[int, int], dict] = {}
+
+    for r_idx, tr in enumerate(tr_els):
+        tr_pr = tr.find(_wtag('trPr'))
+        is_header_row = tr_pr is not None and tr_pr.find(_wtag('tblHeader')) is not None
+        row_cells: List[dict] = []
+        col_idx = 0
+
+        for tc in tr.findall(_wtag('tc')):
+            tc_pr = tc.find(_wtag('tcPr'))
+            colspan = 1
+            vmerge_val: Optional[str] = None
+            bg_color: Optional[str] = None
+
+            if tc_pr is not None:
+                gs = tc_pr.find(_wtag('gridSpan'))
+                if gs is not None:
+                    colspan = max(1, _safe_int(gs.get(_wtag('val')), 1) or 1)
+                vm = tc_pr.find(_wtag('vMerge'))
+                if vm is not None:
+                    vmerge_val = (vm.get(_wtag('val')) or 'continue').strip().lower()
+                shd = tc_pr.find(_wtag('shd'))
+                if shd is not None:
+                    fill = (shd.get(_wtag('fill')) or '').strip()
+                    if fill and fill.lower() not in ('auto', 'clear'):
+                        bg_color = _normalize_hex(fill)
+
+            cell_desc = {
+                'r_idx': r_idx,
+                'col_idx': col_idx,
+                'colspan': colspan,
+                'rowspan': 1,
+                'vmerge': vmerge_val,
+                'is_continue': (vmerge_val is not None and vmerge_val != 'restart'),
+                'is_header': is_header_row,
+                'bg': bg_color,
+                'tc': tc,
+            }
+            coord_map[(r_idx, col_idx)] = cell_desc
+            row_cells.append(cell_desc)
+            col_idx += colspan
+        row_grid_cells.append(row_cells)
+
+    # Resolve vertical merge rowspans
+    num_rows = len(row_grid_cells)
+    for r_idx in range(num_rows):
+        for cell_desc in row_grid_cells[r_idx]:
+            if cell_desc['vmerge'] == 'restart':
+                c_idx = cell_desc['col_idx']
+                span = 1
+                nr = r_idx + 1
+                while nr < num_rows:
+                    below = coord_map.get((nr, c_idx))
+                    if below is not None and below['is_continue']:
+                        span += 1
+                        nr += 1
+                    else:
+                        break
+                cell_desc['rowspan'] = span
+
+    pm_rows: List[dict] = []
+    for row_cells in row_grid_cells:
+        pm_cells: List[dict] = []
+        for cell_desc in row_cells:
+            if cell_desc['is_continue']:
+                continue
+            cell_blocks = _parse_block_children(
+                cell_desc['tc'],
+                zf,
+                names,
+                rels,
+                numbering,
+                styles,
+                cid_to_thread,
+                active_comments,
+                style_num_prs=style_num_prs,
+            )
+            if not cell_blocks:
+                cell_blocks = [{'type': 'paragraph'}]
+            cell_attrs: Dict[str, Any] = {}
+            if cell_desc['colspan'] > 1:
+                cell_attrs['colspan'] = cell_desc['colspan']
+            if cell_desc['rowspan'] > 1:
+                cell_attrs['rowspan'] = cell_desc['rowspan']
+            if cell_desc['bg']:
+                cell_attrs['backgroundColor'] = cell_desc['bg']
+
+            pm_cell: Dict[str, Any] = {
+                'type': 'tableHeader' if cell_desc['is_header'] else 'tableCell',
+                'content': cell_blocks,
+            }
+            if cell_attrs:
+                pm_cell['attrs'] = cell_attrs
+            pm_cells.append(pm_cell)
+
+        if pm_cells:
+            pm_rows.append({'type': 'tableRow', 'content': pm_cells})
+
+    return {'type': 'table', 'content': pm_rows}
+
+
+def _parse_block_children(
+    container: etree._Element,
+    zf: zipfile.ZipFile,
+    names: set,
+    rels: Dict[str, Dict[str, str]],
+    numbering: Dict[str, Dict[int, str]],
+    styles: Dict[str, str],
+    cid_to_thread: Dict[str, str],
+    active_comments: List[str],
+    section_orients: Optional[List[Optional[str]]] = None,
+    style_num_prs: Optional[Dict[str, Tuple[str, int]]] = None,
+) -> List[dict]:
+    blocks: List[dict] = []
+    # Stack of active nested lists: [(list_type, ilvl, list_node)]
+    list_stack: List[Tuple[str, int, dict]] = []
+    active_bq: Optional[dict] = None
+    active_code: Optional[dict] = None
+    sect_idx = [0]
+
+    def _next_section_orient(fallback: str) -> Optional[str]:
+        idx = sect_idx[0]
+        sect_idx[0] += 1
+        if section_orients and (idx + 1) < len(section_orients):
+            return section_orients[idx + 1] or None
+        return fallback or None
+
+    def _flush_lists():
+        list_stack.clear()
+
+    def _flush_bq():
+        nonlocal active_bq
+        active_bq = None
+
+    def _flush_code():
+        nonlocal active_code
+        active_code = None
+
+    def _push_list_item(list_type: str, ilvl: int, p_block: dict):
+        # Pop deeper levels
+        while list_stack and list_stack[-1][1] > ilvl:
+            list_stack.pop()
+
+        # If same level but different list_type, replace
+        if list_stack and list_stack[-1][1] == ilvl and list_stack[-1][0] != list_type:
+            list_stack.pop()
+
+        if not list_stack or list_stack[-1][1] < ilvl:
+            new_list: Dict[str, Any] = {'type': list_type, 'content': []}
+            if list_stack and list_stack[-1][2]['content']:
+                # Attach nested list inside last listItem of parent list
+                parent_item = list_stack[-1][2]['content'][-1]
+                parent_item['content'].append(new_list)
+            else:
+                blocks.append(new_list)
+            list_stack.append((list_type, ilvl, new_list))
+
+        item_node = {'type': 'listItem', 'content': [p_block]}
+        list_stack[-1][2]['content'].append(item_node)
+
+    for child in container:
+        tag = child.tag
+        if tag == _wtag('tbl'):
+            _flush_lists()
+            _flush_bq()
+            _flush_code()
+            blocks.append(
+                _parse_table_element(
+                    child, zf, names, rels, numbering, styles, cid_to_thread, active_comments,
+                    style_num_prs=style_num_prs,
+                )
+            )
+            continue
+
+        if tag != _wtag('p'):
+            continue
+
+        para_attrs, style_id, num_info, sect_break_orient = _extract_para_attrs(child)
+        style_name = styles.get(style_id or '', style_id or '')
+        if num_info is None and style_id and style_num_prs and style_id in style_num_prs:
+            num_info = style_num_prs[style_id]
+        elif num_info is None and style_name:
+            sn_l = style_name.lower()
+            if sn_l.startswith('list bullet') or sn_l.startswith('list number'):
+                num_info = ('__style__', 0)
+        segments = _parse_paragraph_segments(
+            child,
+            zf,
+            names,
+            rels,
+            cid_to_thread,
+            active_comments,
+            para_attrs.get('textAlign'),
+        )
+
+        # Check if this paragraph is a list item
+        if num_info is not None:
+            _flush_bq()
+            _flush_code()
+            num_id, ilvl = num_info
+            list_type = numbering.get(num_id, {}).get(ilvl)
+            if not list_type:
+                sn_l = style_name.lower()
+                list_type = 'orderedList' if 'number' in sn_l else 'bulletList'
+            for seg_idx, seg in enumerate(segments):
+                if seg_idx > 0:
+                    _flush_lists()
+                    blocks.append({'type': 'pageBreak', 'attrs': {'orientation': None}})
+                p_blk: Dict[str, Any] = {'type': 'paragraph'}
+                if para_attrs:
+                    p_blk['attrs'] = dict(para_attrs)
+                if seg:
+                    p_blk['content'] = seg
+                if seg_idx == 0:
+                    _push_list_item(list_type, ilvl, p_blk)
+                else:
+                    blocks.append(p_blk)
+            if sect_break_orient is not None:
+                _flush_lists()
+                blocks.append({'type': 'pageBreak', 'attrs': {'orientation': _next_section_orient(sect_break_orient)}})
+            continue
+
+        _flush_lists()
+
+        for seg_idx, seg in enumerate(segments):
+            if seg_idx > 0:
+                _flush_bq()
+                _flush_code()
+                blocks.append({'type': 'pageBreak', 'attrs': {'orientation': None}})
+
+            # If this was an empty paragraph whose only purpose was a page break or sectPr break
+            if not seg and (len(segments) > 1 or sect_break_orient is not None):
+                continue
+
+            kind, blk = _make_paragraph_or_image_blocks(seg, dict(para_attrs), style_name)
+            if kind == 'blockquote':
+                _flush_code()
+                if active_bq is None:
+                    active_bq = {'type': 'blockquote', 'content': [blk]}
+                    blocks.append(active_bq)
+                else:
+                    active_bq['content'].append(blk)
+            elif kind == 'codeBlock':
+                _flush_bq()
+                txt = ''.join(n.get('text', '') for n in blk.get('content', []))
+                if active_code is None:
+                    active_code = blk
+                    blocks.append(active_code)
+                else:
+                    prev_txt = ''.join(n.get('text', '') for n in active_code.get('content', []))
+                    combined = f'{prev_txt}\n{txt}' if prev_txt or txt else ''
+                    if combined:
+                        active_code['content'] = [{'type': 'text', 'text': combined}]
+            else:
+                _flush_bq()
+                _flush_code()
+                blocks.append(blk)
+
+        if sect_break_orient is not None:
+            _flush_bq()
+            _flush_code()
+            blocks.append({'type': 'pageBreak', 'attrs': {'orientation': _next_section_orient(sect_break_orient)}})
+
+    return blocks
+
+
+def docx_to_prosemirror(docx_path: str) -> dict:
+    """Parse a .docx file into {'doc': ProseMirror doc, 'comments': threads, 'page_setup': setup_dict}."""
+    if not docx_path or not os.path.isfile(docx_path):
+        raise FileNotFoundError(f'DOCX file not found: {docx_path}')
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    comments = comments_manager.extract_docx_comments(docx_path)
+
+    with zipfile.ZipFile(docx_path, 'r') as zf:
+        names = set(zf.namelist())
+        if 'word/document.xml' not in names:
+            raise ValueError(f'Invalid DOCX archive (missing word/document.xml): {docx_path}')
+
+        doc_root = etree.fromstring(zf.read('word/document.xml'), parser)
+        rels = _parse_rels(zf, names, parser)
+        numbering = _parse_numbering(zf, names, parser)
+        styles = _parse_styles(zf, names, parser)
+        style_num_prs = _parse_style_num_prs(zf, names, parser)
+        cid_to_thread = _build_cid_to_thread_id(zf, names, parser, doc_root)
+
+        body = doc_root.find(_wtag('body'))
+        page_setup = _parse_page_setup(zf, names, parser, body, rels)
+        section_orients = _collect_body_sect_orients(body)
+
+        active_comments: List[str] = []
+        blocks: List[dict] = []
+        if body is not None:
+            blocks = _parse_block_children(
+                body, zf, names, rels, numbering, styles, cid_to_thread, active_comments,
+                section_orients=section_orients,
+                style_num_prs=style_num_prs,
+            )
+
+    if not blocks:
+        blocks = [{'type': 'paragraph'}]
+
+    return {
+        'doc': {'type': 'doc', 'content': blocks},
+        'comments': comments,
+        'page_setup': page_setup,
+    }
+
+
+# ---------------------------------------------------------------------------
+# ProseMirror -> DOCX Helpers
+# ---------------------------------------------------------------------------
+
+def _configure_docx_section(section, page_setup: dict, orientation_override: Optional[str] = None):
+    ps_raw = str(page_setup.get('page_size') or 'Letter').strip().lower()
+    ps_name = _PAGE_SIZE_CANON.get(ps_raw, 'Letter')
+    w_in, h_in = PAGE_DIMENSIONS.get(ps_name, (8.5, 11.0))
+
+    mg_raw = str(page_setup.get('margin') or 'Normal').strip().lower()
+    mg_name = _MARGIN_CANON.get(mg_raw, 'Normal')
+    m_in = MARGIN_INCHES.get(mg_name, 1.0)
+
+    raw_ori = orientation_override or page_setup.get('orientation') or 'portrait'
+    orient = 'landscape' if str(raw_ori).strip().lower() == 'landscape' else 'portrait'
+
+    if orient == 'landscape':
+        section.orientation = WD_ORIENT.LANDSCAPE
+        eff_w, eff_h = max(w_in, h_in), min(w_in, h_in)
+    else:
+        section.orientation = WD_ORIENT.PORTRAIT
+        eff_w, eff_h = min(w_in, h_in), max(w_in, h_in)
+
+    section.page_width = Inches(eff_w)
+    section.page_height = Inches(eff_h)
+    section.top_margin = Inches(m_in)
+    section.bottom_margin = Inches(m_in)
+    section.left_margin = Inches(m_in)
+    section.right_margin = Inches(m_in)
+    return max(1.0, eff_w - 2.0 * m_in)
+
+
+def _append_ooxml_field(paragraph, field_name: str):
+    """Append a real Word OOXML field (e.g. PAGE, NUMPAGES) to paragraph."""
+    p_el = paragraph._p
+    for ftype in ('begin', 'separate', 'end'):
+        if ftype == 'separate':
+            r_instr = OxmlElement('w:r')
+            instr = OxmlElement('w:instrText')
+            instr.set(qn('xml:space'), 'preserve')
+            instr.text = f' {field_name} '
+            r_instr.append(instr)
+            p_el.append(r_instr)
+
+        r_fc = OxmlElement('w:r')
+        fc = OxmlElement('w:fldChar')
+        fc.set(qn('w:fldCharType'), ftype)
+        r_fc.append(fc)
+        p_el.append(r_fc)
+
+        if ftype == 'separate':
+            r_val = OxmlElement('w:r')
+            t_el = OxmlElement('w:t')
+            t_el.text = '1'
+            r_val.append(t_el)
+            p_el.append(r_val)
+
+
+def _apply_header_footer(section, page_setup: dict):
+    header_text = str(page_setup.get('header_text') or '').strip()
+    footer_text = str(page_setup.get('footer_text') or '').strip()
+    show_page_nums = bool(page_setup.get('show_page_numbers', True))
+
+    if header_text:
+        hp = section.header.paragraphs[0]
+        hp.text = header_text
+        hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+    if footer_text or show_page_nums:
+        fp = section.footer.paragraphs[0]
+        fp.text = ''
+        if footer_text and show_page_nums:
+            fp.add_run(f'{footer_text}   |   Page ')
+            _append_ooxml_field(fp, 'PAGE')
+            fp.add_run(' of ')
+            _append_ooxml_field(fp, 'NUMPAGES')
+            fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        elif footer_text:
+            fp.add_run(footer_text)
+            fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        else:
+            fp.add_run('Page ')
+            _append_ooxml_field(fp, 'PAGE')
+            fp.add_run(' of ')
+            _append_ooxml_field(fp, 'NUMPAGES')
+            fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+
+def _parse_rgb_color(hex_str: Optional[str]):
+    norm = _normalize_hex(hex_str)
+    if not norm:
+        return None
+    h = norm[1:]
+    return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _parse_pt_size(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return max(6.0, min(72.0, float(val)))
+    s = str(val).strip().lower()
+    m = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*(pt|px)?', s)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2) or 'pt'
+    if unit == 'px':
+        num = num * 0.75
+    return max(6.0, min(72.0, num))
+
+
+def _hex_to_wd_highlight(hex_str: Optional[str]):
+    norm = _normalize_hex(hex_str)
+    if not norm:
+        return WD_COLOR_INDEX.YELLOW
+    mapping = {
+        '#fef08a': WD_COLOR_INDEX.YELLOW,
+        '#fde047': WD_COLOR_INDEX.DARK_YELLOW,
+        '#bbf7d0': WD_COLOR_INDEX.BRIGHT_GREEN,
+        '#86efac': WD_COLOR_INDEX.GREEN,
+        '#a5f3fc': WD_COLOR_INDEX.TURQUOISE,
+        '#67e8f9': WD_COLOR_INDEX.TEAL,
+        '#f5d0fe': WD_COLOR_INDEX.PINK,
+        '#bfdbfe': WD_COLOR_INDEX.BLUE,
+        '#93c5fd': WD_COLOR_INDEX.DARK_BLUE,
+        '#fecaca': WD_COLOR_INDEX.RED,
+        '#fca5a5': WD_COLOR_INDEX.DARK_RED,
+        '#d1d5db': WD_COLOR_INDEX.GRAY_50,
+        '#e5e7eb': WD_COLOR_INDEX.GRAY_25,
+    }
+    return mapping.get(norm, WD_COLOR_INDEX.YELLOW)
+
+
+def _marks_to_style_dict(marks: List[dict]) -> Dict[str, Any]:
+    st: Dict[str, Any] = {
+        'bold': False,
+        'italic': False,
+        'underline': False,
+        'strike': False,
+        'code': False,
+        'superscript': False,
+        'subscript': False,
+        'color': None,
+        'fontFamily': None,
+        'fontSize': None,
+        'highlight': None,
+        'href': None,
+        'insertion': None,
+        'deletion': None,
+        'comments': [],
+    }
+    for m in marks or ():
+        if not isinstance(m, dict):
+            continue
+        mtype = m.get('type')
+        attrs = m.get('attrs') or {}
+        if mtype == 'bold':
+            st['bold'] = True
+        elif mtype == 'italic':
+            st['italic'] = True
+        elif mtype == 'underline':
+            st['underline'] = True
+        elif mtype == 'strike':
+            st['strike'] = True
+        elif mtype == 'code':
+            st['code'] = True
+        elif mtype == 'superscript':
+            st['superscript'] = True
+        elif mtype == 'subscript':
+            st['subscript'] = True
+        elif mtype == 'textStyle':
+            if attrs.get('color'):
+                st['color'] = attrs['color']
+            if attrs.get('fontFamily'):
+                st['fontFamily'] = attrs['fontFamily']
+            if attrs.get('fontSize'):
+                st['fontSize'] = attrs['fontSize']
+        elif mtype == 'highlight':
+            st['highlight'] = attrs.get('color') or '#fef08a'
+        elif mtype == 'link':
+            if attrs.get('href'):
+                st['href'] = str(attrs['href'])
+        elif mtype == 'insertion':
+            st['insertion'] = attrs
+        elif mtype == 'deletion':
+            st['deletion'] = attrs
+        elif mtype == 'comment':
+            cid = str(attrs.get('commentId') or '').strip()
+            if cid and cid not in st['comments']:
+                st['comments'].append(cid)
+    return st
+
+
+def _apply_style_to_run(run, st: Dict[str, Any], defaults: Optional[Dict[str, Any]] = None):
+    defs = defaults or {}
+    if st['bold'] or defs.get('bold'):
+        run.bold = True
+    if st['italic'] or defs.get('italic'):
+        run.italic = True
+    if st['underline'] or defs.get('underline'):
+        run.underline = True
+    if st['strike']:
+        run.font.strike = True
+    if st['superscript']:
+        run.font.superscript = True
+    if st['subscript']:
+        run.font.subscript = True
+
+    if st['code']:
+        run.font.name = 'Consolas'
+        run.font.size = Pt(9)
+    else:
+        fam = st['fontFamily'] or defs.get('fontFamily')
+        if fam:
+            run.font.name = fam
+        pt = _parse_pt_size(st['fontSize'] or defs.get('fontSize'))
+        if pt is not None:
+            run.font.size = Pt(pt)
+
+    rgb = _parse_rgb_color(st['color']) or defs.get('color_rgb')
+    if rgb is not None:
+        run.font.color.rgb = rgb
+
+    if st['highlight']:
+        run.font.highlight_color = _hex_to_wd_highlight(st['highlight'])
+
+
+def _build_ooxml_rpr(st: Dict[str, Any], defaults: Optional[Dict[str, Any]] = None) -> Optional[OxmlElement]:
+    defs = defaults or {}
+    rpr = OxmlElement('w:rPr')
+    has_any = False
+
+    fam = 'Consolas' if st['code'] else (st['fontFamily'] or defs.get('fontFamily'))
+    if fam:
+        rf = OxmlElement('w:rFonts')
+        rf.set(qn('w:ascii'), fam)
+        rf.set(qn('w:hAnsi'), fam)
+        rpr.append(rf)
+        has_any = True
+    if st['bold'] or defs.get('bold'):
+        rpr.append(OxmlElement('w:b'))
+        has_any = True
+    if st['italic'] or defs.get('italic'):
+        rpr.append(OxmlElement('w:i'))
+        has_any = True
+    if st['strike']:
+        rpr.append(OxmlElement('w:strike'))
+        has_any = True
+    norm_c = _normalize_hex(st['color'])
+    if norm_c:
+        c_el = OxmlElement('w:color')
+        c_el.set(qn('w:val'), norm_c[1:].upper())
+        rpr.append(c_el)
+        has_any = True
+    pt = 9.0 if st['code'] else _parse_pt_size(st['fontSize'] or defs.get('fontSize'))
+    if pt is not None:
+        sz = OxmlElement('w:sz')
+        sz.set(qn('w:val'), str(int(round(pt * 2))))
+        rpr.append(sz)
+        has_any = True
+    if st['underline'] or defs.get('underline'):
+        u_el = OxmlElement('w:u')
+        u_el.set(qn('w:val'), 'single')
+        rpr.append(u_el)
+        has_any = True
+    if st['superscript']:
+        va = OxmlElement('w:vertAlign')
+        va.set(qn('w:val'), 'superscript')
+        rpr.append(va)
+        has_any = True
+    elif st['subscript']:
+        va = OxmlElement('w:vertAlign')
+        va.set(qn('w:val'), 'subscript')
+        rpr.append(va)
+        has_any = True
+    return rpr if has_any else None
+
+
+def _append_tracked_change_run(
+    paragraph,
+    tag_name: str,
+    text: str,
+    tc_attrs: dict,
+    st: Dict[str, Any],
+    tc_counter: List[int],
+    defaults: Optional[Dict[str, Any]] = None,
+):
+    wrapper = OxmlElement(f'w:{tag_name}')
+    cid = tc_counter[0]
+    tc_counter[0] += 1
+    wrapper.set(qn('w:id'), str(cid))
+    wrapper.set(qn('w:author'), str(tc_attrs.get('author') or 'Reviewer'))
+    if tc_attrs.get('date'):
+        wrapper.set(qn('w:date'), str(tc_attrs['date']))
+
+    r_el = OxmlElement('w:r')
+    rpr = _build_ooxml_rpr(st, defaults=defaults)
+    if rpr is not None:
+        r_el.append(rpr)
+
+    text_tag = 'w:delText' if tag_name == 'del' else 'w:t'
+    t_el = OxmlElement(text_tag)
+    if text != text.strip():
+        t_el.set(qn('xml:space'), 'preserve')
+    t_el.text = text
+    r_el.append(t_el)
+    wrapper.append(r_el)
+    paragraph._p.append(wrapper)
+
+
+def _append_hyperlink_run(
+    paragraph,
+    href: str,
+    text: str,
+    st: Dict[str, Any],
+    defaults: Optional[Dict[str, Any]] = None,
+):
+    hl = OxmlElement('w:hyperlink')
+    if href.startswith('#'):
+        hl.set(qn('w:anchor'), href[1:])
+    else:
+        try:
+            r_id = paragraph.part.relate_to(href, RT.HYPERLINK, is_external=True)
+            hl.set(qn('r:id'), r_id)
+        except Exception:
+            run = paragraph.add_run(f'{text} ({href})')
+            _apply_style_to_run(run, st, defaults=defaults)
+            run.underline = True
+            return
+
+    hl_st = dict(st)
+    hl_st['underline'] = True
+    if not hl_st['color']:
+        hl_st['color'] = '#0066cc'
+
+    r_el = OxmlElement('w:r')
+    rpr = _build_ooxml_rpr(hl_st, defaults=defaults)
+    if rpr is not None:
+        r_el.append(rpr)
+    t_el = OxmlElement('w:t')
+    if text != text.strip():
+        t_el.set(qn('xml:space'), 'preserve')
+    t_el.text = text
+    r_el.append(t_el)
+    hl.append(r_el)
+    paragraph._p.append(hl)
+
+
+def _add_image_to_paragraph(paragraph, attrs: dict, max_width_in: float):
+    src = str(attrs.get('src') or '').strip()
+    if not src:
+        return
+    width_px = attrs.get('width')
+    height_px = attrs.get('height')
+
+    add_kwargs: Dict[str, Any] = {}
+    if isinstance(width_px, (int, float)) and width_px > 0:
+        add_kwargs['width'] = Inches(min(max_width_in, max(0.2, float(width_px) / 96.0)))
+    if isinstance(height_px, (int, float)) and height_px > 0:
+        add_kwargs['height'] = Inches(min(9.5, max(0.2, float(height_px) / 96.0)))
+    if not add_kwargs:
+        add_kwargs['width'] = Inches(min(max_width_in, 5.2))
+
+    run = paragraph.add_run()
+    if src.startswith('data:'):
+        try:
+            _, b64_part = src.split(',', 1)
+            raw = base64.b64decode(b64_part)
+            run.add_picture(io.BytesIO(raw), **add_kwargs)
+            return
+        except Exception:
+            pass
+    elif os.path.isfile(src):
+        try:
+            run.add_picture(src, **add_kwargs)
+            return
+        except Exception:
+            pass
+
+    alt = str(attrs.get('alt') or src)
+    run.add_text(f'[Image: {alt}]')
+
+
+def _apply_paragraph_attrs(paragraph, attrs: Optional[dict]):
+    if not attrs:
+        return
+    align = attrs.get('textAlign')
+    if align == 'center':
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    elif align == 'right':
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    elif align == 'justify':
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    elif align == 'left':
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+    lh = attrs.get('lineHeight')
+    if isinstance(lh, (int, float)) and lh > 0:
+        paragraph.paragraph_format.line_spacing = max(1.0, min(3.0, float(lh)))
+
+    sb = attrs.get('spaceBefore')
+    if isinstance(sb, (int, float)) and sb >= 0:
+        paragraph.paragraph_format.space_before = Pt(float(sb))
+
+    sa = attrs.get('spaceAfter')
+    if isinstance(sa, (int, float)) and sa >= 0:
+        paragraph.paragraph_format.space_after = Pt(float(sa))
+
+
+def _render_inline_nodes(
+    paragraph,
+    nodes: List[dict],
+    comment_ctx: Optional[dict],
+    tc_counter: List[int],
+    max_width_in: float,
+    defaults: Optional[Dict[str, Any]] = None,
+):
+    active_comments: List[str] = []
+
+    def _sync_comments(target_ids: List[str]):
+        if comment_ctx is None:
+            return
+        for cid in list(active_comments):
+            if cid not in target_ids:
+                comments_manager.append_docx_comment_end(paragraph, cid, comment_ctx)
+                active_comments.remove(cid)
+        for cid in target_ids:
+            if cid not in active_comments:
+                comments_manager.append_docx_comment_start(paragraph, cid, comment_ctx)
+                active_comments.append(cid)
+
+    for node in nodes or ():
+        if not isinstance(node, dict):
+            continue
+        ntype = node.get('type')
+        marks = node.get('marks') or []
+        st = _marks_to_style_dict(marks)
+        _sync_comments(st['comments'])
+
+        if ntype == 'text':
+            txt = node.get('text') or ''
+            if not txt:
+                continue
+            if st['deletion'] is not None:
+                _append_tracked_change_run(paragraph, 'del', txt, st['deletion'], st, tc_counter, defaults)
+            elif st['insertion'] is not None:
+                _append_tracked_change_run(paragraph, 'ins', txt, st['insertion'], st, tc_counter, defaults)
+            elif st['href']:
+                _append_hyperlink_run(paragraph, st['href'], txt, st, defaults)
+            else:
+                run = paragraph.add_run(txt)
+                _apply_style_to_run(run, st, defaults=defaults)
+        elif ntype == 'hardBreak':
+            paragraph.add_run().add_break()
+        elif ntype == 'image':
+            _add_image_to_paragraph(paragraph, node.get('attrs') or {}, max_width_in)
+        elif ntype == 'mathInline':
+            latex = (node.get('attrs') or {}).get('latex') or ''.join(
+                c.get('text', '') for c in node.get('content', [])
+            )
+            run = paragraph.add_run(latex)
+            run.font.name = 'Cambria Math'
+            run.italic = True
+
+    _sync_comments([])
+
+
+def _populate_list(
+    container,
+    list_node: dict,
+    depth: int,
+    comment_ctx: Optional[dict],
+    tc_counter: List[int],
+    max_width_in: float,
+):
+    ltype = list_node.get('type')
+    start_num = int((list_node.get('attrs') or {}).get('start') or 1)
+    for idx, item in enumerate(list_node.get('content') or (), start=start_num):
+        if not isinstance(item, dict):
+            continue
+        checked = (item.get('attrs') or {}).get('checked', False)
+        first_para = True
+        for child in item.get('content') or ():
+            ctype = child.get('type')
+            if ctype in ('bulletList', 'orderedList', 'taskList'):
+                _populate_list(container, child, depth + 1, comment_ctx, tc_counter, max_width_in)
+            elif ctype == 'paragraph':
+                if first_para and ltype in ('bulletList', 'orderedList') and depth == 0:
+                    style_name = 'List Bullet' if ltype == 'bulletList' else 'List Number'
+                    try:
+                        p = container.add_paragraph(style=style_name)
+                    except KeyError:
+                        p = container.add_paragraph()
+                else:
+                    p = container.add_paragraph()
+                    if depth > 0 or ltype == 'taskList':
+                        p.paragraph_format.left_indent = Inches(0.35 * (depth + 1))
+
+                if first_para and ltype == 'taskList':
+                    p.add_run('☑ ' if checked else '☐ ')
+                elif first_para and depth > 0:
+                    prefix = f'{idx}. ' if ltype == 'orderedList' else '• '
+                    p.add_run(prefix)
+
+                _apply_paragraph_attrs(p, child.get('attrs'))
+                _render_inline_nodes(p, child.get('content') or [], comment_ctx, tc_counter, max_width_in)
+                first_para = False
+
+
+def _populate_table(
+    container,
+    table_node: dict,
+    comment_ctx: Optional[dict],
+    tc_counter: List[int],
+    max_width_in: float,
+):
+    rows_pm = [r for r in (table_node.get('content') or []) if isinstance(r, dict) and r.get('type') == 'tableRow']
+    if not rows_pm:
+        return
+
+    num_rows = len(rows_pm)
+    occupied: set = set()
+    placements: List[Tuple[int, int, int, int, dict]] = []
+    header_rows: set = set()
+    max_cols = 0
+
+    for r_idx, row_node in enumerate(rows_pm):
+        col_idx = 0
+        for cell_node in row_node.get('content') or ():
+            if not isinstance(cell_node, dict):
+                continue
+            while (r_idx, col_idx) in occupied:
+                col_idx += 1
+            attrs = cell_node.get('attrs') or {}
+            colspan = max(1, int(attrs.get('colspan') or 1))
+            rowspan = max(1, int(attrs.get('rowspan') or 1))
+            if cell_node.get('type') == 'tableHeader':
+                header_rows.add(r_idx)
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    if r_idx + dr < num_rows:
+                        occupied.add((r_idx + dr, col_idx + dc))
+            placements.append((r_idx, col_idx, colspan, min(rowspan, num_rows - r_idx), cell_node))
+            col_idx += colspan
+            max_cols = max(max_cols, col_idx)
+
+    if max_cols <= 0:
+        return
+
+    tbl = container.add_table(rows=num_rows, cols=max_cols)
+    try:
+        tbl.style = 'Table Grid'
+    except KeyError:
+        pass
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    for r_idx in sorted(header_rows):
+        tr_pr = tbl.rows[r_idx]._tr.get_or_add_trPr()
+        tr_pr.append(OxmlElement('w:tblHeader'))
+
+    for r_idx, c_idx, colspan, rowspan, cell_node in placements:
+        docx_cell = tbl.cell(r_idx, c_idx)
+        if colspan > 1 or rowspan > 1:
+            end_cell = tbl.cell(r_idx + rowspan - 1, c_idx + colspan - 1)
+            docx_cell.merge(end_cell)
+
+        attrs = cell_node.get('attrs') or {}
+        bg = _normalize_hex(attrs.get('backgroundColor'))
+        if bg:
+            tc_pr = docx_cell._tc.get_or_add_tcPr()
+            shd = OxmlElement('w:shd')
+            shd.set(qn('w:val'), 'clear')
+            shd.set(qn('w:color'), 'auto')
+            shd.set(qn('w:fill'), bg[1:].upper())
+            tc_pr.append(shd)
+
+        is_hdr = cell_node.get('type') == 'tableHeader'
+        cell_defaults = {'bold': True} if is_hdr else None
+        cell_blocks = cell_node.get('content') or [{'type': 'paragraph'}]
+        first_p_used = False
+
+        for blk in cell_blocks:
+            btype = blk.get('type')
+            if btype in ('paragraph', 'heading'):
+                p = docx_cell.paragraphs[0] if not first_p_used else docx_cell.add_paragraph()
+                if not first_p_used:
+                    p.text = ''
+                first_p_used = True
+                _apply_paragraph_attrs(p, blk.get('attrs'))
+                _render_inline_nodes(
+                    p, blk.get('content') or [], comment_ctx, tc_counter, max_width_in / max_cols, defaults=cell_defaults
+                )
+            elif btype in ('bulletList', 'orderedList', 'taskList'):
+                _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, max_width_in / max_cols)
+                first_p_used = True
+            elif btype == 'table':
+                _populate_table(docx_cell, blk, comment_ctx, tc_counter, max_width_in / max_cols)
+
+
+def _populate_blocks(
+    doc,
+    blocks: List[dict],
+    page_setup: dict,
+    comment_ctx: Optional[dict],
+    tc_counter: List[int],
+    usable_width_in: float,
+):
+    cur_orient = str(page_setup.get('orientation') or 'portrait').strip().lower()
+    cur_width = usable_width_in
+
+    for node in blocks or ():
+        if not isinstance(node, dict):
+            continue
+        ntype = node.get('type')
+        attrs = node.get('attrs') or {}
+
+        if ntype == 'heading':
+            level = max(1, min(6, int(attrs.get('level') or 1)))
+            h = doc.add_heading(level=level)
+            _apply_paragraph_attrs(h, attrs)
+            _render_inline_nodes(h, node.get('content') or [], comment_ctx, tc_counter, cur_width)
+
+        elif ntype == 'paragraph':
+            p = doc.add_paragraph()
+            _apply_paragraph_attrs(p, attrs)
+            _render_inline_nodes(p, node.get('content') or [], comment_ctx, tc_counter, cur_width)
+
+        elif ntype == 'blockquote':
+            for child in node.get('content') or [{'type': 'paragraph'}]:
+                if child.get('type') == 'paragraph':
+                    p = doc.add_paragraph()
+                    p.paragraph_format.left_indent = Inches(0.4)
+                    p.paragraph_format.space_before = Pt(4)
+                    p.paragraph_format.space_after = Pt(4)
+                    p_pr = p._p.get_or_add_pPr()
+                    p_bdr = OxmlElement('w:pBdr')
+                    left_b = OxmlElement('w:left')
+                    left_b.set(qn('w:val'), 'single')
+                    left_b.set(qn('w:sz'), '18')
+                    left_b.set(qn('w:space'), '8')
+                    left_b.set(qn('w:color'), '2563EB')
+                    p_bdr.append(left_b)
+                    p_pr.append(p_bdr)
+                    _apply_paragraph_attrs(p, child.get('attrs'))
+                    _render_inline_nodes(
+                        p,
+                        child.get('content') or [],
+                        comment_ctx,
+                        tc_counter,
+                        cur_width,
+                        defaults={'italic': True, 'color_rgb': RGBColor(0x55, 0x55, 0x55)},
+                    )
+
+        elif ntype == 'codeBlock':
+            code_text = ''.join(
+                c.get('text', '') for c in (node.get('content') or []) if isinstance(c, dict)
+            )
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Cm(0.5)
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(4)
+            p_pr = p._p.get_or_add_pPr()
+            shd = OxmlElement('w:shd')
+            shd.set(qn('w:val'), 'clear')
+            shd.set(qn('w:color'), 'auto')
+            shd.set(qn('w:fill'), 'F4F4F4')
+            p_pr.append(shd)
+            run = p.add_run(code_text)
+            run.font.name = 'Consolas'
+            run.font.size = Pt(9)
+
+        elif ntype in ('bulletList', 'orderedList', 'taskList'):
+            _populate_list(doc, node, 0, comment_ctx, tc_counter, cur_width)
+
+        elif ntype == 'horizontalRule':
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(6)
+            p_pr = p._p.get_or_add_pPr()
+            p_bdr = OxmlElement('w:pBdr')
+            bot = OxmlElement('w:bottom')
+            bot.set(qn('w:val'), 'single')
+            bot.set(qn('w:sz'), '6')
+            bot.set(qn('w:space'), '1')
+            bot.set(qn('w:color'), 'CCCCCC')
+            p_bdr.append(bot)
+            p_pr.append(p_bdr)
+
+        elif ntype == 'pageBreak':
+            req_orient = attrs.get('orientation')
+            if req_orient in ('portrait', 'landscape') and req_orient != cur_orient:
+                new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                cur_width = _configure_docx_section(new_sec, page_setup, orientation_override=req_orient)
+                cur_orient = req_orient
+            else:
+                doc.add_page_break()
+
+        elif ntype == 'image':
+            p = doc.add_paragraph()
+            align = attrs.get('align') or 'center'
+            if align == 'left':
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            elif align == 'right':
+                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            else:
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _add_image_to_paragraph(p, attrs, cur_width)
+
+        elif ntype == 'mathBlock':
+            latex = attrs.get('latex') or ''.join(
+                c.get('text', '') for c in (node.get('content') or []) if isinstance(c, dict)
+            )
+            p = doc.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            run = p.add_run(latex)
+            run.font.name = 'Cambria Math'
+            run.italic = True
+
+        elif ntype == 'table':
+            _populate_table(doc, node, comment_ctx, tc_counter, cur_width)
+
+
+def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
+    """Serialize a ProseMirror document payload {'doc', 'comments', 'page_setup'} to a .docx file."""
+    if not DOCX_AVAILABLE:
+        raise RuntimeError("python-docx is required for DOCX export.")
+
+    if isinstance(payload, dict) and 'doc' in payload:
+        doc_node = payload.get('doc') or {}
+        comments = payload.get('comments') or []
+        raw_setup = payload.get('page_setup') or {}
+    else:
+        doc_node = payload or {}
+        comments = []
+        raw_setup = {}
+
+    page_setup = copy.deepcopy(DEFAULT_PAGE_SETUP)
+    if isinstance(raw_setup, dict):
+        for k, v in raw_setup.items():
+            if v is not None:
+                page_setup[k] = v
+
+    doc = DocxDocument()
+    usable_width_in = _configure_docx_section(doc.sections[0], page_setup)
+    _apply_header_footer(doc.sections[0], page_setup)
+
+    normal_style = doc.styles['Normal']
+    normal_style.font.name = 'Calibri'
+    normal_style.font.size = Pt(11)
+
+    comment_ctx = comments_manager.prepare_docx_comment_context(comments) if comments else None
+    tc_counter = [1]
+
+    blocks = doc_node.get('content') if isinstance(doc_node, dict) else []
+    _populate_blocks(doc, blocks or [], page_setup, comment_ctx, tc_counter, usable_width_in)
+
+    if comment_ctx is not None:
+        comments_manager.attach_unanchored_docx_comments(doc, comment_ctx)
+
+    doc.save(output_path)
+
+    if comment_ctx is not None and comment_ctx.get('records'):
+        comments_manager.inject_docx_comments_parts(output_path, comment_ctx['records'])
+
+    return True
