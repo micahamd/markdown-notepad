@@ -238,8 +238,9 @@ class _WordWebEngineView(QWebEngineView):
     contextMenuRequested = Signal(QPoint)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
-        self.contextMenuRequested.emit(event.globalPos())
+        pos = QPoint(event.globalPos())
         event.accept()
+        QTimer.singleShot(0, lambda p=pos: self.contextMenuRequested.emit(p))
 
 
 class WordDocumentTab(QWidget):
@@ -285,6 +286,17 @@ class WordDocumentTab(QWidget):
         self._author: str = "User"
         self._track_changes_enabled: bool = False
         self._view_mode: str = "print"
+        self._last_context_snapshot: Dict[str, Any] = {
+            "selectedText": "",
+            "hasSelection": False,
+            "inTable": False,
+            "tableStyle": "modern",
+            "activeChangeId": None,
+            "activeCommentId": None,
+            "viewMode": "print",
+            "currentPage": 1,
+            "pageCount": 1,
+        }
 
         self._ensure_scheme_handler(profile)
         self._build_ui()
@@ -417,7 +429,7 @@ class WordDocumentTab(QWidget):
 
         self.bridge.ready.connect(self._on_bridge_ready)
         self.bridge.contentChanged.connect(self._on_bridge_content_changed)
-        self.bridge.selectionStateChanged.connect(self.selectionStateChanged)
+        self.bridge.selectionStateChanged.connect(self._on_bridge_selection_state)
         self.bridge.outlineUpdated.connect(self.outlineUpdated)
         self.bridge.statsUpdated.connect(self._on_bridge_stats)
         self.bridge.trackChangesUpdated.connect(self._on_bridge_track_changes)
@@ -472,6 +484,23 @@ class WordDocumentTab(QWidget):
         if not self.is_modified:
             self.is_modified = True
             self.modifiedChanged.emit(True)
+
+    def _on_bridge_selection_state(self, state: dict) -> None:
+        if isinstance(state, dict):
+            for key in (
+                "selectedText",
+                "hasSelection",
+                "inTable",
+                "tableStyle",
+                "activeChangeId",
+                "activeCommentId",
+                "viewMode",
+                "currentPage",
+                "pageCount",
+            ):
+                if key in state:
+                    self._last_context_snapshot[key] = state[key]
+        self.selectionStateChanged.emit(state)
 
     def _on_bridge_stats(self, stats: dict) -> None:
         if isinstance(stats, dict) and "chars" in stats:
@@ -792,26 +821,54 @@ class WordDocumentTab(QWidget):
             )
 
     def get_context_snapshot_sync(self) -> Dict[str, Any]:
-        snapshot: Dict[str, Any] = {
-            "selectedText": "",
-            "hasSelection": False,
-            "inTable": False,
-            "tableStyle": "modern",
-            "activeChangeId": None,
-            "activeCommentId": None,
-            "viewMode": self._view_mode,
-            "currentPage": 1,
-            "pageCount": 1,
-        }
-        if not self.is_ready:
-            return snapshot
+        if not self.is_ready or self._is_closed:
+            return dict(self._last_context_snapshot)
         res = self._run_js_json_sync(
             "window.editorAPI ? window.editorAPI.getContextSnapshot() : null",
             timeout_ms=1500,
         )
         if isinstance(res, dict):
-            snapshot.update(res)
-        return snapshot
+            self._last_context_snapshot.update(res)
+        return dict(self._last_context_snapshot)
+
+    def get_context_snapshot_async(
+        self,
+        callback: Callable[[Dict[str, Any]], None],
+        timeout_ms: int = 250,
+    ) -> None:
+        if self._is_closed or not self.is_ready:
+            callback(dict(self._last_context_snapshot))
+            return
+
+        fired = [False]
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def _on_result(res: Any) -> None:
+            if fired[0]:
+                return
+            fired[0] = True
+            timer.stop()
+            timer.deleteLater()
+            if isinstance(res, dict):
+                self._last_context_snapshot.update(res)
+            if not self._is_closed:
+                callback(dict(self._last_context_snapshot))
+
+        def _on_timeout() -> None:
+            if fired[0]:
+                return
+            fired[0] = True
+            timer.deleteLater()
+            if not self._is_closed:
+                callback(dict(self._last_context_snapshot))
+
+        timer.timeout.connect(_on_timeout)
+        timer.start(max(1, int(timeout_ms)))
+        self._run_js_json(
+            "window.editorAPI ? window.editorAPI.getContextSnapshot() : null",
+            _on_result,
+        )
 
     def trigger_web_action(self, web_action: QWebEnginePage.WebAction) -> None:
         if self._is_closed or getattr(self, "web_view", None) is None:

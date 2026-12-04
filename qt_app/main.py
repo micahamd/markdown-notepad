@@ -318,6 +318,7 @@ class NoteProcessorWindow(QMainWindow):
         self._import_workers: List[_DocumentImportWorker] = []
         self._theme_apply_pending: bool = False
         self._active_processes: Dict[str, str] = {}
+        self._active_context_menu: Optional[QMenu] = None
 
         self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
         self.resize(1360, 880)
@@ -659,10 +660,12 @@ class NoteProcessorWindow(QMainWindow):
         self.activity_label.setStyleSheet("font-weight: 600;")
         act_lay.addWidget(self.activity_label)
 
+        self.activity_pill.setToolTip("Live status of active background tasks (Dictation, AI Assistant, Save/Export)")
         self.activity_pill.hide()
         sb.addWidget(self.activity_pill)
 
         self.stats_label = QLabel("Page 1 of 1 | Words: 0 | Chars: 0", self)
+        self.stats_label.setToolTip("Current page and document word/character count")
         sb.addPermanentWidget(self.stats_label)
 
         self.view_mode_badge_btn = QPushButton("Print Layout", self)
@@ -687,12 +690,14 @@ class NoteProcessorWindow(QMainWindow):
         sb.addPermanentWidget(self.view_mode_badge_btn)
 
         self.format_badge_label = QLabel(".docx", self)
+        self.format_badge_label.setToolTip("Active document file format")
         self.format_badge_label.setStyleSheet(
             "border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; padding: 1px 6px; font-weight: 600;"
         )
         sb.addPermanentWidget(self.format_badge_label)
 
         self.tc_badge_label = QLabel("Track Changes: OFF", self)
+        self.tc_badge_label.setToolTip("Track Changes recording status and pending revision count")
         self.tc_badge_label.setStyleSheet(
             "border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; padding: 1px 6px;"
         )
@@ -713,6 +718,7 @@ class NoteProcessorWindow(QMainWindow):
         self.zoom_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.zoom_combo.addItems(_ZOOM_PRESETS)
         self.zoom_combo.setFixedWidth(84)
+        self.zoom_combo.setToolTip("Document zoom percentage — select preset or type value")
         self._sync_status_zoom_widgets(init_zoom)
         sb.addPermanentWidget(self.zoom_combo)
 
@@ -2125,7 +2131,7 @@ class NoteProcessorWindow(QMainWindow):
 
         act_rewrite = menu.addAction(
             "Suggest Rewrite (Track Changes)",
-            lambda: self._trigger_ai_rewrite_prompt(doc),
+            lambda _chk=False, t=sel_text: self._trigger_ai_rewrite_prompt(doc, explicit_text=t),
         )
         act_rewrite.setEnabled(bool(has_sel or doc is not None))
         menu.addAction(
@@ -2135,7 +2141,10 @@ class NoteProcessorWindow(QMainWindow):
 
         # Dictation section
         menu.addSeparator()
-        act_read_sel = menu.addAction("Read Selection Aloud", self._tts_read_selection)
+        act_read_sel = menu.addAction(
+            "Read Selection Aloud",
+            lambda _chk=False, t=sel_text: self._tts_read_selection(explicit_text=t),
+        )
         act_read_sel.setEnabled(has_sel)
         menu.addAction("Read Document Aloud", self._tts_read_document)
         menu.addAction("Stop Reading", lambda: self._handle_action("tts_stop", None))
@@ -2143,8 +2152,21 @@ class NoteProcessorWindow(QMainWindow):
         return menu
 
     def _show_word_context_menu(self, doc: WordDocumentTab, global_pos: QPoint) -> None:
-        menu = self.build_word_context_menu(doc)
-        menu.exec(global_pos)
+        def _open(snapshot: dict) -> None:
+            if doc._is_closed:
+                return
+            if self._active_context_menu is not None:
+                try:
+                    self._active_context_menu.close()
+                    self._active_context_menu.deleteLater()
+                except Exception:
+                    pass
+                self._active_context_menu = None
+            menu = self.build_word_context_menu(doc, snapshot=snapshot)
+            self._active_context_menu = menu
+            menu.popup(global_pos)
+
+        doc.get_context_snapshot_async(_open)
 
     def _context_transfer_to_chat(self, selected_text: str) -> None:
         self.ai_dock.show()
@@ -2192,10 +2214,14 @@ class NoteProcessorWindow(QMainWindow):
 
         return (None, 0, False)
 
-    def _trigger_ai_rewrite_prompt(self, doc: WordDocumentTab) -> None:
+    def _trigger_ai_rewrite_prompt(
+        self,
+        doc: WordDocumentTab,
+        explicit_text: Optional[str] = None,
+    ) -> None:
         self.ai_dock.show()
         self.ai_dock.raise_()
-        sel = doc.get_selected_text_sync().strip()
+        sel = (explicit_text or "").strip() or doc.get_selected_text_sync().strip()
         if sel:
             prompt = (
                 "Please rewrite the following selected excerpt for clarity, flow, and conciseness. "
@@ -2328,12 +2354,20 @@ class NoteProcessorWindow(QMainWindow):
             return False
         return True
 
-    def _tts_read_selection(self) -> None:
+    def _tts_read_selection(self, explicit_text: Optional[str] = None) -> None:
         if not self._tts_ensure_available():
             return
         self.set_process_activity("dictation", True, "Preparing dictation...")
         self.ribbon.setDictationState(True, "Preparing dictation...")
         QApplication.processEvents()
+
+        explicit_clean = (explicit_text or "").strip()
+        if explicit_clean:
+            started = self.tts_manager.speak(explicit_clean, clean_markdown=True, tag="selection")
+            if not started:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
+            return
 
         doc = self._current_word_tab()
         if doc is not None:

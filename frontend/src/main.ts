@@ -489,6 +489,10 @@ function extractStats(): { words: number; chars: number; charsNoSpaces: number; 
 }
 
 function emitSelectionState(): void {
+  const { from, to } = editor.state.selection;
+  const selectedText = from === to ? '' : editor.state.doc.textBetween(from, to, '\n', ' ').slice(0, 8000);
+  const marksInfo = inspectMarksAtCursor();
+
   const tsAttrs = editor.getAttributes('textStyle') || {};
   const paraAttrs = editor.isActive('heading')
     ? editor.getAttributes('heading')
@@ -498,7 +502,7 @@ function emitSelectionState(): void {
   const textAlign =
     ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) || 'left';
   const pageCount = Math.max(1, getPageCount());
-  const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(editor.state.selection.from)));
+  const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
 
   notifySelectionState({
     bold: editor.isActive('bold'),
@@ -526,7 +530,10 @@ function emitSelectionState(): void {
     trackChangesEnabled: Boolean(editor.storage.trackChanges?.enabled),
     canUndo: editor.can().undo(),
     canRedo: editor.can().redo(),
-    hasSelection: !editor.state.selection.empty,
+    hasSelection: from !== to,
+    selectedText,
+    activeChangeId: marksInfo.changeId,
+    activeCommentId: marksInfo.commentId,
     viewMode: getViewMode(),
     currentPage,
     pageCount,

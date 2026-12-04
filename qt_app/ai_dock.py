@@ -1471,6 +1471,7 @@ class AIChatDock(QDockWidget):
 
         self.provider_combo = QComboBox(container)
         self.provider_combo.setFixedWidth(96)
+        self.provider_combo.setToolTip("Select AI provider backend")
         for key, label in _PROVIDER_LABELS:
             short = key.upper() if key in ("agy", "cli") else key.capitalize()
             self.provider_combo.addItem(short, userData=key)
@@ -1484,6 +1485,7 @@ class AIChatDock(QDockWidget):
         self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.model_combo.setMinimumContentsLength(10)
+        self.model_combo.setToolTip("Select or type the model identifier for the active provider")
         self.model_combo.currentTextChanged.connect(self._on_header_model_changed)
         hdr_row.addWidget(self.model_combo, 1)
 
@@ -1494,6 +1496,7 @@ class AIChatDock(QDockWidget):
         hdr_harness_row.setSpacing(4)
         hdr_harness_row.addWidget(QLabel("Assistant:", container))
         self.harness_combo = QComboBox(container)
+        self.harness_combo.setToolTip("Select assistant instruction harness / persona")
         self.harness_combo.addItems(self.settings.get_harness_names())
         self.harness_combo.currentTextChanged.connect(self._on_header_harness_changed)
         hdr_harness_row.addWidget(self.harness_combo, 1)
@@ -1509,6 +1512,7 @@ class AIChatDock(QDockWidget):
         hdr_row2.addWidget(self.new_chat_btn)
 
         self.settings_btn = QPushButton("Settings", container)
+        self.settings_btn.setToolTip("Configure AI providers, models, harnesses, and right-click context actions")
         self.settings_btn.clicked.connect(self._open_settings)
         hdr_row2.addWidget(self.settings_btn)
 
@@ -1544,6 +1548,7 @@ class AIChatDock(QDockWidget):
         branch_layout.setSpacing(4)
         branch_layout.addWidget(QLabel("Branch:", self.branch_bar))
         self.branch_combo = QComboBox(self.branch_bar)
+        self.branch_combo.setToolTip("Switch between forked conversation branches")
         self.branch_combo.currentIndexChanged.connect(self._on_branch_combo_changed)
         branch_layout.addWidget(self.branch_combo, 1)
         self.branch_bar.setVisible(False)
@@ -1578,6 +1583,7 @@ class AIChatDock(QDockWidget):
         ctrl_row.setSpacing(6)
 
         self.attach_btn = QPushButton("Attach File / Image", container)
+        self.attach_btn.setToolTip("Attach image or text/document files to include with your prompt")
         self.attach_btn.clicked.connect(self._attach_files_dialog)
         ctrl_row.addWidget(self.attach_btn)
 
@@ -1603,6 +1609,7 @@ class AIChatDock(QDockWidget):
 
         self.send_btn = QPushButton("Send", container)
         self.send_btn.setMinimumHeight(34)
+        self.send_btn.setToolTip("Send prompt to AI assistant (or Cancel during generation)")
         self.send_btn.clicked.connect(self._on_send_or_cancel)
         input_row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignBottom)
 
