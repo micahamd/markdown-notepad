@@ -1,9 +1,10 @@
 """Headless AI rewrite extraction and word-level track-change hunk generation."""
 
+import json
 from datetime import datetime, timezone
 import difflib
 import re
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 _FENCE_OPEN_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\n]*)$')
@@ -42,6 +43,31 @@ def _find_fenced_blocks(lines: List[str]) -> List[Tuple[int, int, str, str]]:
     return blocks
 
 
+_VALID_COMMENT_ACTIONS = {'reply', 'resolve', 'reopen', 'edit', 'add'}
+
+
+def _strip_comment_action_blocks(text: str) -> str:
+    """Remove fenced ``comment-actions`` (or JSON comment-action) blocks from text."""
+    lines = text.split('\n')
+    blocks = _find_fenced_blocks(lines)
+    if not blocks:
+        return text
+    remove_ranges: List[Tuple[int, int]] = []
+    for start, end, info, body in blocks:
+        if info in ('comment-actions', 'comment_actions', 'comments-actions'):
+            remove_ranges.append((start, end))
+        elif info == 'json' and _parse_comment_actions_json(body):
+            remove_ranges.append((start, end))
+    if not remove_ranges:
+        return text
+    kept: List[str] = []
+    for idx, ln in enumerate(lines):
+        if any(s <= idx <= e for s, e in remove_ranges):
+            continue
+        kept.append(ln)
+    return '\n'.join(kept).strip()
+
+
 def extract_ai_rewrite_text(ai_response: str) -> str:
     """Extract clean rewritten document body from an AI response.
 
@@ -52,6 +78,9 @@ def extract_ai_rewrite_text(ai_response: str) -> str:
     if not ai_response:
         return ''
     text = ai_response.replace('\r\n', '\n').replace('\r', '\n').strip()
+    if not text:
+        return ''
+    text = _strip_comment_action_blocks(text)
     if not text:
         return ''
 
@@ -73,6 +102,132 @@ def extract_ai_rewrite_text(ai_response: str) -> str:
             return body.strip()
 
     return text
+
+
+def format_comments_for_ai(comments: List[dict]) -> str:
+    """Format document comment threads and reply chains into an AI-readable summary."""
+    threads = [c for c in (comments or []) if isinstance(c, dict) and str(c.get('id') or '').strip()]
+    if not threads:
+        return ''
+
+    lines: List[str] = [
+        '[Document Comments & Reply Threads]',
+        (
+            'Note: Inline markers `<!-- c:ID -->...<!-- /c:ID -->` in the document indicate anchored text. '
+            'If asked to reply to, resolve, reopen, edit, or add comments, include a fenced ```comment-actions '
+            'JSON array with items such as '
+            '{"action": "reply", "comment_id": "c1", "text": "..."}, '
+            '{"action": "resolve", "comment_id": "c1", "resolved": true}, '
+            '{"action": "edit", "comment_id": "c1", "text": "..."}, or '
+            '{"action": "add", "quote": "exact text", "text": "..."}.'
+        ),
+    ]
+    for c in threads:
+        cid = str(c.get('id') or '').strip()
+        status = 'Resolved' if c.get('resolved') else 'Open'
+        author = str(c.get('author') or 'Reviewer').strip() or 'Reviewer'
+        date_str = str(c.get('date') or '').strip()
+        quote = str(c.get('quote') or '').strip()
+        body = str(c.get('text') or '').strip()
+
+        header = f'- Comment {cid} [{status}] by {author}'
+        if date_str:
+            header += f' ({date_str})'
+        if quote:
+            header += f' on "{quote}"'
+        header += ':'
+        lines.append(header)
+        lines.append(f'  "{body}"')
+
+        for r in (c.get('replies') or []):
+            if not isinstance(r, dict):
+                continue
+            rid = str(r.get('id') or '').strip() or 'r?'
+            r_author = str(r.get('author') or 'Reviewer').strip() or 'Reviewer'
+            r_date = str(r.get('date') or '').strip()
+            r_text = str(r.get('text') or '').strip()
+            r_hdr = f'  - Reply {rid} by {r_author}'
+            if r_date:
+                r_hdr += f' ({r_date})'
+            lines.append(f'{r_hdr}: "{r_text}"')
+
+    lines.append('[End Document Comments]')
+    return '\n'.join(lines)
+
+
+def _normalize_comment_action(raw: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a raw JSON object into a canonical comment action dictionary."""
+    if not isinstance(raw, dict):
+        return None
+    act = str(raw.get('action') or '').strip().lower()
+    if act not in _VALID_COMMENT_ACTIONS:
+        return None
+    cid = str(raw.get('comment_id') or raw.get('id') or '').strip()
+    text = str(raw.get('text') or raw.get('reply') or '').strip()
+    quote = str(raw.get('quote') or '').strip()
+
+    if act == 'reply':
+        if not cid or not text:
+            return None
+        return {'action': 'reply', 'comment_id': cid, 'text': text}
+    if act == 'resolve':
+        if not cid:
+            return None
+        resolved = raw.get('resolved', True)
+        return {'action': 'resolve', 'comment_id': cid, 'resolved': bool(resolved)}
+    if act == 'reopen':
+        if not cid:
+            return None
+        return {'action': 'resolve', 'comment_id': cid, 'resolved': False}
+    if act == 'edit':
+        if not cid or not text:
+            return None
+        return {'action': 'edit', 'comment_id': cid, 'text': text}
+    if act == 'add':
+        if not text:
+            return None
+        return {'action': 'add', 'quote': quote, 'text': text}
+    return None
+
+
+def _parse_comment_actions_json(raw_json: str) -> List[Dict[str, Any]]:
+    """Parse JSON text (list or dict with 'actions') into validated comment action dicts."""
+    s = (raw_json or '').strip()
+    if not s:
+        return []
+    try:
+        parsed = json.loads(s)
+    except Exception:
+        return []
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get('actions'), list):
+            items = parsed['actions']
+        else:
+            items = [parsed]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        norm = _normalize_comment_action(item)
+        if norm is not None:
+            out.append(norm)
+    return out
+
+
+def extract_ai_comment_actions(ai_response: str) -> List[Dict[str, Any]]:
+    """Extract structured comment action objects from fenced blocks in an AI response."""
+    if not ai_response:
+        return []
+    text = ai_response.replace('\r\n', '\n').replace('\r', '\n')
+    lines = text.split('\n')
+    actions: List[Dict[str, Any]] = []
+    for _start, _end, info, body in _find_fenced_blocks(lines):
+        if info in ('comment-actions', 'comment_actions', 'comments-actions', 'json'):
+            actions.extend(_parse_comment_actions_json(body))
+    return actions
 
 
 def compute_track_change_hunks(

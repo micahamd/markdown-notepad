@@ -519,7 +519,7 @@ class AISettings:
         "claude-opus-5-5-high",
         "gpt-oss-120b-medium",
     ]
-    AGY_EFFORTS = ["low", "medium", "high"]
+    AGY_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 
     DEFAULT_HARNESSES = [
         {
@@ -1167,6 +1167,34 @@ class ChatHistoryManager:
                 history_file.unlink()
         except Exception as e:
             print(f"Error clearing chat history: {e}")
+
+    def clear_branch(
+        self,
+        branch_id: Optional[str] = None,
+        document_path: Optional[str] = None,
+        content: str = "",
+    ) -> None:
+        """Clear all messages in a single branch while preserving sibling branches."""
+        history_file, data = self._load_doc_data(document_path, content)
+        bid = branch_id or data['active_branch']
+        now = datetime.now().isoformat()
+        if bid not in data['branches']:
+            data['branches'][bid] = {
+                'id': bid,
+                'name': 'Main' if bid == 'b_main' else bid,
+                'parent_branch_id': None,
+                'fork_index': None,
+                'created_at': now,
+                'last_updated': now,
+                'messages': [],
+            }
+        else:
+            data['branches'][bid]['messages'] = []
+            data['branches'][bid]['last_updated'] = now
+        data['last_updated'] = now
+        if document_path is not None:
+            data['document_path'] = document_path
+        self._write_doc_data(history_file, data)
 
     def list_branches(self, document_path: Optional[str] = None,
                       content: str = "") -> Tuple[str, List[Dict[str, Any]]]:
@@ -2420,7 +2448,10 @@ class DeepSeekClient(LLMClient):
         top_p: float = 1.0,
         top_k: int = 0,
         images: Optional[List[str]] = None,
-        model: Optional[str] = None
+        model: Optional[str] = None,
+        on_reasoning_chunk: Optional[Callable[[str], None]] = None,
+        stream_meta: Optional[Dict[str, Any]] = None,
+        **kwargs,
     ) -> Iterator[str]:
         """Send messages and stream the response"""
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
@@ -2432,6 +2463,7 @@ class DeepSeekClient(LLMClient):
                 raise ValueError("DeepSeek client not initialized.")
         
         model_name = model or "deepseek-chat"
+        is_reasoner = "reasoner" in (model_name or "").lower()
         
         # Build messages
         api_messages = []
@@ -2468,21 +2500,59 @@ class DeepSeekClient(LLMClient):
                     api_messages[i]['content'] = parts
                     break
         
+        reasoning_parts: List[str] = []
+        last_finish_reason: Optional[str] = None
+        if isinstance(stream_meta, dict):
+            stream_meta.setdefault("finish_reason", None)
+            stream_meta.setdefault("reasoning_chars", 0)
+            stream_meta.setdefault("reasoning_text", "")
+
         try:
-            safe_max_tokens = max(1, min(int(max_tokens or 8192), 8192))
-            stream = self.client.chat.completions.create(
-                model=model_name,
-                messages=api_messages,
-                max_tokens=safe_max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stream=True
-            )
+            max_cap = 65536 if is_reasoner else 8192
+            safe_max_tokens = max(1, min(int(max_tokens or max_cap), max_cap))
+            create_kwargs: Dict[str, Any] = {
+                "model": model_name,
+                "messages": api_messages,
+                "max_tokens": safe_max_tokens,
+                "stream": True,
+            }
+            if not is_reasoner:
+                create_kwargs["temperature"] = temperature
+                create_kwargs["top_p"] = top_p
+
+            stream = self.client.chat.completions.create(**create_kwargs)
             for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                    yield chunk.choices[0].delta.content
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                fr = getattr(choice, "finish_reason", None)
+                if fr:
+                    last_finish_reason = str(fr)
+                delta = getattr(choice, "delta", None)
+                if not delta:
+                    continue
+
+                r_text = getattr(delta, "reasoning_content", None)
+                if r_text:
+                    r_str = str(r_text)
+                    reasoning_parts.append(r_str)
+                    if isinstance(stream_meta, dict):
+                        stream_meta["reasoning_chars"] = stream_meta.get("reasoning_chars", 0) + len(r_str)
+                        stream_meta["reasoning_text"] = "".join(reasoning_parts)
+                    if on_reasoning_chunk is not None:
+                        on_reasoning_chunk(r_str)
+
+                c_text = getattr(delta, "content", None)
+                if c_text:
+                    yield str(c_text)
         except Exception as e:
             raise RuntimeError(f"DeepSeek error: {str(e)}")
+        finally:
+            if isinstance(stream_meta, dict):
+                stream_meta["finish_reason"] = last_finish_reason
+                stream_meta["reasoning_chars"] = sum(len(x) for x in reasoning_parts)
+                stream_meta["reasoning_text"] = "".join(reasoning_parts)
     
     def test_connection(self) -> tuple[bool, str]:
         """Test connection to DeepSeek API"""
@@ -2827,6 +2897,12 @@ def _parse_agy_models_output(stdout_text: str) -> List[str]:
 
 def _terminate_process_cleanly(proc: subprocess.Popen) -> None:
     """Terminate a child Popen process cleanly, escalating to kill if needed."""
+    stdin_pipe = getattr(proc, 'stdin', None)
+    if stdin_pipe is not None:
+        try:
+            stdin_pipe.close()
+        except Exception:
+            pass
     try:
         if proc.poll() is None:
             proc.terminate()
@@ -2851,40 +2927,282 @@ def _terminate_process_cleanly(proc: subprocess.Popen) -> None:
                 pass
 
 
-def _run_popen_cancellable(
+def _build_agy_stream_cmd(
+    executable: str,
+    model_name: str = "",
+    effort: str = "low",
+    include_effort: bool = True,
+) -> List[str]:
+    """Build agy stream-json CLI command without passing prompt text in argv."""
+    raw_cmd: List[str] = [
+        executable,
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--disable-slash-commands',
+    ]
+    clean_model = str(model_name or '').strip()
+    if clean_model:
+        raw_cmd.extend(['--model', clean_model])
+        if include_effort and not clean_model.lower().endswith(_AGY_EFFORT_SUFFIXES):
+            eff = str(effort or 'low').strip().lower()
+            if eff not in ('low', 'medium', 'high', 'xhigh', 'max'):
+                eff = 'low'
+            raw_cmd.extend(['--effort', eff])
+    return _build_safe_popen_args(raw_cmd)
+
+
+def _stream_agy_process_once(
     cmd: List[str],
+    prompt_input: str,
     timeout: float = 180.0,
     cancel_event: Optional[threading.Event] = None,
-) -> tuple[int, str, str]:
-    """Run subprocess via Popen, polling every 0.15s for cancel_event or timeout."""
+) -> Iterator[Tuple[str, Any]]:
+    """Run one agy stream-json subprocess turn over stdin and yield ('chunk'|'done', payload)."""
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Antigravity CLI generation cancelled.")
 
     popen_kwargs: Dict[str, Any] = {
+        'stdin': subprocess.PIPE,
         'stdout': subprocess.PIPE,
         'stderr': subprocess.PIPE,
         'text': True,
         'encoding': 'utf-8',
         'errors': 'replace',
+        'bufsize': 1,
     }
     if sys.platform == 'win32':
         popen_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    deadline = time.monotonic() + timeout
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            _terminate_process_cleanly(proc)
-            raise RuntimeError("Antigravity CLI generation cancelled.")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _terminate_process_cleanly(proc)
-            raise subprocess.TimeoutExpired(cmd, timeout)
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 206:
+            raise RuntimeError(f"Antigravity CLI command line exceeded OS limit: {exc}") from exc
+        if isinstance(exc, FileNotFoundError):
+            raise RuntimeError(f"Antigravity CLI executable not found: {cmd[0]}") from exc
+        raise RuntimeError(f"Failed to launch Antigravity CLI ({cmd[0]}): {exc}") from exc
+
+    line_queue: 'queue.Queue[Tuple[str, Optional[str]]]' = queue.Queue()
+
+    def _read_pipe(pipe, tag: str) -> None:
         try:
-            out, err = proc.communicate(timeout=min(0.15, remaining))
-            return proc.returncode, str(out or '').strip(), str(err or '').strip()
+            if pipe is not None:
+                for line in pipe:
+                    line_queue.put((tag, line))
+        except Exception:
+            pass
+        finally:
+            line_queue.put((f"{tag}_eof", None))
+
+    stdout_thread = threading.Thread(target=_read_pipe, args=(proc.stdout, 'stdout'), daemon=True)
+    stderr_thread = threading.Thread(target=_read_pipe, args=(proc.stderr, 'stderr'), daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    # Send user prompt payload as single NDJSON line over stdin and close stdin (EOF)
+    try:
+        ndjson_payload = json.dumps(
+            {"event": "user", "message": {"role": "user", "content": prompt_input}},
+            ensure_ascii=False,
+        ) + "\n"
+        if proc.stdin is not None:
+            proc.stdin.write(ndjson_payload)
+            proc.stdin.flush()
+            proc.stdin.close()
+    except Exception as exc:
+        _terminate_process_cleanly(proc)
+        raise RuntimeError(f"Failed writing prompt to Antigravity CLI stdin: {exc}") from exc
+
+    deadline = time.monotonic() + timeout
+    stdout_eof = False
+    stderr_eof = False
+    stderr_lines: List[str] = []
+    raw_nonjson_stdout: List[str] = []
+    emitted_chunks: List[str] = []
+    result_response = ""
+    result_error = ""
+
+    try:
+        while not (stdout_eof and stderr_eof):
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_cleanly(proc)
+                raise RuntimeError("Antigravity CLI generation cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_process_cleanly(proc)
+                raise RuntimeError("Antigravity CLI timed out while generating a response.")
+            try:
+                tag, line = line_queue.get(timeout=min(0.15, remaining))
+            except queue.Empty:
+                continue
+
+            if tag == 'stdout_eof':
+                stdout_eof = True
+                continue
+            if tag == 'stderr_eof':
+                stderr_eof = True
+                continue
+            if tag == 'stderr' and line is not None:
+                stderr_lines.append(line)
+                continue
+            if tag == 'stdout' and line is not None:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    ev = json.loads(stripped)
+                except Exception:
+                    raw_nonjson_stdout.append(stripped)
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = ev.get('event')
+                if ev_type == 'step_update':
+                    su = ev.get('step_update')
+                    if isinstance(su, dict) and su.get('step_type') == 'agent_response':
+                        delta = su.get('text_delta')
+                        if delta:
+                            delta_str = str(delta)
+                            emitted_chunks.append(delta_str)
+                            yield ('chunk', delta_str)
+                elif ev_type == 'result':
+                    res = ev.get('result')
+                    if isinstance(res, dict):
+                        resp_val = res.get('response', res.get('text', res.get('output', '')))
+                        if resp_val:
+                            result_response = str(resp_val)
+                        err_val = res.get('error') or res.get('message')
+                        if err_val and str(res.get('status', '')).upper() not in ('', 'SUCCESS', 'OK'):
+                            result_error = str(err_val)
+                elif ev_type == 'error':
+                    err_val = ev.get('error') or ev.get('message')
+                    if err_val:
+                        result_error = str(err_val)
+
+        remaining = max(0.5, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=min(5.0, remaining))
         except subprocess.TimeoutExpired:
-            continue
+            _terminate_process_cleanly(proc)
+            returncode = proc.returncode if proc.returncode is not None else -1
+
+        if not emitted_chunks and result_response:
+            emitted_chunks.append(result_response)
+            yield ('chunk', result_response)
+        elif not emitted_chunks and returncode == 0 and raw_nonjson_stdout:
+            fallback_raw = "\n".join(raw_nonjson_stdout).strip()
+            if fallback_raw:
+                emitted_chunks.append(fallback_raw)
+                yield ('chunk', fallback_raw)
+
+        stderr_text = "".join(stderr_lines).strip()
+        stdout_fallback = result_response or "\n".join(raw_nonjson_stdout).strip()
+        yield ('done', {
+            'returncode': returncode,
+            'stderr': stderr_text,
+            'stdout_fallback': stdout_fallback,
+            'error': result_error,
+            'emitted': bool("".join(emitted_chunks).strip()),
+        })
+    finally:
+        stdout_thread.join(timeout=0.3)
+        stderr_thread.join(timeout=0.3)
+
+
+def stream_antigravity_cli(
+    system_prompt: str,
+    user_message: str,
+    model_name: str = "gemini-3.8-flash-low",
+    effort: str = "low",
+    cli_command: str = "",
+    cancel_event: Optional[threading.Event] = None,
+) -> Iterator[str]:
+    """Stream non-interactive prompt response via agy CLI stdin stream-json transport."""
+    executable = str(cli_command or find_antigravity_cli_command()).strip()
+    if not executable:
+        raise RuntimeError(
+            "Antigravity CLI (agy) executable was not found. Verify installation or set AGY path in Settings."
+        )
+
+    prompt_input = (
+        f"{system_prompt.strip()}\n\n{user_message.strip()}".strip()
+        if system_prompt and system_prompt.strip()
+        else user_message.strip()
+    )
+
+    cmd = _build_agy_stream_cmd(
+        executable, model_name=model_name, effort=effort, include_effort=True
+    )
+
+    def _run_attempt(attempt_cmd: List[str]) -> Tuple[Dict[str, Any], List[str]]:
+        local_chunks: List[str] = []
+        done_meta: Dict[str, Any] = {'returncode': 0, 'stderr': '', 'stdout_fallback': '', 'error': '', 'emitted': False}
+        for kind, payload in _stream_agy_process_once(
+            attempt_cmd, prompt_input, timeout=180.0, cancel_event=cancel_event
+        ):
+            if kind == 'chunk':
+                local_chunks.append(payload)
+            elif kind == 'done':
+                done_meta = payload
+        return done_meta, local_chunks
+
+    done_meta: Dict[str, Any] = {'returncode': 0, 'stderr': '', 'stdout_fallback': '', 'error': '', 'emitted': False}
+    streamed_any = False
+    for kind, payload in _stream_agy_process_once(
+        cmd, prompt_input, timeout=180.0, cancel_event=cancel_event
+    ):
+        if kind == 'chunk':
+            streamed_any = True
+            yield payload
+        elif kind == 'done':
+            done_meta = payload
+
+    returncode = int(done_meta.get('returncode', 0))
+    detail = done_meta.get('error') or done_meta.get('stderr') or done_meta.get('stdout_fallback') or f"exit code {returncode}"
+
+    # Fallback guard 1: if --effort conflicted or is unsupported, retry without --effort
+    if not streamed_any and returncode != 0 and '--effort' in cmd and any(
+        phrase in detail.lower()
+        for phrase in ('effort is not supported', 'conflicts with --effort', 'invalid model selection')
+    ):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Antigravity CLI generation cancelled.")
+        cmd_no_effort = _build_agy_stream_cmd(
+            executable, model_name=model_name, effort=effort, include_effort=False
+        )
+        done_meta, retry_chunks = _run_attempt(cmd_no_effort)
+        for ch in retry_chunks:
+            streamed_any = True
+            yield ch
+        returncode = int(done_meta.get('returncode', 0))
+        detail = done_meta.get('error') or done_meta.get('stderr') or done_meta.get('stdout_fallback') or f"exit code {returncode}"
+
+    # Fallback guard 2: if the model slug is unrecognized/stale, discover live models and retry once
+    if not streamed_any and returncode != 0 and 'not recognized as a known model' in detail.lower():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Antigravity CLI generation cancelled.")
+        live_models = list_antigravity_models(executable)
+        if live_models:
+            fallback_model = live_models[0]
+            for m in live_models:
+                if 'flash-low' in m or 'flash' in m or 'hydrogen-low' in m:
+                    fallback_model = m
+                    break
+            retry_cmd = _build_agy_stream_cmd(
+                executable, model_name=fallback_model, effort=effort, include_effort=False
+            )
+            done_meta, retry_chunks = _run_attempt(retry_cmd)
+            for ch in retry_chunks:
+                streamed_any = True
+                yield ch
+            returncode = int(done_meta.get('returncode', 0))
+            detail = done_meta.get('error') or done_meta.get('stderr') or done_meta.get('stdout_fallback') or f"exit code {returncode}"
+
+    if returncode != 0 and not streamed_any:
+        raise RuntimeError(f"Antigravity CLI failed: {detail}")
+
+    if not streamed_any:
+        raise RuntimeError("Antigravity CLI returned no output.")
 
 
 def call_antigravity_cli(
@@ -2895,105 +3213,17 @@ def call_antigravity_cli(
     cli_command: str = "",
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    """Execute non-interactive prompt call via agy CLI."""
-    executable = str(cli_command or find_antigravity_cli_command()).strip()
-    if not executable:
-        raise RuntimeError("Antigravity CLI (agy) executable was not found. Verify installation or set AGY path in Settings.")
-
-    prompt_input = f"{system_prompt.strip()}\n\n{user_message.strip()}".strip() if system_prompt and system_prompt.strip() else user_message.strip()
-    cmd = [
-        executable,
-        '--output-format', 'json'
-    ]
-
-    clean_model = str(model_name or '').strip()
-    if clean_model:
-        cmd.extend(['--model', clean_model])
-        # Only pass --effort if the model slug does not already end with an effort suffix
-        if not clean_model.lower().endswith(_AGY_EFFORT_SUFFIXES):
-            eff = str(effort or 'low').strip().lower()
-            if eff in ('low', 'medium', 'high'):
-                cmd.extend(['--effort', eff])
-            else:
-                cmd.extend(['--effort', 'low'])
-
-    cmd.extend(['-p', prompt_input])
-
-    try:
-        returncode, stdout_text, stderr_text = _run_popen_cancellable(
-            cmd, timeout=180.0, cancel_event=cancel_event
+    """Execute non-interactive prompt call via agy CLI stdin stream-json transport."""
+    return "".join(
+        stream_antigravity_cli(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            model_name=model_name,
+            effort=effort,
+            cli_command=cli_command,
+            cancel_event=cancel_event,
         )
-    except FileNotFoundError as exc:
-        raise RuntimeError(f"Antigravity CLI executable not found: {executable}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Antigravity CLI timed out while generating a response.") from exc
-
-    detail = stderr_text or stdout_text or f"exit code {returncode}"
-
-    # Fallback guard 1: if --effort conflicted or is unsupported, retry without --effort
-    if returncode != 0 and '--effort' in cmd and any(
-        phrase in detail.lower()
-        for phrase in ('effort is not supported', 'conflicts with --effort', 'invalid model selection')
-    ):
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Antigravity CLI generation cancelled.")
-        cmd_no_effort = [c for c in cmd]
-        try:
-            eff_idx = cmd_no_effort.index('--effort')
-            del cmd_no_effort[eff_idx:eff_idx + 2]
-        except ValueError:
-            pass
-
-        try:
-            returncode, stdout_text, stderr_text = _run_popen_cancellable(
-                cmd_no_effort, timeout=180.0, cancel_event=cancel_event
-            )
-            detail = stderr_text or stdout_text or f"exit code {returncode}"
-        except Exception as exc:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("Antigravity CLI generation cancelled.") from exc
-
-    # Fallback guard 2: if the model slug is unrecognized/stale, discover live models and retry once
-    if returncode != 0 and 'not recognized as a known model' in detail.lower():
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Antigravity CLI generation cancelled.")
-        live_models = list_antigravity_models(executable)
-        if live_models:
-            fallback_model = live_models[0]
-            for m in live_models:
-                if 'flash-low' in m or 'flash' in m:
-                    fallback_model = m
-                    break
-            retry_cmd = [
-                executable,
-                '--output-format', 'json',
-                '--model', fallback_model,
-                '-p', prompt_input,
-            ]
-            try:
-                returncode, stdout_text, stderr_text = _run_popen_cancellable(
-                    retry_cmd, timeout=180.0, cancel_event=cancel_event
-                )
-                detail = stderr_text or stdout_text or f"exit code {returncode}"
-            except Exception as exc:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("Antigravity CLI generation cancelled.") from exc
-
-    if returncode != 0:
-        raise RuntimeError(f"Antigravity CLI failed: {detail}")
-
-    if not stdout_text:
-        raise RuntimeError("Antigravity CLI returned no output.")
-
-    try:
-        payload = json.loads(stdout_text)
-        response_text = str(payload.get('response', payload.get('text', payload.get('output', '')))).strip()
-        if not response_text:
-            response_text = stdout_text
-    except Exception:
-        response_text = stdout_text
-
-    return response_text
+    ).strip()
 
 
 def list_antigravity_models(cli_command: str = "", raise_on_error: bool = False) -> List[str]:
@@ -3047,30 +3277,34 @@ class AgyClient(LLMClient):
         self.effort = effort or "low"
         self.cli_command = cli_command or find_antigravity_cli_command()
 
-    def send_message(self, messages, system_prompt='', max_tokens=1000000,
-                     temperature=0.7, on_chunk=None, **kwargs) -> str:
+    def _format_cli_messages(self, messages, system_prompt: str = '') -> Tuple[str, str]:
         user_parts = []
+        sys_parts = [system_prompt.strip()] if system_prompt and system_prompt.strip() else []
         for msg in messages:
             role = msg.get('role', 'user') if isinstance(msg, dict) else getattr(msg, 'role', 'user')
             content = msg.get('content', '') if isinstance(msg, dict) else getattr(msg, 'content', '')
             if role == 'system':
-                system_prompt += f"\n{content}"
+                if content:
+                    sys_parts.append(str(content))
             else:
                 user_parts.append(f"{role.capitalize()}: {content}")
+        return "\n".join(sys_parts), ("\n".join(user_parts) if user_parts else "")
 
-        user_message = "\n".join(user_parts) if user_parts else ""
+    def send_message(self, messages, system_prompt='', max_tokens=1000000,
+                     temperature=0.7, on_chunk=None, **kwargs) -> str:
+        eff_system, user_message = self._format_cli_messages(messages, system_prompt=system_prompt)
         model = kwargs.get('model') or self.model
         effort = kwargs.get('effort') or self.effort
 
         response = call_antigravity_cli(
-            system_prompt=system_prompt,
+            system_prompt=eff_system,
             user_message=user_message,
             model_name=model,
             effort=effort,
             cli_command=self.cli_command,
             cancel_event=kwargs.get('cancel_event'),
         )
-        if on_chunk:
+        if on_chunk and response:
             on_chunk(response)
         return response
 
@@ -3078,16 +3312,20 @@ class AgyClient(LLMClient):
                             temperature=0.7, top_p=1.0, top_k=0,
                             images=None, model=None, on_chunk=None,
                             **kwargs):
-        res = self.send_message(
-            messages=messages,
-            system_prompt=system_prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            on_chunk=on_chunk,
-            model=model,
-            **kwargs
-        )
-        yield res
+        eff_system, user_message = self._format_cli_messages(messages, system_prompt=system_prompt)
+        eff_model = model or self.model
+        effort = kwargs.get('effort') or self.effort
+        for chunk in stream_antigravity_cli(
+            system_prompt=eff_system,
+            user_message=user_message,
+            model_name=eff_model,
+            effort=effort,
+            cli_command=self.cli_command,
+            cancel_event=kwargs.get('cancel_event'),
+        ):
+            if on_chunk:
+                on_chunk(chunk)
+            yield chunk
 
     def get_available_models(self) -> List[str]:
         return list_antigravity_models(self.cli_command)

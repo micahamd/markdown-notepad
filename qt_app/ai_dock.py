@@ -7,7 +7,9 @@ Reuses the headless AI backend from ``ai_chat.py`` (``AISettings``,
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
+import inspect
 import os
 from pathlib import Path
 import sys
@@ -73,6 +75,12 @@ from ai_chat import (  # noqa: E402
     get_llm_client,
     list_antigravity_models,
 )
+
+try:
+    from core.ai_suggestions import extract_ai_comment_actions
+except Exception:
+    def extract_ai_comment_actions(_ai_response: str) -> List[Dict[str, Any]]:
+        return []
 
 
 _PROVIDER_LABELS: List[Tuple[str, str]] = [
@@ -150,7 +158,9 @@ class AIStreamWorker(QThread):
     """Run ``client.send_message_stream(...)`` off the GUI thread."""
 
     chunkReceived = Signal(str)
+    reasoningReceived = Signal(str)
     finishedText = Signal(str)
+    finishedMeta = Signal(str, dict)
     errorOccurred = Signal(str)
 
     def __init__(
@@ -184,6 +194,20 @@ class AIStreamWorker(QThread):
         if isinstance(self._client, AgyClient):
             kwargs["cancel_event"] = self._cancel_event
 
+        stream_meta: Dict[str, Any] = {}
+        try:
+            sig = inspect.signature(self._client.send_message_stream)
+            param_names = set(sig.parameters.keys())
+        except Exception:
+            param_names = set()
+
+        if "on_reasoning_chunk" in param_names:
+            kwargs["on_reasoning_chunk"] = (
+                lambda r: None if self._cancel_event.is_set() else self.reasoningReceived.emit(str(r))
+            )
+        if "stream_meta" in param_names:
+            kwargs["stream_meta"] = stream_meta
+
         gen = None
         full_text = ""
         try:
@@ -198,6 +222,7 @@ class AIStreamWorker(QThread):
                 self.chunkReceived.emit(chunk)
             if not self._cancel_event.is_set():
                 self.finishedText.emit(full_text)
+                self.finishedMeta.emit(full_text, dict(stream_meta))
         except Exception as exc:
             if not self._cancel_event.is_set():
                 self.errorOccurred.emit(str(exc))
@@ -209,6 +234,22 @@ class AIStreamWorker(QThread):
                         close_fn()
                     except Exception:
                         pass
+
+
+@dataclass
+class _BranchJob:
+    """In-flight streaming generation job bound to a specific document and branch."""
+
+    key: Tuple[Optional[str], str]
+    doc_key: Optional[str]
+    branch_id: str
+    worker: AIStreamWorker
+    cancel_event: threading.Event
+    stream_msg: ChatMessage
+    stream_text: str = ""
+    reasoning_text: str = ""
+    first_chunk_reported: bool = False
+    client: Optional[LLMClient] = None
 
 
 # =============================================================================
@@ -1079,6 +1120,7 @@ class _MessageCard(QFrame):
     suggestRequested = Signal(str)
     insertRequested = Signal(str)
     applySheetRequested = Signal(str)
+    applyCommentsRequested = Signal(str)
     switchBranchRequested = Signal(str)
     forkRequested = Signal(int)
     deleteRequested = Signal(int)
@@ -1091,6 +1133,7 @@ class _MessageCard(QFrame):
         active_branch_id: str = "b_main",
         is_spreadsheet: bool = False,
         streaming: bool = False,
+        reasoning_text: str = "",
         dark: bool = False,
         accent: str = "#5b21b6",
         parent: Optional[QWidget] = None,
@@ -1099,7 +1142,9 @@ class _MessageCard(QFrame):
         self._msg_index = msg_index
         self._message = message
         self._raw_content = message.content or ""
+        self._reasoning_text = reasoning_text or ""
         self._role = message.role
+        self._is_spreadsheet = bool(is_spreadsheet)
         self._streaming = streaming
         self._dark = bool(dark)
         self._accent = str(accent or "#5b21b6").strip() or "#5b21b6"
@@ -1235,6 +1280,19 @@ class _MessageCard(QFrame):
             self.insert_btn.setVisible(not is_spreadsheet)
             act_layout.addWidget(self.insert_btn)
 
+            self.apply_comments_btn = self._action_btn(
+                "Apply Comment Updates",
+                "Apply AI comment replies, resolutions, or new comments to the document",
+                accent=not is_spreadsheet,
+            )
+            self.apply_comments_btn.clicked.connect(
+                lambda: self.applyCommentsRequested.emit(self._raw_content)
+            )
+            self.apply_comments_btn.setVisible(
+                not is_spreadsheet and bool(extract_ai_comment_actions(self._raw_content))
+            )
+            act_layout.addWidget(self.apply_comments_btn)
+
             self.apply_sheet_btn = self._action_btn(
                 "Apply to Sheet",
                 "Parse spreadsheet edits and apply to the active spreadsheet",
@@ -1316,12 +1374,25 @@ class _MessageCard(QFrame):
         )
         return btn
 
-    def set_content(self, text: str, streaming: bool = False) -> None:
+    def set_content(
+        self,
+        text: str,
+        streaming: bool = False,
+        reasoning_text: Optional[str] = None,
+    ) -> None:
         self._raw_content = text or ""
         self._streaming = streaming
+        if reasoning_text is not None:
+            self._reasoning_text = reasoning_text
         if streaming:
             self.body_label.setTextFormat(Qt.TextFormat.PlainText)
-            self.body_label.setText(self._raw_content or "Thinking…")
+            if self._raw_content:
+                self.body_label.setText(self._raw_content)
+            elif self._reasoning_text.strip():
+                tail = self._reasoning_text.strip()[-900:]
+                self.body_label.setText(f"Thinking (reasoning)…\n\n{tail}")
+            else:
+                self.body_label.setText("Thinking…")
         elif self._role == "assistant":
             self.body_label.setTextFormat(Qt.TextFormat.MarkdownText)
             self.body_label.setText(self._raw_content)
@@ -1329,6 +1400,10 @@ class _MessageCard(QFrame):
             self.body_label.setTextFormat(Qt.TextFormat.PlainText)
             self.body_label.setText(self._raw_content)
 
+        if hasattr(self, "apply_comments_btn"):
+            self.apply_comments_btn.setVisible(
+                not self._is_spreadsheet and bool(extract_ai_comment_actions(self._raw_content))
+            )
         if hasattr(self, "actions_widget"):
             self.actions_widget.setVisible(not streaming and bool(self._raw_content.strip()))
 
@@ -1384,6 +1459,7 @@ class AIChatDock(QDockWidget):
     suggestTrackChangesRequested = Signal(str)
     insertAtCursorRequested = Signal(str)
     applySheetPatchRequested = Signal(str)
+    applyCommentActionsRequested = Signal(str)
     busyStateChanged = Signal(bool, str)
 
     def __init__(
@@ -1416,16 +1492,10 @@ class AIChatDock(QDockWidget):
         self._messages: List[ChatMessage] = []
         self._attachments: List[Dict[str, Any]] = []
 
-        # Generation / streaming state
-        self._worker: Optional[AIStreamWorker] = None
-        self._cancel_event: Optional[threading.Event] = None
-        self._is_generating: bool = False
-        self._gen_doc_key: Optional[str] = None
-        self._gen_branch_id: Optional[str] = None
-        self._stream_msg: Optional[ChatMessage] = None
+        # Generation / streaming state keyed by (doc_key, branch_id)
+        self._active_jobs: Dict[Tuple[Optional[str], str], _BranchJob] = {}
+        self._completed_workers: List[AIStreamWorker] = []
         self._stream_card: Optional[_MessageCard] = None
-        self._stream_text: str = ""
-        self._stream_first_chunk_reported: bool = False
 
         self._ctx_timer = QTimer(self)
         self._ctx_timer.setSingleShot(True)
@@ -1511,6 +1581,11 @@ class AIChatDock(QDockWidget):
         self.new_chat_btn.clicked.connect(self._on_new_chat)
         hdr_row2.addWidget(self.new_chat_btn)
 
+        self.clear_chat_btn = QPushButton("Clear Chat", container)
+        self.clear_chat_btn.setToolTip("Clear all messages in the current chat branch")
+        self.clear_chat_btn.clicked.connect(self._on_clear_chat)
+        hdr_row2.addWidget(self.clear_chat_btn)
+
         self.settings_btn = QPushButton("Settings", container)
         self.settings_btn.setToolTip("Configure AI providers, models, harnesses, and right-click context actions")
         self.settings_btn.clicked.connect(self._open_settings)
@@ -1525,21 +1600,26 @@ class AIChatDock(QDockWidget):
         root.addLayout(hdr_row2)
 
         # ---- Header Row 3: Context Inclusion Checkboxes ----------------
-        ctx_row = QHBoxLayout()
-        ctx_row.setSpacing(8)
-        self.include_doc_cb = QCheckBox("Include Document", container)
+        ctx_widget = QWidget(container)
+        ctx_row = _FlowLayout(ctx_widget, margin=0, h_spacing=8, v_spacing=2)
+        self.include_doc_cb = QCheckBox("Include Document", ctx_widget)
         self.include_doc_cb.setChecked(True)
         self.include_doc_cb.setToolTip("Include active document/spreadsheet content in AI prompts")
-        self.include_doc_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
+        self.include_doc_cb.toggled.connect(self._on_include_doc_toggled)
         ctx_row.addWidget(self.include_doc_cb)
 
-        self.include_history_cb = QCheckBox("Include Chat History", container)
+        self.include_comments_cb = QCheckBox("Include Comments", ctx_widget)
+        self.include_comments_cb.setChecked(True)
+        self.include_comments_cb.setToolTip("Include document comments, reply threads, and inline comment anchors in AI prompts")
+        self.include_comments_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
+        ctx_row.addWidget(self.include_comments_cb)
+
+        self.include_history_cb = QCheckBox("Include Chat History", ctx_widget)
         self.include_history_cb.setChecked(True)
         self.include_history_cb.setToolTip("Include prior messages in this chat branch as conversation history")
         self.include_history_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
         ctx_row.addWidget(self.include_history_cb)
-        ctx_row.addStretch(1)
-        root.addLayout(ctx_row)
+        root.addWidget(ctx_widget)
 
         # ---- Branch bar (shown when >1 branches exist) -----------------
         self.branch_bar = QWidget(container)
@@ -1551,6 +1631,14 @@ class AIChatDock(QDockWidget):
         self.branch_combo.setToolTip("Switch between forked conversation branches")
         self.branch_combo.currentIndexChanged.connect(self._on_branch_combo_changed)
         branch_layout.addWidget(self.branch_combo, 1)
+        self.rename_branch_btn = QPushButton("Rename", self.branch_bar)
+        self.rename_branch_btn.setToolTip("Rename the active conversation branch")
+        self.rename_branch_btn.clicked.connect(self._on_rename_branch)
+        branch_layout.addWidget(self.rename_branch_btn)
+        self.delete_branch_btn = QPushButton("Delete", self.branch_bar)
+        self.delete_branch_btn.setToolTip("Delete the active conversation branch")
+        self.delete_branch_btn.clicked.connect(self._on_delete_branch)
+        branch_layout.addWidget(self.delete_branch_btn)
         self.branch_bar.setVisible(False)
         root.addWidget(self.branch_bar)
 
@@ -1698,6 +1786,43 @@ class AIChatDock(QDockWidget):
         dlg.settingsSaved.connect(self._on_settings_saved)
         dlg.exec()
 
+    @property
+    def _is_generating(self) -> bool:
+        """Whether the currently viewed document + branch has an active generation job."""
+        return (self._current_doc_key, self._active_branch_id) in self._active_jobs
+
+    def has_any_active_job(self) -> bool:
+        """Return True if any document/branch has a background generation job in flight."""
+        return bool(self._active_jobs)
+
+    def _current_job(self) -> Optional[_BranchJob]:
+        return self._active_jobs.get((self._current_doc_key, self._active_branch_id))
+
+    def _sync_generation_ui(self, explicit_status: Optional[str] = None) -> None:
+        cur_job = self._current_job()
+        self.send_btn.setText("Cancel" if cur_job is not None else "Send")
+        if explicit_status is not None:
+            self.status_label.setText(explicit_status)
+        elif cur_job is not None:
+            self.status_label.setText("Streaming…" if cur_job.first_chunk_reported else "Generating…")
+        elif self._active_jobs:
+            n = len(self._active_jobs)
+            self.status_label.setText(f"{n} branch generating in background…" if n == 1 else f"{n} branches generating…")
+        else:
+            self.status_label.setText("Ready")
+
+        if self._active_jobs:
+            any_streaming = any(j.first_chunk_reported for j in self._active_jobs.values())
+            msg = "AI Assistant: Streaming response..." if any_streaming else "AI Assistant: Generating response..."
+            self.busyStateChanged.emit(True, msg)
+        else:
+            final_note = explicit_status or "Ready"
+            self.busyStateChanged.emit(False, f"AI Assistant: {final_note}")
+
+    def _on_include_doc_toggled(self, checked: bool) -> None:
+        self.include_comments_cb.setEnabled(bool(checked))
+        self._schedule_context_refresh(10)
+
     def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
         """Switch active document history and refresh sheet/doc context."""
         self._is_spreadsheet = bool(is_spreadsheet)
@@ -1711,10 +1836,13 @@ class AIChatDock(QDockWidget):
             else:
                 self._active_branch_id = "b_main"
                 self._messages = []
+            cur_job = self._current_job()
+            if cur_job is not None and cur_job.stream_msg not in self._messages:
+                self._messages.append(cur_job.stream_msg)
             self._render_messages()
             self._refresh_branch_bar()
+            self._sync_generation_ui()
         else:
-            # Even on same key, update sheet highlight on assistant action buttons
             self._render_messages()
         self._schedule_context_refresh(10)
 
@@ -1726,11 +1854,28 @@ class AIChatDock(QDockWidget):
         return ""
 
     def cleanup(self) -> None:
-        """Stop any running worker thread and close persistent CLI sessions."""
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(1500)
+        """Stop all running branch worker threads and close persistent CLI sessions."""
+        jobs = list(self._active_jobs.values())
+        for job in jobs:
+            try:
+                job.cancel_event.set()
+                job.worker.cancel()
+            except Exception:
+                pass
+        for job in jobs:
+            try:
+                if job.worker.isRunning():
+                    job.worker.wait(1500)
+            except Exception:
+                pass
+        for w in list(self._completed_workers):
+            try:
+                if w.isRunning():
+                    w.wait(500)
+            except Exception:
+                pass
+        self._active_jobs.clear()
+        self._completed_workers.clear()
         if isinstance(self.llm_client, CliClient):
             try:
                 self.llm_client.close_session()
@@ -1831,7 +1976,15 @@ class AIChatDock(QDockWidget):
         if self._context_provider is None:
             return (self._current_doc_key, "", "", self._is_spreadsheet)
         try:
-            res = self._context_provider()
+            inc_comments = bool(self.include_comments_cb.isChecked()) if hasattr(self, "include_comments_cb") else True
+            try:
+                sig = inspect.signature(self._context_provider)
+                if len(sig.parameters) >= 1:
+                    res = self._context_provider(inc_comments)
+                else:
+                    res = self._context_provider()
+            except (TypeError, ValueError):
+                res = self._context_provider()
             if isinstance(res, tuple) and len(res) == 4:
                 return res
         except Exception:
@@ -2090,7 +2243,8 @@ class AIChatDock(QDockWidget):
         self._clear_feed()
         self._stream_card = None
 
-        if not self._messages:
+        cur_job = self._current_job()
+        if not self._messages and cur_job is None:
             empty_lbl = QLabel(
                 "Ask a question about the active document or spreadsheet, or attach files below.",
                 self.feed_widget,
@@ -2101,10 +2255,20 @@ class AIChatDock(QDockWidget):
             self.feed_layout.insertWidget(0, empty_lbl)
             return
 
+        if cur_job is not None and cur_job.stream_msg not in self._messages:
+            self._messages.append(cur_job.stream_msg)
+
         for idx, msg in enumerate(self._messages):
             siblings = self._turn_siblings_for_index(idx) if msg.role == "assistant" else []
-            is_streaming_card = self._is_generating and (msg is self._stream_msg)
-            card = self._create_card(idx, msg, siblings=siblings, streaming=is_streaming_card)
+            is_streaming_card = (cur_job is not None) and (msg is cur_job.stream_msg)
+            r_text = cur_job.reasoning_text if is_streaming_card else ""
+            card = self._create_card(
+                idx,
+                msg,
+                siblings=siblings,
+                streaming=is_streaming_card,
+                reasoning_text=r_text,
+            )
             if is_streaming_card:
                 self._stream_card = card
             self.feed_layout.insertWidget(self.feed_layout.count() - 1, card)
@@ -2117,6 +2281,7 @@ class AIChatDock(QDockWidget):
         msg: ChatMessage,
         siblings: Optional[List[str]] = None,
         streaming: bool = False,
+        reasoning_text: str = "",
     ) -> _MessageCard:
         card = _MessageCard(
             msg_index=idx,
@@ -2125,6 +2290,7 @@ class AIChatDock(QDockWidget):
             active_branch_id=self._active_branch_id,
             is_spreadsheet=self._is_spreadsheet,
             streaming=streaming,
+            reasoning_text=reasoning_text,
             dark=self._is_dark,
             accent=self._accent,
             parent=self.feed_widget,
@@ -2132,6 +2298,7 @@ class AIChatDock(QDockWidget):
         card.copyRequested.connect(self._copy_text)
         card.suggestRequested.connect(self.suggestTrackChangesRequested.emit)
         card.insertRequested.connect(self.insertAtCursorRequested.emit)
+        card.applyCommentsRequested.connect(self.applyCommentActionsRequested.emit)
         card.applySheetRequested.connect(self.applySheetPatchRequested.emit)
         card.switchBranchRequested.connect(self._switch_branch)
         card.forkRequested.connect(self._fork_and_regenerate)
@@ -2162,11 +2329,17 @@ class AIChatDock(QDockWidget):
         self.branch_combo.blockSignals(True)
         self.branch_combo.clear()
         for b in branches:
-            self.branch_combo.addItem(f"{b['name']} ({b.get('message_count', 0)})", userData=b["id"])
+            bid = b["id"]
+            running_tag = " (generating…)" if (self._current_doc_key, bid) in self._active_jobs else ""
+            self.branch_combo.addItem(
+                f"{b['name']} ({b.get('message_count', 0)}){running_tag}",
+                userData=bid,
+            )
         idx = self.branch_combo.findData(active_id)
         if idx >= 0:
             self.branch_combo.setCurrentIndex(idx)
         self.branch_combo.blockSignals(False)
+        self.delete_branch_btn.setEnabled(len(branches) > 1)
         self.branch_bar.setVisible(True)
 
     def _on_branch_combo_changed(self) -> None:
@@ -2175,26 +2348,30 @@ class AIChatDock(QDockWidget):
             self._switch_branch(str(target_id))
 
     def _switch_branch(self, branch_id: str) -> None:
-        if not branch_id or self._is_generating:
+        if not branch_id or branch_id == self._active_branch_id:
             return
         if self._current_doc_key:
             self._messages = list(self.history_manager.switch_branch(branch_id, self._current_doc_key))
             self._active_branch_id = self.history_manager.get_active_branch_id(self._current_doc_key)
         else:
             self._active_branch_id = branch_id
+        cur_job = self._current_job()
+        if cur_job is not None and cur_job.stream_msg not in self._messages:
+            self._messages.append(cur_job.stream_msg)
         self._render_messages()
         self._refresh_branch_bar()
+        self._sync_generation_ui()
         self._schedule_context_refresh(10)
 
     def _on_new_chat(self) -> None:
-        if self._is_generating:
-            self.status_label.setText("Stop generation before starting a new chat")
-            return
-        if self._current_doc_key and self._messages:
+        if self._current_doc_key and (self._messages or self._is_generating):
+            persisted = self.history_manager.get_history(
+                self._current_doc_key, branch_id=self._active_branch_id
+            )
             new_id = self.history_manager.create_fork(
                 0,
                 source_branch_id=self._active_branch_id,
-                source_messages=self._messages,
+                source_messages=persisted,
                 document_path=self._current_doc_key,
             )
             self._active_branch_id = new_id
@@ -2203,8 +2380,118 @@ class AIChatDock(QDockWidget):
             self._messages = []
         self._render_messages()
         self._refresh_branch_bar()
+        self._sync_generation_ui(explicit_status="Started new chat branch" if not self._active_jobs else None)
         self._schedule_context_refresh(10)
-        self.status_label.setText("Started new chat branch")
+
+    def _is_headless_window(self) -> bool:
+        try:
+            win = self.window()
+            return bool(getattr(win, "_headless", False))
+        except Exception:
+            return False
+
+    def clear_current_branch(self, confirm: bool = True) -> bool:
+        """Clear all messages (and stop any running job) in the active chat branch."""
+        if confirm and self._messages and not self._is_headless_window():
+            ans = QMessageBox.question(
+                self,
+                "Clear Chat",
+                "Clear all messages in the current chat branch?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+
+        job_key = (self._current_doc_key, self._active_branch_id)
+        if job_key in self._active_jobs:
+            self._stop_generation(job_key)
+
+        if self._current_doc_key:
+            self.history_manager.clear_branch(
+                branch_id=self._active_branch_id,
+                document_path=self._current_doc_key,
+            )
+        self._messages = []
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._sync_generation_ui(explicit_status="Cleared current chat" if not self._active_jobs else None)
+        self._schedule_context_refresh(10)
+        return True
+
+    def _on_clear_chat(self, _checked: bool = False) -> None:
+        self.clear_current_branch(confirm=True)
+
+    def rename_current_branch(self, new_name: Optional[str] = None) -> bool:
+        """Rename the currently active branch."""
+        if not self._current_doc_key:
+            return False
+        _, branches = self.history_manager.list_branches(self._current_doc_key)
+        cur_name = next((b["name"] for b in branches if b["id"] == self._active_branch_id), "")
+        if new_name is None:
+            entered, ok = QInputDialog.getText(
+                self,
+                "Rename Branch",
+                "Enter new name for this branch:",
+                text=cur_name,
+            )
+            if not ok:
+                return False
+            new_name = entered
+        ok = self.history_manager.rename_branch(
+            self._active_branch_id, new_name, document_path=self._current_doc_key
+        )
+        if ok:
+            self._refresh_branch_bar()
+            self.status_label.setText(f"Renamed branch to '{new_name.strip()}'")
+        return ok
+
+    def _on_rename_branch(self, _checked: bool = False) -> None:
+        self.rename_current_branch(None)
+
+    def delete_current_branch(self, confirm: bool = True) -> bool:
+        """Delete the active branch (unless it is the only branch) and switch cleanly."""
+        if not self._current_doc_key:
+            return False
+        _, branches = self.history_manager.list_branches(self._current_doc_key)
+        if len(branches) <= 1:
+            return False
+
+        target_bid = self._active_branch_id
+        cur_name = next((b["name"] for b in branches if b["id"] == target_bid), target_bid)
+        if confirm and not self._is_headless_window():
+            ans = QMessageBox.question(
+                self,
+                "Delete Branch",
+                f"Delete branch '{cur_name}' and its messages?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+
+        job_key = (self._current_doc_key, target_bid)
+        if job_key in self._active_jobs:
+            self._stop_generation(job_key)
+
+        new_active = self.history_manager.delete_branch(target_bid, document_path=self._current_doc_key)
+        if not new_active:
+            return False
+        self._active_branch_id = new_active
+        self._messages = list(
+            self.history_manager.get_history(self._current_doc_key, branch_id=new_active)
+        )
+        cur_job = self._current_job()
+        if cur_job is not None and cur_job.stream_msg not in self._messages:
+            self._messages.append(cur_job.stream_msg)
+        self._render_messages()
+        self._refresh_branch_bar()
+        self._sync_generation_ui(explicit_status=f"Deleted branch '{cur_name}'" if not self._active_jobs else None)
+        self._schedule_context_refresh(10)
+        return True
+
+    def _on_delete_branch(self, _checked: bool = False) -> None:
+        self.delete_current_branch(confirm=True)
 
     def _delete_message(self, idx: int) -> None:
         if self._is_generating or idx < 0 or idx >= len(self._messages):
@@ -2317,26 +2604,14 @@ class AIChatDock(QDockWidget):
         prompt_parts.append(message)
         api_history.append({"role": "user", "content": "".join(prompt_parts)})
 
+        doc_key = self._current_doc_key
+        branch_id = self._active_branch_id
+        job_key = (doc_key, branch_id)
+
         user_msg = ChatMessage(role="user", content=display_msg, images=list(msg_images))
         self._messages.append(user_msg)
-        if self._current_doc_key:
-            self.history_manager.add_message(
-                user_msg, self._current_doc_key, branch_id=self._active_branch_id
-            )
-
-        # Prepare streaming assistant card
-        self._is_generating = True
-        self._gen_doc_key = self._current_doc_key
-        self._gen_branch_id = self._active_branch_id
-        self._stream_text = ""
-        self._stream_first_chunk_reported = False
-        self._stream_msg = ChatMessage(role="assistant", content="")
-        self._messages.append(self._stream_msg)
-        self._render_messages()
-
-        self.send_btn.setText("Cancel")
-        self.status_label.setText("Generating…")
-        self.busyStateChanged.emit(True, "AI Assistant: Generating response...")
+        if doc_key:
+            self.history_manager.add_message(user_msg, doc_key, branch_id=branch_id)
 
         prov = self.settings.provider
         active_model = self.settings.agy_model if prov in ("agy", "antigravity") else self.settings.model
@@ -2350,88 +2625,181 @@ class AIChatDock(QDockWidget):
             "model": active_model,
         }
 
-        self._cancel_event = threading.Event()
-        self._worker = AIStreamWorker(
+        cancel_event = threading.Event()
+        stream_msg = ChatMessage(role="assistant", content="")
+        worker = AIStreamWorker(
             client=self.llm_client,
             messages=api_history,
             stream_kwargs=stream_kwargs,
-            cancel_event=self._cancel_event,
+            cancel_event=cancel_event,
             parent=self,
         )
-        self._worker.chunkReceived.connect(self._on_stream_chunk)
-        self._worker.finishedText.connect(self._on_stream_finished)
-        self._worker.errorOccurred.connect(self._on_stream_error)
-        self._worker.finished.connect(self._cleanup_worker)
-        self._worker.start()
-
-    def _on_stream_chunk(self, chunk: str) -> None:
-        if not self._stream_first_chunk_reported:
-            self._stream_first_chunk_reported = True
-            self.busyStateChanged.emit(True, "AI Assistant: Streaming response...")
-        self._stream_text += chunk
-        if self._stream_msg is not None:
-            self._stream_msg.content = self._stream_text
-        if (
-            self._stream_card is not None
-            and self._current_doc_key == self._gen_doc_key
-            and self._active_branch_id == self._gen_branch_id
-        ):
-            self._stream_card.set_content(self._stream_text, streaming=True)
-            self._scroll_to_bottom()
-
-    def _finalize_stream(self, status_text: str) -> None:
-        self._is_generating = False
-        self._stream_first_chunk_reported = False
-        self.send_btn.setText("Send")
-        self.status_label.setText(status_text)
-        self.busyStateChanged.emit(False, f"AI Assistant: {status_text}")
-
-        msg = self._stream_msg
-        final_text = self._stream_text
-        self._stream_msg = None
-        self._stream_card = None
-
-        if msg is not None:
-            if final_text.strip():
-                msg.content = final_text
-                if self._gen_doc_key:
-                    self.history_manager.add_message(
-                        msg, self._gen_doc_key, branch_id=self._gen_branch_id
-                    )
-            elif msg in self._messages:
-                self._messages.remove(msg)
-
+        job = _BranchJob(
+            key=job_key,
+            doc_key=doc_key,
+            branch_id=branch_id,
+            worker=worker,
+            cancel_event=cancel_event,
+            stream_msg=stream_msg,
+            client=self.llm_client,
+        )
+        self._active_jobs[job_key] = job
+        self._messages.append(stream_msg)
         self._render_messages()
         self._refresh_branch_bar()
+        self._sync_generation_ui()
+
+        worker.chunkReceived.connect(lambda c, k=job_key, w=worker: self._on_job_chunk(k, w, c))
+        worker.reasoningReceived.connect(lambda r, k=job_key, w=worker: self._on_job_reasoning(k, w, r))
+        worker.finishedMeta.connect(lambda txt, meta, k=job_key, w=worker: self._on_job_finished(k, w, txt, meta))
+        worker.errorOccurred.connect(lambda err, k=job_key, w=worker: self._on_job_error(k, w, err))
+        worker.finished.connect(lambda w=worker: self._cleanup_worker_instance(w))
+        worker.start()
+
+    def _on_job_reasoning(self, job_key: Tuple[Optional[str], str], worker: AIStreamWorker, chunk: str) -> None:
+        job = self._active_jobs.get(job_key)
+        if job is None or job.worker is not worker or job.cancel_event.is_set():
+            return
+        job.reasoning_text += chunk
+        if not job.first_chunk_reported:
+            job.first_chunk_reported = True
+            if job_key == (self._current_doc_key, self._active_branch_id):
+                self._sync_generation_ui("Thinking…")
+            else:
+                self._sync_generation_ui()
+        if (
+            self._stream_card is not None
+            and job_key == (self._current_doc_key, self._active_branch_id)
+        ):
+            self._stream_card.set_content(job.stream_text, streaming=True, reasoning_text=job.reasoning_text)
+            self._scroll_to_bottom()
+
+    def _on_job_chunk(self, job_key: Tuple[Optional[str], str], worker: AIStreamWorker, chunk: str) -> None:
+        job = self._active_jobs.get(job_key)
+        if job is None or job.worker is not worker or job.cancel_event.is_set():
+            return
+        if not job.first_chunk_reported:
+            job.first_chunk_reported = True
+            self._sync_generation_ui()
+        job.stream_text += chunk
+        job.stream_msg.content = job.stream_text
+        if (
+            self._stream_card is not None
+            and job_key == (self._current_doc_key, self._active_branch_id)
+        ):
+            self._stream_card.set_content(job.stream_text, streaming=True, reasoning_text=job.reasoning_text)
+            self._scroll_to_bottom()
+
+    def _finalize_job(
+        self,
+        job_key: Tuple[Optional[str], str],
+        worker: Optional[AIStreamWorker],
+        status_text: str,
+        meta: Optional[Dict[str, Any]] = None,
+        error_msg: Optional[str] = None,
+    ) -> None:
+        job = self._active_jobs.get(job_key)
+        if job is None or (worker is not None and job.worker is not worker):
+            return
+        self._active_jobs.pop(job_key, None)
+
+        is_current_view = (job_key == (self._current_doc_key, self._active_branch_id))
+        if is_current_view:
+            self._stream_card = None
+
+        final_text = job.stream_text
+        notice_msg: Optional[ChatMessage] = None
+
+        if error_msg:
+            if is_current_view and job.stream_msg in self._messages and not final_text.strip():
+                self._messages.remove(job.stream_msg)
+            notice_msg = ChatMessage(role="system", content=f"Error: {error_msg}")
+        elif final_text.strip():
+            job.stream_msg.content = final_text
+            if job.doc_key:
+                self.history_manager.add_message(
+                    job.stream_msg, job.doc_key, branch_id=job.branch_id
+                )
+        else:
+            if is_current_view and job.stream_msg in self._messages:
+                self._messages.remove(job.stream_msg)
+            if status_text != "Stopped":
+                m = meta or {}
+                reason_chars = int(m.get("reasoning_chars") or len(job.reasoning_text or ""))
+                finish_reason = str(m.get("finish_reason") or "").strip()
+                if finish_reason == "length" and reason_chars > 0:
+                    notice = (
+                        "Model exhausted its max_tokens budget during reasoning before producing a final answer "
+                        "(finish_reason=length). Increase Max Tokens in AI Settings or retry."
+                    )
+                elif reason_chars > 0:
+                    notice = (
+                        f"Model completed reasoning ({reason_chars} chars) without returning final answer text "
+                        f"(finish_reason={finish_reason or 'unknown'}). Please retry."
+                    )
+                else:
+                    notice = "Model returned an empty response. Please retry or check provider/model settings."
+                notice_msg = ChatMessage(role="system", content=notice)
+
+        if notice_msg is not None:
+            if is_current_view:
+                self._messages.append(notice_msg)
+            elif job.doc_key:
+                self.history_manager.add_message(
+                    notice_msg, job.doc_key, branch_id=job.branch_id
+                )
+
+        if is_current_view:
+            self._render_messages()
+        self._refresh_branch_bar()
+
+        if is_current_view:
+            explicit = status_text if not self._active_jobs else None
+        elif not self._active_jobs and final_text.strip():
+            explicit = f"Background reply ready ({status_text})"
+        elif not self._active_jobs:
+            explicit = status_text
+        else:
+            explicit = None
+        self._sync_generation_ui(explicit_status=explicit)
         self._schedule_context_refresh(10)
 
-    def _on_stream_finished(self, full_text: str) -> None:
-        if full_text and not self._stream_text:
-            self._stream_text = full_text
-        self._finalize_stream("Ready")
+    def _on_job_finished(
+        self,
+        job_key: Tuple[Optional[str], str],
+        worker: AIStreamWorker,
+        full_text: str,
+        meta: Dict[str, Any],
+    ) -> None:
+        job = self._active_jobs.get(job_key)
+        if job is not None and job.worker is worker and full_text and not job.stream_text:
+            job.stream_text = full_text
+            job.stream_msg.content = full_text
+        self._finalize_job(job_key, worker, "Ready", meta=meta)
 
-    def _on_stream_error(self, err_msg: str) -> None:
-        self._finalize_stream("Error")
-        sys_msg = ChatMessage(role="system", content=f"Error: {err_msg}")
-        self._messages.append(sys_msg)
-        self._render_messages()
+    def _on_job_error(self, job_key: Tuple[Optional[str], str], worker: AIStreamWorker, err_msg: str) -> None:
+        self._finalize_job(job_key, worker, "Error", error_msg=err_msg)
 
-    def _stop_generation(self) -> None:
-        if not self._is_generating:
+    def _stop_generation(self, job_key: Optional[Tuple[Optional[str], str]] = None) -> None:
+        target_key = job_key or (self._current_doc_key, self._active_branch_id)
+        job = self._active_jobs.get(target_key)
+        if job is None:
             return
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-        if self._worker is not None:
-            self._worker.cancel()
-        if isinstance(self.llm_client, CliClient):
-            client = self.llm_client
+        job.cancel_event.set()
+        job.worker.cancel()
+        if isinstance(job.client, CliClient):
+            client = job.client
             threading.Thread(target=client.close_session, daemon=True).start()
-        self._finalize_stream("Stopped")
+        self._completed_workers.append(job.worker)
+        self._finalize_job(target_key, job.worker, "Stopped")
 
-    def _cleanup_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.deleteLater()
-            self._worker = None
+    def _cleanup_worker_instance(self, worker: AIStreamWorker) -> None:
+        if worker in self._completed_workers:
+            try:
+                self._completed_workers.remove(worker)
+            except ValueError:
+                pass
+        worker.deleteLater()
 
     def closeEvent(self, event) -> None:
         self.cleanup()

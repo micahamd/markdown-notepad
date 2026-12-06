@@ -48,7 +48,12 @@ from PySide6.QtWidgets import (
 )
 
 import comments_manager
-from core.ai_suggestions import compute_track_change_hunks, extract_ai_rewrite_text
+from core.ai_suggestions import (
+    compute_track_change_hunks,
+    extract_ai_comment_actions,
+    extract_ai_rewrite_text,
+    format_comments_for_ai,
+)
 from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
 from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
 from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
@@ -794,6 +799,7 @@ class NoteProcessorWindow(QMainWindow):
         # AI dock signals
         self.ai_dock.suggestTrackChangesRequested.connect(self._on_ai_suggest_track_changes)
         self.ai_dock.insertAtCursorRequested.connect(self._on_ai_insert_at_cursor)
+        self.ai_dock.applyCommentActionsRequested.connect(self._on_ai_apply_comment_actions)
         self.ai_dock.applySheetPatchRequested.connect(self._on_ai_apply_sheet_patch)
         self.ai_dock.busyStateChanged.connect(
             lambda active, msg: self.set_process_activity("ai", bool(active), str(msg or ""))
@@ -2184,12 +2190,19 @@ class NoteProcessorWindow(QMainWindow):
 
     # ------------------------------------------------------------------ AI Integration
 
-    def _provide_ai_context(self) -> Tuple[Optional[str], str, str, bool]:
+    def _provide_ai_context(self, include_comments: bool = True) -> Tuple[Optional[str], str, str, bool]:
         doc = self._current_word_tab()
         if doc is not None:
             doc_key = doc.file_path or doc.source_file_path or f"untitled:{id(doc)}"
             title = os.path.basename(doc.file_path) if doc.file_path else doc.tab_title
-            ctx = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+            comments = list(getattr(doc, "_comments", None) or [])
+            want_comments = bool(include_comments) and bool(comments)
+            ctx = doc.get_markdown_sync(include_deleted=False, include_comments=want_comments)
+            if want_comments:
+                ctx = comments_manager.update_document_comments_store(ctx, []).rstrip()
+                formatted_comments = format_comments_for_ai(comments)
+                if formatted_comments:
+                    ctx = f"{ctx}\n\n{formatted_comments}\n" if ctx else f"{formatted_comments}\n"
             return (doc_key, title, ctx, False)
 
         sheet = self._current_sheet_tab()
@@ -2286,6 +2299,101 @@ class NoteProcessorWindow(QMainWindow):
             )
             return
         doc.insert_text_at_cursor(ai_text or "")
+
+    def _on_ai_apply_comment_actions(self, ai_text: str) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(
+                self,
+                "Apply Comment Updates",
+                "Switch to a Word document tab to apply AI comment replies or updates.",
+            )
+            return
+
+        actions = extract_ai_comment_actions(ai_text or "")
+        if not actions:
+            self.statusBar().showMessage("No structured comment actions found in AI reply.", 3500)
+            return
+
+        by_id: Dict[str, dict] = {
+            str(c.get("id") or "").strip().lower(): c
+            for c in (doc._comments or [])
+            if isinstance(c, dict) and str(c.get("id") or "").strip()
+        }
+
+        applied = 0
+        last_cid: Optional[str] = None
+        ai_author = "AI Assistant"
+        ai_initials = comments_manager.make_initials(ai_author)
+
+        for act in actions:
+            kind = act.get("action")
+            if kind in ("reply", "resolve", "edit"):
+                cid = str(act.get("comment_id") or "").strip()
+                thread = by_id.get(cid.lower())
+                if thread is None:
+                    continue
+                if kind == "reply":
+                    replies = thread.setdefault("replies", [])
+                    replies.append(
+                        {
+                            "id": comments_manager.next_comment_id(replies, "r"),
+                            "author": ai_author,
+                            "initials": ai_initials,
+                            "date": comments_manager.now_iso_utc(),
+                            "text": str(act.get("text") or "").strip(),
+                        }
+                    )
+                    applied += 1
+                    last_cid = str(thread.get("id") or cid)
+                elif kind == "resolve":
+                    thread["resolved"] = bool(act.get("resolved", True))
+                    applied += 1
+                    last_cid = str(thread.get("id") or cid)
+                elif kind == "edit":
+                    thread["text"] = str(act.get("text") or "").strip()
+                    applied += 1
+                    last_cid = str(thread.get("id") or cid)
+            elif kind == "add":
+                new_cid = comments_manager.next_comment_id(doc._comments, "c")
+                quote = str(act.get("quote") or "").strip()
+                text = str(act.get("text") or "").strip()
+                if not text:
+                    continue
+                sel_text = (doc.get_selected_text_sync() or "").strip()
+                if sel_text and (not quote or quote.lower() == sel_text.lower()):
+                    res = doc.add_comment_on_selection(new_cid)
+                    if res.get("ok") and not quote:
+                        quote = str(res.get("quote") or sel_text)
+                thread = {
+                    "id": new_cid,
+                    "author": ai_author,
+                    "initials": ai_initials,
+                    "date": comments_manager.now_iso_utc(),
+                    "text": text,
+                    "quote": quote,
+                    "context": quote,
+                    "in_table": False,
+                    "resolved": False,
+                    "replies": [],
+                }
+                doc._comments.append(thread)
+                by_id[new_cid.lower()] = thread
+                applied += 1
+                last_cid = new_cid
+
+        if applied > 0:
+            doc.set_comments_meta(doc._comments)
+            doc.set_dirty(True)
+            self.comments_dock.update_comments(doc._comments)
+            self.comments_dock.show()
+            self.comments_dock.raise_()
+            self.comments_dock.tabs.setCurrentIndex(0)
+            if last_cid:
+                self.comments_dock.highlight_comment(last_cid)
+            self.statusBar().showMessage(f"Applied {applied} AI comment update(s)", 4000)
+        else:
+            self.statusBar().showMessage("No matching comment threads found for AI comment updates.", 3500)
 
     def _on_ai_apply_sheet_patch(self, ai_text: str) -> None:
         sheet = self._current_sheet_tab()
