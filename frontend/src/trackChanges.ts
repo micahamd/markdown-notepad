@@ -725,3 +725,25 @@ export function applySuggestionHunks(
   view.dispatch(tr);
   return true;
 }
+
+export function applyStructuredTrackChanges(
+  editor: Editor,
+  mergedDocJson: Record<string, unknown>
+): boolean {
+  if (!mergedDocJson || typeof mergedDocJson !== 'object' || mergedDocJson.type !== 'doc') {
+    return false;
+  }
+  const { state, view } = editor;
+  try {
+    const newDoc = PMNode.fromJSON(state.schema, mergedDocJson);
+    if (!newDoc || newDoc.type.name !== 'doc') {
+      return false;
+    }
+    const tr = state.tr.replaceWith(0, state.doc.content.size, newDoc.content);
+    view.dispatch(tr);
+    return true;
+  } catch (err) {
+    console.warn('[trackChanges] Failed to apply structured track changes:', err);
+    return false;
+  }
+}

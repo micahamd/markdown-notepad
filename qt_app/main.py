@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 
 import comments_manager
 from core.ai_suggestions import (
+    compute_ast_track_changes,
     compute_track_change_hunks,
     extract_ai_comment_actions,
     extract_ai_rewrite_text,
@@ -59,8 +60,11 @@ from core.ai_suggestions import (
 )
 from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
 from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
+from core.spellcheck import get_spell_checker
 from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
+from qt_app.command_palette import CommandEntry, CommandPaletteDialog
 from qt_app.comments_dock import CommentsReviewDock
+from qt_app.diff_preview_dialog import AIDiffPreviewDialog
 from qt_app.editor_view import EditorSchemeHandler, WordDocumentTab, register_app_scheme
 from qt_app.navigator_dock import NavigatorDock
 from qt_app.ribbon import WordRibbon
@@ -285,6 +289,18 @@ class _HeaderFooterDialog(QDialog):
         self.page_num_chk.setChecked(bool(page_setup.get("show_page_numbers", True)))
         form.addRow("", self.page_num_chk)
 
+        self.columns_combo = QComboBox(self)
+        self.columns_combo.addItems(["1", "2", "3"])
+        cur_cols = str(max(1, min(3, int(page_setup.get("columns") or 1))))
+        col_idx = self.columns_combo.findText(cur_cols)
+        if col_idx >= 0:
+            self.columns_combo.setCurrentIndex(col_idx)
+        form.addRow("Columns:", self.columns_combo)
+
+        self.different_first_page_chk = QCheckBox("Different first page header/footer", self)
+        self.different_first_page_chk.setChecked(bool(page_setup.get("different_first_page", False)))
+        form.addRow("", self.different_first_page_chk)
+
         lay.addLayout(form)
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -299,7 +315,120 @@ class _HeaderFooterDialog(QDialog):
             "header_text": self.header_edit.text().strip(),
             "footer_text": self.footer_edit.text().strip(),
             "show_page_numbers": bool(self.page_num_chk.isChecked()),
+            "columns": int(self.columns_combo.currentText() or 1),
+            "different_first_page": bool(self.different_first_page_chk.isChecked()),
         }
+
+
+class _PageSetupDialog(QDialog):
+    """Configure paper size, orientation, margins, columns, and headers/footers."""
+
+    def __init__(self, page_setup: Dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Page Setup")
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.page_size_combo = QComboBox(self)
+        self.page_size_combo.addItems(["Letter", "A4", "Legal", "Executive"])
+        sz = str(page_setup.get("page_size") or "Letter")
+        sz_idx = self.page_size_combo.findText(sz, Qt.MatchFlag.MatchFixedString)
+        if sz_idx >= 0:
+            self.page_size_combo.setCurrentIndex(sz_idx)
+        form.addRow("Paper Size:", self.page_size_combo)
+
+        self.orientation_combo = QComboBox(self)
+        self.orientation_combo.addItems(["Portrait", "Landscape"])
+        ori = "Landscape" if str(page_setup.get("orientation") or "").lower() == "landscape" else "Portrait"
+        ori_idx = self.orientation_combo.findText(ori, Qt.MatchFlag.MatchFixedString)
+        if ori_idx >= 0:
+            self.orientation_combo.setCurrentIndex(ori_idx)
+        form.addRow("Orientation:", self.orientation_combo)
+
+        self.margin_combo = QComboBox(self)
+        self.margin_combo.addItems(["Normal", "Narrow", "Wide"])
+        mgn = str(page_setup.get("margin") or "Normal")
+        mgn_idx = self.margin_combo.findText(mgn, Qt.MatchFlag.MatchFixedString)
+        if mgn_idx >= 0:
+            self.margin_combo.setCurrentIndex(mgn_idx)
+        form.addRow("Margins:", self.margin_combo)
+
+        self.columns_combo = QComboBox(self)
+        self.columns_combo.addItems(["1", "2", "3"])
+        cur_cols = str(max(1, min(3, int(page_setup.get("columns") or 1))))
+        col_idx = self.columns_combo.findText(cur_cols)
+        if col_idx >= 0:
+            self.columns_combo.setCurrentIndex(col_idx)
+        form.addRow("Columns:", self.columns_combo)
+
+        self.header_edit = QLineEdit(str(page_setup.get("header_text") or ""), self)
+        self.header_edit.setPlaceholderText("Optional page header text...")
+        form.addRow("Header Text:", self.header_edit)
+
+        self.footer_edit = QLineEdit(str(page_setup.get("footer_text") or ""), self)
+        self.footer_edit.setPlaceholderText("Optional page footer text...")
+        form.addRow("Footer Text:", self.footer_edit)
+
+        self.page_num_chk = QCheckBox("Show page numbers", self)
+        self.page_num_chk.setChecked(bool(page_setup.get("show_page_numbers", True)))
+        form.addRow("", self.page_num_chk)
+
+        self.different_first_page_chk = QCheckBox("Different first page", self)
+        self.different_first_page_chk.setChecked(bool(page_setup.get("different_first_page", False)))
+        form.addRow("", self.different_first_page_chk)
+
+        lay.addLayout(form)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def values(self) -> Dict[str, Any]:
+        return {
+            "page_size": self.page_size_combo.currentText(),
+            "orientation": self.orientation_combo.currentText().lower(),
+            "margin": self.margin_combo.currentText(),
+            "columns": int(self.columns_combo.currentText() or 1),
+            "different_first_page": bool(self.different_first_page_chk.isChecked()),
+            "header_text": self.header_edit.text().strip(),
+            "footer_text": self.footer_edit.text().strip(),
+            "show_page_numbers": bool(self.page_num_chk.isChecked()),
+        }
+
+
+class _CaptionDialog(QDialog):
+    """Prompt for figure/table/equation caption label and text."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Insert Caption")
+        self.setMinimumWidth(380)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.label_combo = QComboBox(self)
+        self.label_combo.addItems(["Figure", "Table", "Equation"])
+        form.addRow("Label:", self.label_combo)
+
+        self.text_edit = QLineEdit(self)
+        self.text_edit.setPlaceholderText("Enter caption description...")
+        form.addRow("Caption:", self.text_edit)
+
+        lay.addLayout(form)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def values(self) -> Tuple[str, str]:
+        return self.label_combo.currentText(), self.text_edit.text().strip()
 
 
 class NoteProcessorWindow(QMainWindow):
@@ -363,6 +492,10 @@ class NoteProcessorWindow(QMainWindow):
         init_view_mode = str(self.settings.get("view_mode") or "print")
         self.ribbon.syncViewMode(init_view_mode)
         self._sync_status_view_mode(init_view_mode)
+        if hasattr(self.ribbon, "syncRuler"):
+            self.ribbon.syncRuler(bool(self.settings.get("ruler_visible", False)))
+        if hasattr(self.ribbon, "syncSpellcheck"):
+            self.ribbon.syncSpellcheck(bool(self.settings.get("spellcheck_enabled", True)))
         self._apply_theme_to_window(immediate=True)
 
     # ------------------------------------------------------------------ UI Setup
@@ -494,6 +627,12 @@ class NoteProcessorWindow(QMainWindow):
         act_clear_fmt.triggered.connect(lambda: self._handle_command("clearFormatting", None))
         edit_menu.addAction(act_clear_fmt)
 
+        edit_menu.addSeparator()
+        act_cmd_palette = QAction("Command &Palette...", self)
+        act_cmd_palette.setShortcuts([QKeySequence("Ctrl+K"), QKeySequence("Ctrl+Shift+P")])
+        act_cmd_palette.triggered.connect(self._open_command_palette)
+        edit_menu.addAction(act_cmd_palette)
+
         # ---- Insert Menu ----
         insert_menu = mb.addMenu("&Insert")
         insert_menu.addAction("&Table...", lambda: self._handle_action("insert_table", None))
@@ -523,7 +662,6 @@ class NoteProcessorWindow(QMainWindow):
         )
         insert_menu.addSeparator()
         act_link = QAction("Hyper&link...", self)
-        act_link.setShortcut(QKeySequence("Ctrl+K"))
         act_link.triggered.connect(lambda: self._handle_action("insert_link", None))
         insert_menu.addAction(act_link)
         insert_menu.addAction(
@@ -534,7 +672,13 @@ class NoteProcessorWindow(QMainWindow):
             "&Display Equation ($$...$$)...",
             lambda: self._handle_action("insert_math", {"block": True}),
         )
+        insert_menu.addAction("&Caption...", lambda: self._handle_action("insert_caption", None))
+        insert_menu.addAction("Cross-&Reference...", lambda: self._handle_action("insert_cross_ref", None))
         insert_menu.addSeparator()
+        insert_menu.addAction(
+            "Page &Setup...",
+            lambda: self._handle_action("page_setup_dialog", None),
+        )
         insert_menu.addAction(
             "Header, &Footer && Page Numbers...",
             lambda: self._handle_action("header_footer_dialog", None),
@@ -557,6 +701,14 @@ class NoteProcessorWindow(QMainWindow):
             lambda checked: self._handle_action("toggle_track_changes", bool(checked))
         )
         review_menu.addAction(self.act_track_changes)
+
+        self.act_spellcheck = QAction("&Spellcheck", self)
+        self.act_spellcheck.setCheckable(True)
+        self.act_spellcheck.setChecked(bool(self.settings.get("spellcheck_enabled", True)))
+        self.act_spellcheck.triggered.connect(
+            lambda checked: self._handle_action("toggle_spellcheck", bool(checked))
+        )
+        review_menu.addAction(self.act_spellcheck)
 
         review_menu.addSeparator()
         review_menu.addAction("&Accept Change", lambda: self._handle_action("accept_change", None))
@@ -589,6 +741,14 @@ class NoteProcessorWindow(QMainWindow):
             )
         )
         view_menu.addAction(self.act_view_mode_print)
+
+        self.act_view_ruler = QAction("&Ruler", self)
+        self.act_view_ruler.setCheckable(True)
+        self.act_view_ruler.setChecked(bool(self.settings.get("ruler_visible", False)))
+        self.act_view_ruler.triggered.connect(
+            lambda checked: self._handle_action("toggle_ruler", bool(checked))
+        )
+        view_menu.addAction(self.act_view_ruler)
         view_menu.addSeparator()
 
         self.act_view_navigator = QAction("&Navigator Pane", self)
@@ -955,6 +1115,8 @@ class NoteProcessorWindow(QMainWindow):
             "page_size": str(self.settings.get("page_size") or "Letter"),
             "margin": str(self.settings.get("page_margin") or "Normal"),
             "orientation": str(self.settings.get("page_orientation") or "portrait"),
+            "columns": max(1, min(3, int(self.settings.get("columns", 1) or 1))),
+            "different_first_page": bool(self.settings.get("different_first_page", False)),
             "header_text": str(self.settings.get("header_text") or ""),
             "footer_text": str(self.settings.get("footer_text") or ""),
             "show_page_numbers": bool(self.settings.get("show_page_numbers", True)),
@@ -993,6 +1155,10 @@ class NoteProcessorWindow(QMainWindow):
         tab.set_zoom(int(self.settings.get("zoom_pct", 100)))
         tab.set_author(str(self.settings.get("comment_author") or "User"))
         tab.set_view_mode(str(self.settings.get("view_mode") or "print"))
+        if hasattr(tab, "set_ruler_visible"):
+            tab.set_ruler_visible(bool(self.settings.get("ruler_visible", False)))
+        if hasattr(tab, "set_spellcheck_enabled"):
+            tab.set_spellcheck_enabled(bool(self.settings.get("spellcheck_enabled", True)))
 
         tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
         tab.selectionStateChanged.connect(lambda st, t=tab: self._on_word_selection_state(t, st))
@@ -1512,6 +1678,15 @@ class NoteProcessorWindow(QMainWindow):
             self.ribbon.syncViewMode(view_mode)
             self._sync_status_view_mode(view_mode)
             self.ribbon.syncPageSetup(tab._page_setup)
+            cols = max(1, min(3, int((tab._page_setup or {}).get("columns") or 1)))
+            if hasattr(self.ribbon, "syncColumns"):
+                self.ribbon.syncColumns(cols)
+            ruler_vis = bool(self.settings.get("ruler_visible", False))
+            if hasattr(self.ribbon, "syncRuler"):
+                self.ribbon.syncRuler(ruler_vis)
+            spell_on = bool(self.settings.get("spellcheck_enabled", True))
+            if hasattr(self.ribbon, "syncSpellcheck"):
+                self.ribbon.syncSpellcheck(spell_on)
             self.settings["zoom_pct"] = int(tab._zoom_pct)
             self.ribbon.syncZoom(tab._zoom_pct)
             self._sync_status_zoom_widgets(tab._zoom_pct)
@@ -1777,6 +1952,41 @@ class NoteProcessorWindow(QMainWindow):
             dlg.exec()
             return
 
+        if action == "open_command_palette":
+            self._open_command_palette()
+            return
+        if action == "toggle_ruler":
+            vis = bool(payload) if payload is not None else (not bool(self.settings.get("ruler_visible", False)))
+            self.settings["ruler_visible"] = vis
+            self._persist_settings()
+            for wtab in self._iter_word_tabs():
+                if hasattr(wtab, "set_ruler_visible"):
+                    wtab.set_ruler_visible(vis)
+            if hasattr(self.ribbon, "syncRuler"):
+                self.ribbon.syncRuler(vis)
+            if hasattr(self, "act_view_ruler"):
+                self.act_view_ruler.blockSignals(True)
+                self.act_view_ruler.setChecked(vis)
+                self.act_view_ruler.blockSignals(False)
+            return
+        if action == "toggle_spellcheck":
+            enabled = (
+                bool(payload)
+                if payload is not None
+                else (not bool(self.settings.get("spellcheck_enabled", True)))
+            )
+            self.settings["spellcheck_enabled"] = enabled
+            self._persist_settings()
+            for wtab in self._iter_word_tabs():
+                if hasattr(wtab, "set_spellcheck_enabled"):
+                    wtab.set_spellcheck_enabled(enabled)
+            if hasattr(self.ribbon, "syncSpellcheck"):
+                self.ribbon.syncSpellcheck(enabled)
+            if hasattr(self, "act_spellcheck"):
+                self.act_spellcheck.blockSignals(True)
+                self.act_spellcheck.setChecked(enabled)
+                self.act_spellcheck.blockSignals(False)
+            return
         if action == "find_replace":
             sheet = self._current_sheet_tab()
             if sheet is not None:
@@ -1886,6 +2096,22 @@ class NoteProcessorWindow(QMainWindow):
             self._persist_settings()
             doc.set_page_setup({"orientation": val})
             self.navigator_dock.update_page_setup(doc._page_setup)
+        elif action == "columns_changed":
+            try:
+                cols = max(1, min(3, int(payload or 1)))
+            except (TypeError, ValueError):
+                cols = 1
+            self.settings["columns"] = cols
+            self._persist_settings()
+            if hasattr(doc, "set_columns"):
+                doc.set_columns(cols)
+            else:
+                doc.set_page_setup({"columns": cols})
+            if hasattr(self.ribbon, "syncColumns"):
+                self.ribbon.syncColumns(cols)
+            self.navigator_dock.update_page_setup(doc._page_setup)
+        elif action == "page_setup_dialog":
+            self._open_page_setup_dialog(doc)
         elif action == "header_footer_dialog":
             dlg = _HeaderFooterDialog(doc._page_setup, self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -1893,10 +2119,249 @@ class NoteProcessorWindow(QMainWindow):
                 self.settings.update(vals)
                 self._persist_settings()
                 doc.set_page_setup(vals)
+                cols = max(1, min(3, int(vals.get("columns") or 1)))
+                if hasattr(self.ribbon, "syncColumns"):
+                    self.ribbon.syncColumns(cols)
+                self.navigator_dock.update_page_setup(doc._page_setup)
+        elif action == "insert_caption":
+            self._insert_caption_dialog(doc)
+        elif action == "insert_cross_ref":
+            self._insert_cross_ref_dialog(doc)
         elif action == "find_replace":
             doc.show_find_bar()
         elif action == "ai_suggest_rewrite":
             self._trigger_ai_rewrite_prompt(doc)
+
+    def _open_page_setup_dialog(self, doc: Optional[WordDocumentTab] = None) -> None:
+        target = doc if doc is not None else self._current_word_tab()
+        if target is None:
+            return
+        dlg = _PageSetupDialog(target._page_setup, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        vals = dlg.values()
+        cols = max(1, min(3, int(vals.get("columns") or 1)))
+        self.settings["page_size"] = vals["page_size"]
+        self.settings["page_orientation"] = vals["orientation"]
+        self.settings["page_margin"] = vals["margin"]
+        self.settings["columns"] = cols
+        self.settings["different_first_page"] = bool(vals.get("different_first_page", False))
+        self.settings["header_text"] = vals["header_text"]
+        self.settings["footer_text"] = vals["footer_text"]
+        self.settings["show_page_numbers"] = vals["show_page_numbers"]
+        self._persist_settings()
+        target.set_page_setup(vals)
+        self.ribbon.syncPageSetup(target._page_setup)
+        if hasattr(self.ribbon, "syncColumns"):
+            self.ribbon.syncColumns(cols)
+        self.navigator_dock.update_page_setup(target._page_setup)
+
+    def _insert_caption_dialog(self, doc: WordDocumentTab) -> None:
+        dlg = _CaptionDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        label, text = dlg.values()
+        if hasattr(doc, "insert_caption"):
+            doc.insert_caption(label, text)
+
+    def _insert_cross_ref_dialog(self, doc: WordDocumentTab) -> None:
+        caps = doc.list_captions_sync() if hasattr(doc, "list_captions_sync") else []
+        if not caps:
+            QMessageBox.information(
+                self,
+                "Insert Cross-Reference",
+                "No captions were found in this document.\nInsert a Caption first (Insert -> Caption...).",
+            )
+            return
+        labels = [
+            f"{c.get('label', 'Figure')} {c.get('number', idx + 1)}: {c.get('text', '')}".rstrip(": ")
+            for idx, c in enumerate(caps)
+            if isinstance(c, dict)
+        ]
+        dict_caps = [c for c in caps if isinstance(c, dict)]
+        if not dict_caps:
+            return
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Insert Cross-Reference",
+            "Select caption to reference:",
+            labels,
+            0,
+            False,
+        )
+        if not ok or choice not in labels:
+            return
+        selected = dict_caps[labels.index(choice)]
+        target_id = str(selected.get("captionId") or selected.get("id") or "").strip()
+        if target_id and hasattr(doc, "insert_cross_ref"):
+            doc.insert_cross_ref(target_id)
+
+    def _open_command_palette(self) -> None:
+        doc = self._current_word_tab()
+        selected_text = doc.get_selected_text_sync() if doc is not None else ""
+
+        def _trigger_clip(web_action: QWebEnginePage.WebAction) -> None:
+            cur_doc = self._current_word_tab()
+            if cur_doc is not None:
+                cur_doc.trigger_web_action(web_action)
+
+        def _send_selection_to_ai() -> None:
+            if selected_text.strip():
+                self._context_transfer_to_chat(selected_text)
+            else:
+                self.ai_dock.show()
+                self.ai_dock.raise_()
+
+        def _switch_harness(name: str) -> None:
+            if hasattr(self.ai_dock, "harness_combo"):
+                idx = self.ai_dock.harness_combo.findText(name)
+                if idx >= 0:
+                    self.ai_dock.harness_combo.setCurrentIndex(idx)
+            self.ai_dock.show()
+            self.ai_dock.raise_()
+            self.statusBar().showMessage(f"Assistant Harness: {name}", 3000)
+
+        entries: List[CommandEntry] = [
+            # File
+            CommandEntry("file.new_doc", "New Word Document", "File", "Ctrl+N", lambda: self.new_document_tab(), "create blank document"),
+            CommandEntry("file.new_sheet", "New Spreadsheet", "File", "Ctrl+Shift+N", lambda: self.new_spreadsheet_tab(), "create blank sheet excel"),
+            CommandEntry("file.open", "Open File...", "File", "Ctrl+O", lambda: self.open_file(), "open docx markdown csv"),
+            CommandEntry("file.save", "Save", "File", "Ctrl+S", self.save_file, "save document"),
+            CommandEntry("file.save_docx", "Save As Word (.docx)...", "File", "Ctrl+Shift+S", lambda: self.save_file_as(".docx"), "export word"),
+            CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
+            CommandEntry("file.export_pdf", "Export PDF...", "File", "", self.export_pdf, "print pdf"),
+            # Edit
+            CommandEntry("edit.undo", "Undo", "Edit", "Ctrl+Z", lambda: self._handle_command("undo", None), "revert"),
+            CommandEntry("edit.redo", "Redo", "Edit", "Ctrl+Y", lambda: self._handle_command("redo", None), "repeat"),
+            CommandEntry("edit.find", "Find & Replace...", "Edit", "Ctrl+F", lambda: self._handle_action("find_replace", None), "search"),
+            CommandEntry("edit.copy", "Copy", "Edit", "Ctrl+C", lambda: _trigger_clip(QWebEnginePage.WebAction.Copy), "clipboard"),
+            CommandEntry("edit.paste", "Paste", "Edit", "Ctrl+V", lambda: _trigger_clip(QWebEnginePage.WebAction.Paste), "clipboard"),
+            CommandEntry("edit.select_all", "Select All", "Edit", "Ctrl+A", lambda: _trigger_clip(QWebEnginePage.WebAction.SelectAll), "selection"),
+            # Format
+            CommandEntry("format.bold", "Bold", "Format", "Ctrl+B", lambda: self._handle_command("toggleBold", None), "strong font"),
+            CommandEntry("format.italic", "Italic", "Format", "Ctrl+I", lambda: self._handle_command("toggleItalic", None), "emphasis font"),
+            CommandEntry("format.underline", "Underline", "Format", "Ctrl+U", lambda: self._handle_command("toggleUnderline", None), "font"),
+            CommandEntry("format.strike", "Strikethrough", "Format", "", lambda: self._handle_command("toggleStrike", None), "strikeout"),
+            CommandEntry("format.h1", "Heading 1", "Format", "", lambda: self._handle_command("setHeading", {"level": 1}), "title h1"),
+            CommandEntry("format.h2", "Heading 2", "Format", "", lambda: self._handle_command("setHeading", {"level": 2}), "subtitle h2"),
+            CommandEntry("format.h3", "Heading 3", "Format", "", lambda: self._handle_command("setHeading", {"level": 3}), "section h3"),
+            CommandEntry("format.align_left", "Align Left", "Format", "", lambda: self._handle_command("setTextAlign", {"align": "left"}), "paragraph"),
+            CommandEntry("format.align_center", "Align Center", "Format", "", lambda: self._handle_command("setTextAlign", {"align": "center"}), "paragraph"),
+            CommandEntry("format.align_right", "Align Right", "Format", "", lambda: self._handle_command("setTextAlign", {"align": "right"}), "paragraph"),
+            CommandEntry("format.align_justify", "Align Justify", "Format", "", lambda: self._handle_command("setTextAlign", {"align": "justify"}), "paragraph"),
+            CommandEntry("format.bullet_list", "Bullet List", "Format", "", lambda: self._handle_command("toggleBulletList", None), "unordered list"),
+            CommandEntry("format.ordered_list", "Numbered List", "Format", "", lambda: self._handle_command("toggleOrderedList", None), "ordered list"),
+            CommandEntry("format.task_list", "Checklist", "Format", "", lambda: self._handle_command("toggleTaskList", None), "todo task list"),
+        ]
+
+        for label, style_key in _TABLE_STYLE_PRESETS:
+            entries.append(
+                CommandEntry(
+                    f"format.table_style.{style_key}",
+                    f"Table Style: {label}",
+                    "Format",
+                    "",
+                    lambda sk=style_key: self._handle_command("setTableStyle", {"tableStyle": sk}),
+                    "table preset",
+                )
+            )
+
+        entries.extend(
+            [
+                # Insert
+                CommandEntry("insert.table", "Insert Table...", "Insert", "", lambda: self._handle_action("insert_table", None), "grid"),
+                CommandEntry("insert.image", "Insert Picture...", "Insert", "", lambda: self._handle_action("insert_image", None), "image photo"),
+                CommandEntry("insert.math_inline", "Insert Inline Equation ($...$)...", "Insert", "", lambda: self._handle_action("insert_math", {"block": False}), "latex math"),
+                CommandEntry("insert.math_block", "Insert Display Equation ($$...$$)...", "Insert", "", lambda: self._handle_action("insert_math", {"block": True}), "latex math"),
+                CommandEntry("insert.page_break", "Insert Page Break", "Insert", "", lambda: self._handle_action("insert_page_break", None), "new page"),
+                CommandEntry("insert.sec_portrait", "Insert Section Break (Portrait)", "Insert", "", lambda: self._handle_action("insert_section_break", "portrait"), "section"),
+                CommandEntry("insert.sec_landscape", "Insert Section Break (Landscape)", "Insert", "", lambda: self._handle_action("insert_section_break", "landscape"), "section"),
+                CommandEntry("insert.caption", "Insert Caption...", "Insert", "", lambda: self._handle_action("insert_caption", None), "figure table equation"),
+                CommandEntry("insert.cross_ref", "Insert Cross-Reference...", "Insert", "", lambda: self._handle_action("insert_cross_ref", None), "caption reference link"),
+                # Layout
+                CommandEntry("layout.cols_1", "Columns: 1 Column", "Layout", "", lambda: self._handle_action("columns_changed", 1), "single column"),
+                CommandEntry("layout.cols_2", "Columns: 2 Columns", "Layout", "", lambda: self._handle_action("columns_changed", 2), "two columns"),
+                CommandEntry("layout.cols_3", "Columns: 3 Columns", "Layout", "", lambda: self._handle_action("columns_changed", 3), "three columns"),
+                CommandEntry("layout.portrait", "Orientation: Portrait", "Layout", "", lambda: self._handle_action("page_orientation_changed", "portrait"), "vertical page"),
+                CommandEntry("layout.landscape", "Orientation: Landscape", "Layout", "", lambda: self._handle_action("page_orientation_changed", "landscape"), "horizontal page"),
+                CommandEntry("layout.margins_normal", "Margins: Normal", "Layout", "", lambda: self._handle_action("page_margin_changed", "Normal"), "page margin"),
+                CommandEntry("layout.margins_narrow", "Margins: Narrow", "Layout", "", lambda: self._handle_action("page_margin_changed", "Narrow"), "page margin"),
+                CommandEntry("layout.margins_wide", "Margins: Wide", "Layout", "", lambda: self._handle_action("page_margin_changed", "Wide"), "page margin"),
+                CommandEntry("layout.page_setup", "Page Setup...", "Layout", "", lambda: self._handle_action("page_setup_dialog", None), "columns margins headers footers"),
+                # Review
+                CommandEntry(
+                    "review.track_changes",
+                    "Toggle Track Changes",
+                    "Review",
+                    "",
+                    lambda: self._handle_action(
+                        "toggle_track_changes",
+                        not bool(doc._track_changes_enabled) if doc is not None else True,
+                    ),
+                    "redlines revisions",
+                ),
+                CommandEntry("review.accept_change", "Accept Change", "Review", "", lambda: self._handle_action("accept_change", None), "track changes"),
+                CommandEntry("review.reject_change", "Reject Change", "Review", "", lambda: self._handle_action("reject_change", None), "track changes"),
+                CommandEntry("review.add_comment", "Add Comment...", "Review", "", lambda: self._handle_action("add_comment", None), "annotation note"),
+                CommandEntry("review.spellcheck", "Toggle Spellcheck", "Review", "", lambda: self._handle_action("toggle_spellcheck", None), "spelling dictionary"),
+                # View
+                CommandEntry("view.print_layout", "Print Layout (Paginated)", "View", "", lambda: self._handle_action("view_mode_changed", "print"), "pages view mode"),
+                CommandEntry("view.continuous", "Continuous View", "View", "", lambda: self._handle_action("view_mode_changed", "continuous"), "scroll view mode"),
+                CommandEntry("view.ruler", "Toggle Ruler", "View", "", lambda: self._handle_action("toggle_ruler", None), "margins tab stops"),
+                CommandEntry("view.theme", "Toggle Dark / Light Mode", "View", "", lambda: self._handle_action("toggle_theme", None), "appearance color"),
+                CommandEntry("view.navigator", "Toggle Navigator Pane", "View", "", lambda: self._handle_action("toggle_navigator_dock", None), "outline headings"),
+                CommandEntry("view.comments_dock", "Toggle Comments & Track Changes Pane", "View", "", lambda: self._handle_action("toggle_comments_dock", None), "review dock"),
+                CommandEntry("view.ai_dock", "Toggle AI Assistant Pane", "View", "", lambda: self._handle_action("toggle_ai_dock", None), "chat assistant dock"),
+                # Dictation
+                CommandEntry("dictation.read_doc", "Read Document Aloud", "Dictation", "", lambda: self._handle_action("tts_read_doc", None), "tts speak voice"),
+                CommandEntry("dictation.read_sel", "Read Selection Aloud", "Dictation", "", lambda: self._handle_action("tts_read_selection", None), "tts speak voice"),
+                CommandEntry("dictation.stop", "Stop Dictation", "Dictation", "", lambda: self._handle_action("tts_stop", None), "tts mute cancel"),
+                # AI
+                CommandEntry("ai.send_selection", "Send Selection to AI", "AI", "", _send_selection_to_ai, "quote chat prompt"),
+                CommandEntry("ai.suggest_rewrite", "Suggest Rewrite (Track Changes)", "AI", "", lambda: self._handle_action("ai_suggest_rewrite", None), "ai edit redline"),
+            ]
+        )
+
+        enabled_actions = list(self.ai_dock.settings.get_enabled_context_actions() or [])
+        for idx, action_item in enumerate(enabled_actions):
+            if not isinstance(action_item, dict):
+                continue
+            name = str(action_item.get("name") or "AI Action").strip() or "AI Action"
+            prompt = str(action_item.get("prompt") or "")
+            if not prompt.strip() and "transfer" in name.lower():
+                cb = lambda t=selected_text: self._context_transfer_to_chat(t)
+            else:
+                cb = lambda a=dict(action_item), t=selected_text: self._context_run_ai_action(a, t)
+            entries.append(
+                CommandEntry(
+                    f"ai.custom.{idx}",
+                    f"AI Action: {name}",
+                    "AI",
+                    "",
+                    cb,
+                    "custom context action",
+                )
+            )
+
+        for idx, hname in enumerate(self.ai_dock.settings.get_harness_names() or []):
+            entries.append(
+                CommandEntry(
+                    f"ai.harness.{idx}",
+                    f"Switch Assistant Harness: {hname}",
+                    "AI",
+                    "",
+                    lambda hn=hname: _switch_harness(hn),
+                    "persona preset instruction harness",
+                )
+            )
+
+        dlg = CommandPaletteDialog(
+            entries,
+            dark=is_dark_theme(self.settings),
+            accent=self._active_accent(),
+            parent=self,
+        )
+        dlg.exec()
 
     # ------------------------------------------------------------------ Comments & Track Changes Helpers
 
@@ -2127,7 +2592,39 @@ class NoteProcessorWindow(QMainWindow):
         table_style = str(snap.get("tableStyle") or "modern")
         active_tc_id = str(snap.get("activeChangeId") or "").strip()
 
+        misspelled = str(snap.get("misspelledWord") or "").strip()
+        sugs = [str(s) for s in (snap.get("spellSuggestions") or []) if str(s).strip()]
+        s_from = snap.get("spellFrom")
+        s_to = snap.get("spellTo")
+
         menu = QMenu(self)
+
+        # Spelling section (prepended when right-clicking a misspelled word)
+        if misspelled and s_from is not None and s_to is not None:
+            def _replace_word(replacement: str) -> None:
+                if hasattr(doc, "replace_range_text"):
+                    doc.replace_range_text(int(s_from), int(s_to), replacement)
+
+            def _add_to_dict(word: str = misspelled) -> None:
+                get_spell_checker().add_to_dictionary(word)
+                if hasattr(doc, "recheck_spelling"):
+                    doc.recheck_spelling()
+
+            if sugs:
+                for sug in sugs:
+                    menu.addAction(
+                        sug,
+                        lambda _chk=False, r=sug: _replace_word(r),
+                    )
+            else:
+                no_sug_act = menu.addAction("(No spelling suggestions)")
+                no_sug_act.setEnabled(False)
+
+            menu.addAction(
+                f"Add '{misspelled}' to Dictionary",
+                lambda _chk=False, w=misspelled: _add_to_dict(w),
+            )
+            menu.addSeparator()
 
         # Clipboard actions
         act_cut = menu.addAction(
@@ -2393,30 +2890,35 @@ class NoteProcessorWindow(QMainWindow):
             return
 
         selected = doc.get_selected_text_sync()
-        if selected and selected.strip():
+        if selected and selected.strip() and "\n" not in selected and len(selected) < 1200:
             hunks = compute_track_change_hunks(selected, revised, author="AI Assistant")
             ok = doc.apply_ai_suggestion(hunks, replace_selection=True)
+            summary_msg = "Applied AI rewrite as Track Changes"
         else:
-            current_md = doc.get_markdown_sync(include_deleted=False, include_comments=False)
-            if current_md.strip() and not self._headless:
-                ans = QMessageBox.question(
-                    self,
-                    "Apply AI Suggestion to Whole Document",
-                    "No text is currently selected.\n"
-                    "Compare AI suggestion against the entire document as Track Changes?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes,
+            diff_result = compute_ast_track_changes(
+                doc.get_payload_sync(),
+                revised,
+                author="AI Assistant",
+            )
+            if not self._headless:
+                dlg = AIDiffPreviewDialog(
+                    diff_result,
+                    dark=is_dark_theme(self.settings),
+                    parent=self,
                 )
-                if ans != QMessageBox.StandardButton.Yes:
+                if dlg.exec() != QDialog.DialogCode.Accepted:
                     return
-            hunks = compute_track_change_hunks(current_md, revised, author="AI Assistant")
-            ok = doc.apply_ai_suggestion(hunks, replace_selection=False)
+            ok = doc.apply_structured_track_changes(diff_result["merged_doc"])
+            summary_msg = (
+                f"Applied AI Track Changes "
+                f"(+{diff_result['insertions_count']}/-{diff_result['deletions_count']})"
+            )
 
         if ok:
             self.comments_dock.show()
             self.comments_dock.raise_()
             self.comments_dock.tabs.setCurrentIndex(1)
-            self.statusBar().showMessage("Applied AI rewrite as Track Changes", 4000)
+            self.statusBar().showMessage(summary_msg, 4000)
 
     def _on_ai_insert_at_cursor(self, ai_text: str) -> None:
         doc = self._current_word_tab()
@@ -2945,7 +3447,7 @@ class NoteProcessorWindow(QMainWindow):
             "Ctrl+Shift+S: Save As\n"
             "Ctrl+W: Close Tab\n"
             "Ctrl+F: Find & Replace\n"
-            "Ctrl+K: Insert Hyperlink\n"
+            "Ctrl+K / Ctrl+Shift+P: Command Palette\n"
             "Ctrl+B / I / U: Bold / Italic / Underline\n"
             "Ctrl+Z / Y: Undo / Redo",
         )

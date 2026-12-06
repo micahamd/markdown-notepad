@@ -13,6 +13,10 @@ export interface PageSetupLike {
   header_text: string;
   footer_text: string;
   show_page_numbers: boolean;
+  columns?: number;
+  different_first_page?: boolean;
+  margin_left_in?: number | null;
+  margin_right_in?: number | null;
 }
 
 export interface PaginationInfo {
@@ -204,11 +208,18 @@ function measureAndUpdate(view: EditorView): void {
   const footerText = String(setup.footer_text ?? '');
   const showPageNumbers = setup.show_page_numbers !== false;
 
+  const baseColumns: 1 | 2 | 3 = setup.columns === 2 || setup.columns === 3 ? setup.columns : 1;
+  const diffFirstPage = Boolean(setup.different_first_page);
+  const marginLeftKey = setup.margin_left_in ?? '';
+  const marginRightKey = setup.margin_right_in ?? '';
+
   let activeOrientation: 'portrait' | 'landscape' = baseOrientation;
+  let activeColumns: 1 | 2 | 3 = baseColumns;
   let bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin);
 
   const breaks: AutoBreakSpec[] = [];
   const pageRanges: PageRange[] = [];
+  const secSlices: Array<{ from: number; to: number; cols: 1 | 2 | 3; orient: 'portrait' | 'landscape' }> = [];
 
   let pageNum = 1;
   let acc = 0;
@@ -220,12 +231,20 @@ function measureAndUpdate(view: EditorView): void {
 
     if (typeName === 'pageBreak' || typeName === 'sectionBreak') {
       const domNode = view.nodeDOM(offset);
-      updateExplicitBreakDOM(domNode, headerText, footerText, pageNum, showPageNumbers);
+      const effectiveFooter = diffFirstPage && pageNum === 1 ? '' : footerText;
+      updateExplicitBreakDOM(domNode, headerText, effectiveFooter, pageNum, showPageNumbers);
 
       const nodeOri = node.attrs?.orientation;
       if (nodeOri === 'portrait' || nodeOri === 'landscape') {
         activeOrientation = nodeOri;
         bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin);
+      }
+
+      if (typeName === 'sectionBreak') {
+        const rawCols = Number(node.attrs?.columns);
+        if (rawCols === 1 || rawCols === 2 || rawCols === 3) {
+          activeColumns = rawCols;
+        }
       }
 
       const nextPos = offset + node.nodeSize;
@@ -234,6 +253,15 @@ function measureAndUpdate(view: EditorView): void {
       currentPageStart = nextPos;
       acc = 0;
       return;
+    }
+
+    if (activeColumns > 1 || activeOrientation !== baseOrientation || baseColumns > 1) {
+      secSlices.push({
+        from: offset,
+        to: offset + node.nodeSize,
+        cols: activeColumns,
+        orient: activeOrientation,
+      });
     }
 
     let blockH = 0;
@@ -254,7 +282,7 @@ function measureAndUpdate(view: EditorView): void {
           startingPage: pageNum + 1,
           fillerPx,
           headerText,
-          footerText,
+          footerText: diffFirstPage && pageNum === 1 ? '' : footerText,
           showPageNumbers,
         });
         pageRanges.push({ page: pageNum, from: currentPageStart, to: offset });
@@ -285,16 +313,22 @@ function measureAndUpdate(view: EditorView): void {
   const breaksSig = breaks
     .map((b) => `${b.pos}:${b.endingPage}:${Math.round(b.fillerPx)}`)
     .join(',');
+  const secSig = secSlices.map((s) => `${s.from}-${s.to}:${s.cols}:${s.orient}`).join(',');
   const signature = [
     currentViewMode,
     pageSize,
     baseOrientation,
+    String(baseColumns),
     margin,
+    String(marginLeftKey),
+    String(marginRightKey),
+    diffFirstPage ? '1' : '0',
     headerText,
     footerText,
     showPageNumbers ? '1' : '0',
     String(pageCount),
     breaksSig,
+    secSig,
   ].join('|');
 
   if (signature === lastSignature) {
@@ -302,14 +336,20 @@ function measureAndUpdate(view: EditorView): void {
   }
   lastSignature = signature;
 
-  const decos = breaks.map((b) =>
+  const widgetDecos = breaks.map((b) =>
     Decoration.widget(b.pos, () => createAutoBreakDOM(b), {
       side: -1,
       ignoreSelection: true,
       key: `auto-break-${b.endingPage}-${b.pos}-${Math.round(b.fillerPx)}-${showPageNumbers ? 1 : 0}`,
     })
   );
-  const decorations = DecorationSet.create(doc, decos);
+  const nodeDecos = secSlices.map((s) =>
+    Decoration.node(s.from, s.to, {
+      'data-sec-cols': String(s.cols),
+      'data-sec-orient': s.orient,
+    })
+  );
+  const decorations = DecorationSet.create(doc, [...widgetDecos, ...nodeDecos]);
 
   const tr = view.state.tr
     .setMeta(paginationPluginKey, {

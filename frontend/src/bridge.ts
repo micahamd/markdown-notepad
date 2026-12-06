@@ -10,6 +10,9 @@ export interface QtWebChannelBridge {
   notifyStats?: (payloadJson: string) => void;
   notifyTrackChanges?: (payloadJson: string) => void;
   notifyCommentClicked?: (commentId: string) => void;
+  notifySpellcheckRequest?: (wordsJson: string) => void;
+  notifyAddDictionaryWord?: (word: string) => void;
+  notifyRulerMarginsChanged?: (leftIn: number, rightIn: number) => void;
   [key: string]: ((...args: any[]) => void) | undefined;
 }
 
@@ -142,4 +145,19 @@ export const notifyTrackChanges = debounce((changes: Array<Record<string, unknow
 export function notifyCommentClicked(commentId: string): void {
   if (!commentId) return;
   invokeBridge('notifyCommentClicked', String(commentId));
+}
+
+export function notifySpellcheckRequest(wordsJson: string): void {
+  const payload = typeof wordsJson === 'string' ? wordsJson : JSON.stringify(wordsJson || []);
+  invokeBridge('notifySpellcheckRequest', payload);
+}
+
+export function notifyAddDictionaryWord(word: string): void {
+  const clean = String(word || '').trim();
+  if (!clean) return;
+  invokeBridge('notifyAddDictionaryWord', clean);
+}
+
+export function notifyRulerMarginsChanged(leftIn: number, rightIn: number): void {
+  invokeBridge('notifyRulerMarginsChanged', Number(leftIn), Number(rightIn));
 }

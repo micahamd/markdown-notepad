@@ -4,6 +4,8 @@ import copy
 import json
 import os
 import posixpath
+import shutil
+import tempfile
 from typing import Any, Callable, Dict, List, Optional
 
 import PySide6.QtWebChannel  # noqa: F401  # Registers :/qtwebchannel/qwebchannel.js resource
@@ -58,6 +60,8 @@ from PySide6.QtWidgets import (
 
 from core.docx_ast import DEFAULT_PAGE_SETUP, MARGIN_INCHES, PAGE_DIMENSIONS
 from core.markdown_ast import markdown_to_prosemirror, prosemirror_to_markdown
+from core.pdf_export import merge_section_pdfs, stamp_pdf_headers_footers
+from core.spellcheck import get_spell_checker
 
 _APP_SCHEME_REGISTERED = False
 
@@ -190,6 +194,9 @@ class EditorBridge(QObject):
     statsUpdated = Signal(dict)
     trackChangesUpdated = Signal(list)
     commentClicked = Signal(str)
+    spellcheckRequested = Signal(str)
+    addDictionaryWordRequested = Signal(str)
+    rulerMarginsChanged = Signal(float, float)
 
     @staticmethod
     def _parse_json(payload_json: str, expected_type: type) -> Any:
@@ -240,6 +247,25 @@ class EditorBridge(QObject):
         cid = str(comment_id or "").strip()
         if cid:
             self.commentClicked.emit(cid)
+
+    @Slot(str)
+    def notifySpellcheckRequest(self, words_json: str) -> None:
+        self.spellcheckRequested.emit(str(words_json or "[]"))
+
+    @Slot(str)
+    def notifyAddDictionaryWord(self, word: str) -> None:
+        cleaned = str(word or "").strip()
+        if cleaned:
+            self.addDictionaryWordRequested.emit(cleaned)
+
+    @Slot(float, float)
+    def notifyRulerMarginsChanged(self, left_in: float, right_in: float) -> None:
+        try:
+            left_val = float(left_in)
+            right_val = float(right_in)
+        except (TypeError, ValueError):
+            return
+        self.rulerMarginsChanged.emit(left_val, right_val)
 
 
 class _WordWebEngineView(QWebEngineView):
@@ -294,6 +320,7 @@ class WordDocumentTab(QWidget):
     statsUpdated = Signal(dict)
     trackChangesUpdated = Signal(list)
     commentClicked = Signal(str)
+    dictionaryUpdated = Signal()
     contextMenuRequested = Signal(QPoint)
     fileUrlsDropped = Signal(list)
 
@@ -328,6 +355,9 @@ class WordDocumentTab(QWidget):
         self._author: str = "User"
         self._track_changes_enabled: bool = False
         self._view_mode: str = "print"
+        self._ruler_visible: bool = False
+        self._spellcheck_enabled: bool = True
+        self._export_helper_tabs: List["WordDocumentTab"] = []
         self._last_context_snapshot: Dict[str, Any] = {
             "selectedText": "",
             "hasSelection": False,
@@ -477,6 +507,9 @@ class WordDocumentTab(QWidget):
         self.bridge.statsUpdated.connect(self._on_bridge_stats)
         self.bridge.trackChangesUpdated.connect(self._on_bridge_track_changes)
         self.bridge.commentClicked.connect(self.commentClicked)
+        self.bridge.spellcheckRequested.connect(self._on_bridge_spellcheck_requested)
+        self.bridge.addDictionaryWordRequested.connect(self._on_bridge_add_dictionary_word)
+        self.bridge.rulerMarginsChanged.connect(self._on_bridge_ruler_margins_changed)
         self.web_view.loadFinished.connect(self._apply_native_zoom)
 
         self.web_view.setUrl(QUrl("app://editor/index.html"))
@@ -494,6 +527,13 @@ class WordDocumentTab(QWidget):
         for loop in list(self._active_loops):
             if loop.isRunning():
                 loop.quit()
+        for helper in list(self._export_helper_tabs):
+            try:
+                helper._mark_closed()
+                helper.deleteLater()
+            except Exception:
+                pass
+        self._export_helper_tabs.clear()
 
     # ------------------------------------------------------------------
     # Bridge Signal Handlers
@@ -515,6 +555,8 @@ class WordDocumentTab(QWidget):
             self.set_track_changes(self._track_changes_enabled)
         if self._view_mode != "print":
             self.set_view_mode(self._view_mode)
+        self.set_ruler_visible(self._ruler_visible)
+        self.set_spellcheck_enabled(self._spellcheck_enabled)
 
         if self._pending_payload is not None:
             was_dirty = self.is_modified
@@ -564,6 +606,46 @@ class WordDocumentTab(QWidget):
     def _on_bridge_track_changes(self, changes: list) -> None:
         self._track_changes = copy.deepcopy(list(changes or []))
         self.trackChangesUpdated.emit(list(self._track_changes))
+
+    def _on_bridge_spellcheck_requested(self, words_json: str) -> None:
+        if self._is_closed or not self._spellcheck_enabled:
+            return
+        try:
+            words = json.loads(words_json) if words_json else []
+        except (TypeError, ValueError):
+            words = []
+        if not isinstance(words, list):
+            return
+        cleaned_words = [str(w) for w in words if isinstance(w, str) and w]
+        results = get_spell_checker().check_words(cleaned_words)
+        self._run_js(
+            "window.editorAPI && window.editorAPI.applySpellcheckResults("
+            f"{json.dumps(results)});"
+        )
+
+    def _on_bridge_add_dictionary_word(self, word: str) -> None:
+        if self._is_closed:
+            return
+        cleaned = str(word or "").strip()
+        if not cleaned:
+            return
+        get_spell_checker().add_to_dictionary(cleaned)
+        self.recheck_spelling()
+        self.dictionaryUpdated.emit()
+
+    def _on_bridge_ruler_margins_changed(self, left_in: float, right_in: float) -> None:
+        if self._is_closed:
+            return
+        try:
+            left_val = round(float(left_in), 2)
+            right_val = round(float(right_in), 2)
+        except (TypeError, ValueError):
+            return
+        self._page_setup["margin_left_in"] = left_val
+        self._page_setup["margin_right_in"] = right_val
+        if not self.is_modified:
+            self.is_modified = True
+            self.modifiedChanged.emit(True)
 
     # ------------------------------------------------------------------
     # JavaScript Evaluation Helpers
@@ -852,9 +934,17 @@ class WordDocumentTab(QWidget):
             f"window.editorAPI && window.editorAPI.insertPageBreak({json.dumps(orientation)});"
         )
 
-    def insert_section_break(self, orientation: str = "landscape") -> None:
+    def insert_section_break(
+        self, orientation: str = "landscape", columns: int = 1
+    ) -> None:
+        try:
+            cols = int(columns)
+        except (TypeError, ValueError):
+            cols = 1
+        cols = cols if cols in (1, 2, 3) else 1
         self._run_js(
-            f"window.editorAPI && window.editorAPI.insertSectionBreak({json.dumps(orientation)});"
+            "window.editorAPI && window.editorAPI.insertSectionBreak("
+            f"{json.dumps(orientation)}, {cols});"
         )
 
     def set_table_style(self, style_name: str) -> None:
@@ -1034,6 +1124,97 @@ class WordDocumentTab(QWidget):
         )
         return bool(res)
 
+    def apply_structured_track_changes(self, merged_doc: dict) -> bool:
+        if not self.is_ready:
+            return False
+        payload_str = json.dumps(dict(merged_doc or {}))
+        res = self._run_js_sync(
+            "window.editorAPI ? window.editorAPI.applyStructuredTrackChanges("
+            f"{json.dumps(payload_str)}) : false;"
+        )
+        return bool(res)
+
+    def set_ruler_visible(self, visible: bool) -> None:
+        self._ruler_visible = bool(visible)
+        if self.is_ready:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.setRulerVisible("
+                f"{json.dumps(self._ruler_visible)});"
+            )
+
+    def set_columns(self, cols: int) -> None:
+        try:
+            norm = int(cols)
+        except (TypeError, ValueError):
+            norm = 1
+        norm = norm if norm in (1, 2, 3) else 1
+        self._page_setup["columns"] = norm
+        if not self.is_ready:
+            if self._pending_payload is not None:
+                self._pending_payload.setdefault("page_setup", {})["columns"] = norm
+        else:
+            self._run_js(
+                f"window.editorAPI && window.editorAPI.setColumns({norm});"
+            )
+        if not self.is_modified:
+            self.is_modified = True
+            self.modifiedChanged.emit(True)
+
+    def set_spellcheck_enabled(self, enabled: bool) -> None:
+        self._spellcheck_enabled = bool(enabled)
+        if self.is_ready:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.setSpellcheckEnabled("
+                f"{json.dumps(self._spellcheck_enabled)});"
+            )
+
+    def recheck_spelling(self) -> None:
+        if self.is_ready and self._spellcheck_enabled:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.setSpellcheckEnabled(true);"
+            )
+
+    def replace_range_text(self, from_pos: int, to_pos: int, replacement: str) -> bool:
+        if not self.is_ready:
+            return False
+        res = self._run_js_sync(
+            "window.editorAPI ? window.editorAPI.replaceRangeText("
+            f"{int(from_pos)}, {int(to_pos)}, {json.dumps(str(replacement))}"
+            ") : false;"
+        )
+        return bool(res)
+
+    def insert_caption(self, label: str = "Figure", text: str = "") -> bool:
+        if not self.is_ready:
+            return False
+        lbl = str(label or "Figure")
+        res = self._run_js_sync(
+            "window.editorAPI ? window.editorAPI.insertCaption("
+            f"{json.dumps(lbl)}, {json.dumps(str(text or ''))}"
+            ") : false;"
+        )
+        return bool(res)
+
+    def insert_cross_ref(self, target_id: str) -> bool:
+        if not self.is_ready:
+            return False
+        tid = str(target_id or "").strip()
+        if not tid:
+            return False
+        res = self._run_js_sync(
+            "window.editorAPI ? window.editorAPI.insertCrossRef("
+            f"{json.dumps(tid)}) : false;"
+        )
+        return bool(res)
+
+    def list_captions_sync(self) -> list:
+        if not self.is_ready:
+            return []
+        res = self._run_js_json_sync(
+            "window.editorAPI ? window.editorAPI.listCaptions() : []"
+        )
+        return list(res) if isinstance(res, list) else []
+
     def accept_change(self, change_id: str) -> None:
         self._run_js(
             f"window.editorAPI && window.editorAPI.acceptChange({json.dumps(str(change_id))});"
@@ -1096,7 +1277,9 @@ class WordDocumentTab(QWidget):
             f"{json.dumps(str(change_id or ''))});"
         )
 
-    def _build_page_layout(self) -> QPageLayout:
+    def _build_page_layout(
+        self, orientation_override: Optional[str] = None
+    ) -> QPageLayout:
         setup = self._page_setup or DEFAULT_PAGE_SETUP
         size_key = str(setup.get("page_size") or "Letter").strip().lower()
         if size_key in _PAGE_SIZE_IDS:
@@ -1106,7 +1289,11 @@ class WordDocumentTab(QWidget):
             w_in, h_in = PAGE_DIMENSIONS[canon]
             page_size = QPageSize(QSizeF(w_in, h_in), QPageSize.Unit.Inch, canon)
 
-        ori_raw = str(setup.get("orientation") or "portrait").strip().lower()
+        ori_raw = (
+            str(orientation_override or setup.get("orientation") or "portrait")
+            .strip()
+            .lower()
+        )
         orientation = (
             QPageLayout.Orientation.Landscape
             if ori_raw == "landscape"
@@ -1116,9 +1303,194 @@ class WordDocumentTab(QWidget):
         margin_key = str(setup.get("margin") or "Normal").strip().lower()
         margin_canon = _MARGIN_CANON.get(margin_key, "Normal")
         m_in = float(MARGIN_INCHES.get(margin_canon, 1.0))
-        margins = QMarginsF(m_in, m_in, m_in, m_in)
+
+        def _opt_margin(key: str, fallback: float) -> float:
+            raw = setup.get(key)
+            if raw is None or raw == "":
+                return fallback
+            try:
+                val = float(raw)
+                return val if val > 0.0 else fallback
+            except (TypeError, ValueError):
+                return fallback
+
+        left_m = _opt_margin("margin_left_in", m_in)
+        right_m = _opt_margin("margin_right_in", m_in)
+        margins = QMarginsF(left_m, m_in, right_m, m_in)
 
         return QPageLayout(page_size, orientation, margins, QPageLayout.Unit.Inch)
+
+    def _export_single_pdf(
+        self,
+        output_path: str,
+        callback: Optional[Callable[[str, bool], None]] = None,
+    ) -> None:
+        layout = self._build_page_layout()
+        target_norm = os.path.normcase(os.path.abspath(output_path))
+
+        def _on_pdf_finished(finished_path: str, success: bool) -> None:
+            if os.path.normcase(os.path.abspath(finished_path)) != target_norm:
+                return
+            try:
+                self._page.pdfPrintingFinished.disconnect(_on_pdf_finished)
+            except (RuntimeError, TypeError):
+                pass
+            final_ok = bool(success)
+            if final_ok and not self._is_closed:
+                stamp_pdf_headers_footers(finished_path, self._page_setup)
+            if callback is not None:
+                callback(finished_path, final_ok)
+
+        self._page.pdfPrintingFinished.connect(_on_pdf_finished)
+        self._page.printToPdf(output_path, layout)
+
+    def _export_mixed_orientation_pdf(
+        self,
+        sections: list,
+        output_path: str,
+        callback: Optional[Callable[[str, bool], None]] = None,
+    ) -> None:
+        groups: List[Dict[str, Any]] = []
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            blocks = list(sec.get("blocks") or [])
+            if not blocks:
+                continue
+            ori = (
+                "landscape"
+                if str(sec.get("orientation") or "").strip().lower() == "landscape"
+                else "portrait"
+            )
+            cols_raw = sec.get("columns", 1)
+            cols = cols_raw if cols_raw in (1, 2, 3) else 1
+            if groups and groups[-1]["orientation"] == ori:
+                groups[-1]["blocks"].append(
+                    {
+                        "type": "sectionBreak",
+                        "attrs": {"orientation": ori, "columns": cols},
+                    }
+                )
+                groups[-1]["blocks"].extend(blocks)
+            else:
+                groups.append(
+                    {
+                        "orientation": ori,
+                        "columns": cols,
+                        "blocks": blocks,
+                    }
+                )
+
+        if len(groups) <= 1:
+            self._export_single_pdf(output_path, callback)
+            return
+
+        tmp_dir = tempfile.mkdtemp(prefix="np_pdf_sections_")
+        tmp_pdfs: List[str] = [
+            os.path.join(tmp_dir, f"section_{idx:03d}.pdf")
+            for idx in range(len(groups))
+        ]
+
+        temp_tab = WordDocumentTab(self.profile)
+        temp_tab._spellcheck_enabled = False
+        temp_tab.resize(1024, 900)
+        temp_tab.hide()
+        self._export_helper_tabs.append(temp_tab)
+
+        state: Dict[str, Any] = {"idx": 0, "finished": False}
+        timeout_timer = QTimer(self)
+        timeout_timer.setSingleShot(True)
+
+        def _finish(ok: bool) -> None:
+            if state["finished"]:
+                return
+            state["finished"] = True
+            try:
+                timeout_timer.stop()
+                timeout_timer.deleteLater()
+            except Exception:
+                pass
+            try:
+                temp_tab._page.pdfPrintingFinished.disconnect(_on_section_pdf_finished)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                temp_tab.ready.disconnect(_print_current_group)
+            except (RuntimeError, TypeError):
+                pass
+
+            final_ok = False
+            try:
+                if ok and not self._is_closed:
+                    final_ok = bool(
+                        merge_section_pdfs(tmp_pdfs, output_path, self._page_setup)
+                    )
+            finally:
+                if temp_tab in self._export_helper_tabs:
+                    self._export_helper_tabs.remove(temp_tab)
+                try:
+                    temp_tab._mark_closed()
+                    temp_tab.deleteLater()
+                except Exception:
+                    pass
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            if callback is not None and not self._is_closed:
+                callback(output_path, final_ok)
+
+        def _print_current_group() -> None:
+            if state["finished"] or self._is_closed:
+                _finish(False)
+                return
+            idx = int(state["idx"])
+            if idx >= len(groups):
+                _finish(True)
+                return
+            grp = groups[idx]
+            sec_setup = copy.deepcopy(self._page_setup)
+            sec_setup["orientation"] = grp["orientation"]
+            sec_setup["columns"] = grp["columns"]
+            sec_payload = {
+                "doc": {"type": "doc", "content": grp["blocks"]},
+                "comments": [],
+                "page_setup": sec_setup,
+            }
+            temp_tab.load_payload(sec_payload)
+
+            def _start_print() -> None:
+                if state["finished"] or self._is_closed or temp_tab._is_closed:
+                    _finish(False)
+                    return
+                layout = self._build_page_layout(
+                    orientation_override=grp["orientation"]
+                )
+                temp_tab._page.printToPdf(tmp_pdfs[idx], layout)
+
+            QTimer.singleShot(120, _start_print)
+
+        def _on_section_pdf_finished(finished_path: str, success: bool) -> None:
+            if state["finished"]:
+                return
+            idx = int(state["idx"])
+            if idx >= len(tmp_pdfs):
+                return
+            expected_norm = os.path.normcase(os.path.abspath(tmp_pdfs[idx]))
+            if os.path.normcase(os.path.abspath(finished_path)) != expected_norm:
+                return
+            if not success:
+                _finish(False)
+                return
+            state["idx"] = idx + 1
+            _print_current_group()
+
+        timeout_timer.timeout.connect(lambda: _finish(False))
+        timeout_timer.start(45000)
+
+        temp_tab._page.pdfPrintingFinished.connect(_on_section_pdf_finished)
+        if temp_tab.is_ready:
+            _print_current_group()
+        else:
+            temp_tab.ready.connect(_print_current_group)
 
     def export_pdf(
         self,
@@ -1130,18 +1502,34 @@ class WordDocumentTab(QWidget):
                 callback(output_path, False)
             return
 
-        layout = self._build_page_layout()
-        target_norm = os.path.normcase(os.path.abspath(output_path))
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
 
-        def _on_pdf_finished(finished_path: str, success: bool) -> None:
-            if os.path.normcase(os.path.abspath(finished_path)) != target_norm:
-                return
-            try:
-                self._page.pdfPrintingFinished.disconnect(_on_pdf_finished)
-            except (RuntimeError, TypeError):
-                pass
-            if callback is not None:
-                callback(finished_path, bool(success))
+        sections: list = []
+        if self.is_ready:
+            live_setup = self._run_js_json_sync(
+                "window.editorAPI ? window.editorAPI.getPayload().page_setup : null"
+            )
+            if isinstance(live_setup, dict):
+                self._page_setup = {
+                    **copy.deepcopy(DEFAULT_PAGE_SETUP),
+                    **self._page_setup,
+                    **live_setup,
+                }
+            raw_sections = self._run_js_json_sync(
+                "window.editorAPI ? window.editorAPI.getSectionSpecs() : []"
+            )
+            if isinstance(raw_sections, list):
+                sections = raw_sections
 
-        self._page.pdfPrintingFinished.connect(_on_pdf_finished)
-        self._page.printToPdf(output_path, layout)
+        distinct_orientations = {
+            str(s.get("orientation") or "portrait").strip().lower()
+            for s in sections
+            if isinstance(s, dict) and s.get("blocks")
+        }
+        if len(sections) > 1 and len(distinct_orientations) > 1:
+            self._export_mixed_orientation_pdf(sections, output_path, callback)
+            return
+
+        self._export_single_pdf(output_path, callback)

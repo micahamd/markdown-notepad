@@ -17,15 +17,22 @@ import StarterKit from '@tiptap/starter-kit';
 
 import {
   initQtBridge,
+  notifyAddDictionaryWord,
   notifyCommentClicked,
   notifyContentChanged,
   notifyOutline,
+  notifyRulerMarginsChanged,
   notifySelectionState,
+  notifySpellcheckRequest,
   notifyStats,
   notifyTrackChanges,
 } from './bridge';
 import {
+  Caption,
+  CaptionNumberingExtension,
   CommentMark,
+  CrossRef,
+  CustomParagraph,
   CustomTable,
   CustomTableCell,
   CustomTableHeader,
@@ -47,6 +54,13 @@ import {
   refreshPagination,
   setViewMode as setPaginationViewMode,
 } from './pagination';
+import { initRuler, setRulerVisible as setRulerDisplay, syncRuler } from './ruler';
+import {
+  SpellcheckExtension,
+  applySpellcheckResults as applySpellcheckResultsToView,
+  getSpellcheckAtPos,
+  setSpellcheckEnabled as setSpellcheckViewEnabled,
+} from './spellcheck';
 import './styles.css';
 import {
   DeletionMark,
@@ -55,6 +69,7 @@ import {
   TrackChangesExtension,
   acceptAllChanges,
   acceptChange,
+  applyStructuredTrackChanges as applyStructuredTrackChangesToEditor,
   applySuggestionHunks,
   listTrackChanges,
   rejectAllChanges,
@@ -72,6 +87,10 @@ interface PageSetup {
   header_text: string;
   footer_text: string;
   show_page_numbers: boolean;
+  columns?: number;
+  different_first_page?: boolean;
+  margin_left_in?: number | null;
+  margin_right_in?: number | null;
   [key: string]: unknown;
 }
 
@@ -82,6 +101,10 @@ const DEFAULT_PAGE_SETUP: PageSetup = {
   header_text: '',
   footer_text: '',
   show_page_numbers: true,
+  columns: 1,
+  different_first_page: false,
+  margin_left_in: null,
+  margin_right_in: null,
 };
 
 let currentPageSetup: PageSetup = { ...DEFAULT_PAGE_SETUP };
@@ -135,11 +158,23 @@ function sanitizeProseMirrorNode(node: any): any {
 
   if (copy.type === 'sectionBreak') {
     const ori = copy.attrs?.orientation === 'portrait' ? 'portrait' : 'landscape';
+    const rawCols = Number(copy.attrs?.columns);
+    const cols = rawCols === 2 || rawCols === 3 ? rawCols : 1;
     const breakType =
       typeof copy.attrs?.breakType === 'string' && copy.attrs.breakType.trim()
         ? copy.attrs.breakType.trim()
         : 'nextPage';
-    copy.attrs = { ...(copy.attrs || {}), orientation: ori, breakType };
+    copy.attrs = { ...(copy.attrs || {}), orientation: ori, columns: cols, breakType };
+    delete copy.content;
+    return copy;
+  }
+
+  if (copy.type === 'crossRef') {
+    copy.attrs = {
+      targetId: String(copy.attrs?.targetId || ''),
+      label: String(copy.attrs?.label || 'Figure'),
+      display: String(copy.attrs?.display || '[Ref]'),
+    };
     delete copy.content;
     return copy;
   }
@@ -186,10 +221,12 @@ const editor = new Editor({
   element: document.getElementById('editor') as HTMLElement,
   extensions: [
     StarterKit.configure({
+      paragraph: false,
       history: {
         depth: 200,
       },
     }),
+    CustomParagraph,
     Underline,
     TextAlign.configure({
       types: ['heading', 'paragraph'],
@@ -228,12 +265,24 @@ const editor = new Editor({
     ParagraphLayout,
     PageBreak,
     SectionBreak,
+    Caption,
+    CrossRef,
+    CaptionNumberingExtension,
     MathInline,
     MathBlock,
     CommentMark,
     InsertionMark,
     DeletionMark,
     TrackChangesExtension,
+    SpellcheckExtension.configure({
+      onRequestSpellcheck: (words) => {
+        notifySpellcheckRequest(JSON.stringify(words));
+      },
+      onAddDictionaryWord: (word) => {
+        notifyAddDictionaryWord(word);
+      },
+      onReplaceWord: (from, to, replacement) => replaceRangeText(from, to, replacement),
+    }),
     PaginationExtension.configure({
       getPageSetup: () => currentPageSetup,
       onPaginationChanged: () => {
@@ -256,13 +305,112 @@ const editor = new Editor({
       notifyContentChanged();
     }
     emitDocumentDerivedUpdates();
+    syncRulerFromEditor();
   },
   onSelectionUpdate: () => {
     updatePageCountEstimate();
     emitSelectionState();
     updateFloatingReviewBar();
+    syncRulerFromEditor();
   },
 });
+
+function syncRulerFromEditor(): void {
+  if (typeof editor === 'undefined' || !editor) return;
+  const paraAttrs = editor.isActive('heading')
+    ? editor.getAttributes('heading')
+    : editor.getAttributes('paragraph');
+  const leftIndent = Number(paraAttrs?.leftIndent) || 0;
+  const firstLineIndent = Number(paraAttrs?.firstLineIndent) || 0;
+  const tabStops = Array.isArray(paraAttrs?.tabStops) ? paraAttrs.tabStops : [];
+  syncRuler(currentPageSetup, leftIndent, firstLineIndent, tabStops);
+}
+
+function replaceRangeText(from: number, to: number, replacement: string): boolean {
+  const { state, view } = editor;
+  const docSize = state.doc.content.size;
+  const sFrom = Math.max(0, Math.min(Number(from) || 0, docSize));
+  const sTo = Math.max(sFrom, Math.min(Number(to) || 0, docSize));
+  const text = String(replacement ?? '');
+
+  if (editor.storage.trackChanges?.enabled) {
+    const insType = state.schema.marks.insertion;
+    const delType = state.schema.marks.deletion;
+    if (insType && delType) {
+      const author = String(editor.storage.trackChanges.author || 'User');
+      const date = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const cidBase = `sc-${Date.now().toString(36)}`;
+      const tr = state.tr;
+
+      let insertPos = sFrom;
+      if (sFrom < sTo) {
+        const ops: Array<{ from: number; to: number; kind: 'delete-node' | 'mark-del' }> = [];
+        state.doc.nodesBetween(sFrom, sTo, (node, pos) => {
+          if (!node.isText) return;
+          const a = Math.max(sFrom, pos);
+          const b = Math.min(sTo, pos + node.nodeSize);
+          if (a >= b) return;
+          if (node.marks.some((m) => m.type === insType)) {
+            ops.push({ from: a, to: b, kind: 'delete-node' });
+          } else if (!node.marks.some((m) => m.type === delType)) {
+            ops.push({ from: a, to: b, kind: 'mark-del' });
+          }
+        });
+        const delMark = delType.create({ changeId: `${cidBase}-del`, author, date });
+        for (let i = ops.length - 1; i >= 0; i -= 1) {
+          const op = ops[i];
+          if (op.kind === 'delete-node') {
+            tr.delete(op.from, op.to);
+          } else {
+            tr.addMark(op.from, op.to, delMark);
+          }
+        }
+        insertPos = tr.mapping.map(sTo);
+      }
+
+      if (text) {
+        const targetParent = tr.doc.resolve(insertPos).parent;
+        const baseMarks = state.doc
+          .resolve(sFrom)
+          .marks()
+          .filter((m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type));
+        const insMark = insType.create({ changeId: `${cidBase}-ins`, author, date });
+        const finalMarks = targetParent.type.allowsMarkType(insType) ? [...baseMarks, insMark] : baseMarks;
+        tr.insert(insertPos, state.schema.text(text, finalMarks));
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(tr.doc.content.size, insertPos + text.length))));
+      } else {
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(tr.doc.content.size, insertPos))));
+      }
+
+      view.dispatch(tr);
+      emitDocumentDerivedUpdates();
+      return true;
+    }
+  }
+
+  const tr = state.tr.insertText(text, sFrom, sTo);
+  view.dispatch(tr);
+  emitDocumentDerivedUpdates();
+  return true;
+}
+
+initRuler(document.getElementById('horizontal-ruler'), {
+  onMarginsChanged: (leftIn, rightIn) => {
+    applyPageSetupToDOM({ margin_left_in: leftIn, margin_right_in: rightIn });
+    notifyRulerMarginsChanged(leftIn, rightIn);
+    if (!suppressDirty) {
+      isDirty = true;
+      notifyContentChanged();
+    }
+  },
+  onIndentsChanged: (leftIndentPx, firstLineIndentPx) => {
+    editor.chain().focus().setParagraphIndents({ leftIndent: leftIndentPx, firstLineIndent: firstLineIndentPx }).run();
+  },
+  onTabStopsChanged: (stops) => {
+    editor.chain().focus().setParagraphIndents({ tabStops: stops }).run();
+  },
+});
+syncRulerFromEditor();
 
 if (pageSheetEl && !pageSheetEl.hasAttribute('data-view-mode')) {
   pageSheetEl.setAttribute('data-view-mode', getViewMode());
@@ -299,6 +447,17 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
   merged.header_text = String(merged.header_text ?? '');
   merged.footer_text = String(merged.footer_text ?? '');
   merged.show_page_numbers = merged.show_page_numbers !== false;
+  const rawCols = Number(merged.columns);
+  merged.columns = rawCols === 2 || rawCols === 3 ? rawCols : 1;
+  merged.different_first_page = Boolean(merged.different_first_page);
+  merged.margin_left_in =
+    typeof merged.margin_left_in === 'number' && Number.isFinite(merged.margin_left_in) && merged.margin_left_in > 0
+      ? merged.margin_left_in
+      : null;
+  merged.margin_right_in =
+    typeof merged.margin_right_in === 'number' && Number.isFinite(merged.margin_right_in) && merged.margin_right_in > 0
+      ? merged.margin_right_in
+      : null;
 
   currentPageSetup = merged;
 
@@ -306,6 +465,17 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
     pageSheetEl.setAttribute('data-size', merged.page_size);
     pageSheetEl.setAttribute('data-orientation', merged.orientation);
     pageSheetEl.setAttribute('data-margin', merged.margin);
+    pageSheetEl.setAttribute('data-columns', String(merged.columns || 1));
+    if (merged.margin_left_in !== null && merged.margin_left_in !== undefined) {
+      pageSheetEl.style.setProperty('--page-pad-left', `${Math.round(merged.margin_left_in * 96)}px`);
+    } else {
+      pageSheetEl.style.removeProperty('--page-pad-left');
+    }
+    if (merged.margin_right_in !== null && merged.margin_right_in !== undefined) {
+      pageSheetEl.style.setProperty('--page-pad-right', `${Math.round(merged.margin_right_in * 96)}px`);
+    } else {
+      pageSheetEl.style.removeProperty('--page-pad-right');
+    }
   }
 
   if (pageHeaderEl && pageHeaderEl.textContent !== merged.header_text) {
@@ -316,10 +486,12 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
   }
   if (pageMetricsBadgeEl) {
     const oriLabel = merged.orientation === 'landscape' ? 'Landscape' : 'Portrait';
-    pageMetricsBadgeEl.textContent = `${merged.page_size} · ${oriLabel} · ${merged.margin}`;
+    const colLabel = (merged.columns || 1) > 1 ? ` · ${merged.columns} Cols` : '';
+    pageMetricsBadgeEl.textContent = `${merged.page_size} · ${oriLabel} · ${merged.margin}${colLabel}`;
   }
   updatePageCountEstimate();
   refreshPagination(editor.view);
+  syncRulerFromEditor();
 }
 
 function updatePageCountEstimate(): void {
@@ -949,11 +1121,29 @@ function execCommand(cmd: string, args?: any): boolean {
     case 'setSectionBreak': {
       const rawOri = String(extractArg(args, 'orientation') || 'landscape').toLowerCase();
       const ori: 'portrait' | 'landscape' = rawOri === 'portrait' ? 'portrait' : 'landscape';
-      return c.setSectionBreak(ori).run();
+      const rawCols = Number(extractArg(args, 'columns') || 1);
+      const cols = rawCols === 2 || rawCols === 3 ? rawCols : 1;
+      return c.setSectionBreak(ori, cols).run();
     }
     case 'setTableStyle': {
       const st = String(extractArg(args, 'tableStyle') || extractArg(args, 'style') || 'modern');
       return c.setTableStyle(st).run();
+    }
+    case 'insertCaption': {
+      const label = (extractArg(args, 'label') || 'Figure') as 'Figure' | 'Table' | 'Equation';
+      const text = String(extractArg(args, 'text') || '');
+      return c.insertCaption(label, text).run();
+    }
+    case 'insertCrossRef': {
+      const targetId = String(extractArg(args, 'targetId') || '');
+      const label = String(extractArg(args, 'label') || 'Figure');
+      const display = String(extractArg(args, 'display') || '');
+      return c.insertCrossRef(targetId, label, display).run();
+    }
+    case 'setColumns': {
+      const cols = Number(extractArg(args, 'columns') || extractArg(args, 'cols') || 1);
+      editorAPI.setColumns(cols);
+      return true;
     }
     default:
       console.warn(`[editorAPI] Unknown command: ${cmd}`);
@@ -1049,9 +1239,10 @@ const editorAPI = {
     return editor.chain().focus().setPageBreak(orientation ?? null).run();
   },
 
-  insertSectionBreak(orientation: 'portrait' | 'landscape' = 'landscape'): boolean {
+  insertSectionBreak(orientation: 'portrait' | 'landscape' = 'landscape', columns = 1): boolean {
     const ori: 'portrait' | 'landscape' = orientation === 'portrait' ? 'portrait' : 'landscape';
-    return editor.chain().focus().setSectionBreak(ori).run();
+    const cols = columns === 2 || columns === 3 ? columns : 1;
+    return editor.chain().focus().setSectionBreak(ori, cols).run();
   },
 
   setTableStyle(tableStyle: string): boolean {
@@ -1081,12 +1272,17 @@ const editorAPI = {
     viewMode: 'print' | 'continuous';
     currentPage: number;
     pageCount: number;
+    misspelledWord: string | null;
+    spellSuggestions: string[];
+    spellFrom: number | null;
+    spellTo: number | null;
   } {
     const { from, to } = editor.state.selection;
     const selectedText = from === to ? '' : editor.state.doc.textBetween(from, to, '\n', ' ');
     const marksInfo = inspectMarksAtCursor();
     const pageCount = Math.max(1, getPageCount());
     const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
+    const spellHit = getSpellcheckAtPos(editor.state, from);
     return {
       selectedText,
       hasSelection: from !== to,
@@ -1097,6 +1293,10 @@ const editorAPI = {
       viewMode: getViewMode(),
       currentPage,
       pageCount,
+      misspelledWord: spellHit ? spellHit.word : null,
+      spellSuggestions: spellHit ? spellHit.suggestions : [],
+      spellFrom: spellHit ? spellHit.from : null,
+      spellTo: spellHit ? spellHit.to : null,
     };
   },
 
@@ -1144,6 +1344,144 @@ const editorAPI = {
     const ok = applySuggestionHunks(editor, hunks, replaceSelection);
     if (ok) emitDocumentDerivedUpdates();
     return ok;
+  },
+
+  applyStructuredTrackChanges(mergedDocJson: Record<string, unknown> | string): boolean {
+    const raw = typeof mergedDocJson === 'string' ? JSON.parse(mergedDocJson) : mergedDocJson;
+    const clean = sanitizeProseMirrorNode(raw);
+    const ok = clean ? applyStructuredTrackChangesToEditor(editor, clean) : false;
+    if (ok) emitDocumentDerivedUpdates();
+    return ok;
+  },
+
+  setRulerVisible(visible: boolean): boolean {
+    const flag = Boolean(visible);
+    setRulerDisplay(flag);
+    if (flag) syncRulerFromEditor();
+    return flag;
+  },
+
+  setColumns(cols: number): number {
+    const n = Number(cols);
+    const normalized: 1 | 2 | 3 = n === 2 || n === 3 ? n : 1;
+    applyPageSetupToDOM({ columns: normalized });
+    if (!suppressDirty) {
+      isDirty = true;
+      notifyContentChanged();
+    }
+    return normalized;
+  },
+
+  setSpellcheckEnabled(enabled: boolean): boolean {
+    return setSpellcheckViewEnabled(editor.view, Boolean(enabled));
+  },
+
+  applySpellcheckResults(resultsObj: Record<string, string[]> | string): boolean {
+    const parsed =
+      typeof resultsObj === 'string'
+        ? (JSON.parse(resultsObj) as Record<string, string[]>)
+        : resultsObj || {};
+    applySpellcheckResultsToView(editor.view, parsed);
+    return true;
+  },
+
+  replaceRangeText(from: number, to: number, replacement: string): boolean {
+    return replaceRangeText(from, to, replacement);
+  },
+
+  insertCaption(label: 'Figure' | 'Table' | 'Equation' = 'Figure', text = ''): boolean {
+    return editor.chain().focus().insertCaption(label, text).run();
+  },
+
+  insertCrossRef(targetId: string): boolean {
+    const tid = String(targetId || '').trim();
+    if (!tid) return false;
+    return editor.chain().focus().insertCrossRef(tid).run();
+  },
+
+  listCaptions(): Array<{
+    captionId: string;
+    label: string;
+    number: number;
+    text: string;
+    pos: number;
+  }> {
+    const captions: Array<{
+      captionId: string;
+      label: string;
+      number: number;
+      text: string;
+      pos: number;
+    }> = [];
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'caption') {
+        captions.push({
+          captionId: String(node.attrs.captionId || ''),
+          label: String(node.attrs.label || 'Figure'),
+          number: Number(node.attrs.number) || 1,
+          text: node.textContent,
+          pos,
+        });
+      }
+    });
+    return captions;
+  },
+
+  getSectionSpecs(): Array<{
+    index: number;
+    orientation: 'portrait' | 'landscape';
+    columns: number;
+    from: number;
+    to: number;
+    blocks: Array<Record<string, unknown>>;
+  }> {
+    const sections: Array<{
+      index: number;
+      orientation: 'portrait' | 'landscape';
+      columns: number;
+      from: number;
+      to: number;
+      blocks: Array<Record<string, unknown>>;
+    }> = [];
+
+    let curOrientation: 'portrait' | 'landscape' =
+      currentPageSetup.orientation === 'landscape' ? 'landscape' : 'portrait';
+    let curColumns = currentPageSetup.columns === 2 || currentPageSetup.columns === 3 ? currentPageSetup.columns : 1;
+    let curFrom = 0;
+    let curBlocks: Array<Record<string, unknown>> = [];
+    let idx = 0;
+
+    editor.state.doc.forEach((node, offset) => {
+      if (node.type.name === 'sectionBreak') {
+        sections.push({
+          index: idx,
+          orientation: curOrientation,
+          columns: curColumns,
+          from: curFrom,
+          to: offset,
+          blocks: curBlocks,
+        });
+        idx += 1;
+        curOrientation = node.attrs?.orientation === 'portrait' ? 'portrait' : 'landscape';
+        const rawCols = Number(node.attrs?.columns);
+        curColumns = rawCols === 2 || rawCols === 3 ? rawCols : 1;
+        curFrom = offset + node.nodeSize;
+        curBlocks = [];
+      } else {
+        curBlocks.push(node.toJSON() as Record<string, unknown>);
+      }
+    });
+
+    sections.push({
+      index: idx,
+      orientation: curOrientation,
+      columns: curColumns,
+      from: curFrom,
+      to: editor.state.doc.content.size,
+      blocks: curBlocks,
+    });
+
+    return sections;
   },
 
   acceptChange(changeId: string): boolean {

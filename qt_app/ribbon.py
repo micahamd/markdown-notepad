@@ -784,7 +784,7 @@ class WordRibbon(QWidget):
         lay.addWidget(grp_media)
 
         # Links, Math & Comments
-        grp_extra = _RibbonGroup("Links, Equations & Notes", page, show_divider=False)
+        grp_extra = _RibbonGroup("Links, Equations & Notes", page)
         extra_row = QHBoxLayout()
         extra_row.setSpacing(4)
 
@@ -814,6 +814,28 @@ class WordRibbon(QWidget):
 
         grp_extra.body_layout.addLayout(extra_row)
         lay.addWidget(grp_extra)
+
+        # Captions & Cross-References
+        grp_refs = _RibbonGroup("References", page, show_divider=False)
+        refs_row = QHBoxLayout()
+        refs_row.setSpacing(4)
+
+        btn_caption = self._make_btn(
+            "🏷 Caption",
+            "Insert Caption — add a numbered Figure, Table, or Equation caption",
+        )
+        btn_caption.clicked.connect(lambda: self.actionTriggered.emit("insert_caption", None))
+        refs_row.addWidget(btn_caption)
+
+        btn_xref = self._make_btn(
+            "↗ Cross-Ref",
+            "Insert Cross-Reference — link dynamically to an existing Figure, Table, or Equation caption",
+        )
+        btn_xref.clicked.connect(lambda: self.actionTriggered.emit("insert_cross_ref", None))
+        refs_row.addWidget(btn_xref)
+
+        grp_refs.body_layout.addLayout(refs_row)
+        lay.addWidget(grp_refs)
 
         lay.addStretch(1)
         self.tabs.addTab(page, "Insert")
@@ -862,6 +884,18 @@ class WordRibbon(QWidget):
             lambda val: self.actionTriggered.emit("page_margin_changed", val)
         )
         row.addWidget(self._margin_cb)
+
+        lbl_cols = QLabel("Columns:", page)
+        lbl_cols.setToolTip("Page Text Columns (1, 2, or 3 columns)")
+        row.addWidget(lbl_cols)
+        self._columns_cb = QComboBox(page)
+        self._columns_cb.addItem("1 Column", 1)
+        self._columns_cb.addItem("2 Columns", 2)
+        self._columns_cb.addItem("3 Columns", 3)
+        self._columns_cb.setFixedHeight(26)
+        self._columns_cb.setToolTip("Page Text Columns (1, 2, or 3 columns)")
+        self._columns_cb.currentIndexChanged.connect(self._on_columns_selected)
+        row.addWidget(self._columns_cb)
 
         grp_setup.body_layout.addLayout(row)
         lay.addWidget(grp_setup)
@@ -937,7 +971,7 @@ class WordRibbon(QWidget):
         grp_tc.body_layout.addLayout(tc_row)
         lay.addWidget(grp_tc)
 
-        grp_comm = _RibbonGroup("Comments & Revisions", page, show_divider=False)
+        grp_comm = _RibbonGroup("Comments & Revisions", page)
         comm_row = QHBoxLayout()
         comm_row.setSpacing(4)
 
@@ -967,6 +1001,19 @@ class WordRibbon(QWidget):
 
         grp_comm.body_layout.addLayout(comm_row)
         lay.addWidget(grp_comm)
+
+        grp_proof = _RibbonGroup("Proofing", page, show_divider=False)
+        self._spellcheck_btn = self._make_btn(
+            "ABC Spellcheck",
+            "Toggle live inline spellchecking and spelling suggestions",
+            checkable=True,
+        )
+        self._spellcheck_btn.setChecked(True)
+        self._spellcheck_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_spellcheck", bool(checked))
+        )
+        grp_proof.body_layout.addWidget(self._spellcheck_btn)
+        lay.addWidget(grp_proof)
 
         lay.addStretch(1)
         self.tabs.addTab(page, "Review")
@@ -1012,6 +1059,17 @@ class WordRibbon(QWidget):
         )
         show_row.addWidget(self._view_mode_btn)
 
+        self._ruler_btn = self._make_btn(
+            "📏 Ruler",
+            "Toggle interactive horizontal page margin ruler",
+            checkable=True,
+        )
+        self._ruler_btn.setChecked(False)
+        self._ruler_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_ruler", bool(checked))
+        )
+        show_row.addWidget(self._ruler_btn)
+
         grp_show.body_layout.addLayout(show_row)
         lay.addWidget(grp_show)
 
@@ -1043,14 +1101,25 @@ class WordRibbon(QWidget):
         grp_zoom.body_layout.addLayout(z_row)
         lay.addWidget(grp_zoom)
 
-        grp_find = _RibbonGroup("Search", page, show_divider=False)
+        grp_find = _RibbonGroup("Search & Commands", page, show_divider=False)
+        find_row = QHBoxLayout()
+        find_row.setSpacing(4)
         btn_find = self._make_btn(
             "🔍 Find && Replace",
             "Find & Replace text in document (Ctrl+F)",
             shortcut="Ctrl+F",
         )
         btn_find.clicked.connect(lambda: self.actionTriggered.emit("find_replace", None))
-        grp_find.body_layout.addWidget(btn_find)
+        find_row.addWidget(btn_find)
+
+        btn_commands = self._make_btn(
+            "⌘ Commands",
+            "Open Command Palette (Ctrl+K)",
+            shortcut="Ctrl+K",
+        )
+        btn_commands.clicked.connect(lambda: self.actionTriggered.emit("open_command_palette", None))
+        find_row.addWidget(btn_commands)
+        grp_find.body_layout.addLayout(find_row)
         lay.addWidget(grp_find)
 
         lay.addStretch(1)
@@ -1207,6 +1276,15 @@ class WordRibbon(QWidget):
         self.syncZoom(new_pct)
         self.actionTriggered.emit("zoom_changed", new_pct)
 
+    def _on_columns_selected(self, index: int) -> None:
+        data = self._columns_cb.itemData(index)
+        try:
+            cols = int(data) if data is not None else 1
+        except (TypeError, ValueError):
+            cols = 1
+        cols = cols if cols in (1, 2, 3) else 1
+        self.actionTriggered.emit("columns_changed", int(cols))
+
     # ------------------------------------------------------------------ Live State Sync
 
     def syncSelectionState(self, state: Dict[str, Any]) -> None:
@@ -1327,6 +1405,44 @@ class WordRibbon(QWidget):
                     cb.setCurrentIndex(idx)
             finally:
                 cb.blockSignals(False)
+
+        if "columns" in setup:
+            try:
+                cols_val = int(setup.get("columns") or 1)
+            except (TypeError, ValueError):
+                cols_val = 1
+            self.syncColumns(cols_val)
+
+    def syncColumns(self, cols: int) -> None:
+        """Synchronize Layout tab Columns dropdown without emitting signals."""
+        try:
+            norm = int(cols)
+        except (TypeError, ValueError):
+            norm = 1
+        norm = norm if norm in (1, 2, 3) else 1
+        self._columns_cb.blockSignals(True)
+        try:
+            idx = self._columns_cb.findData(norm)
+            if idx >= 0:
+                self._columns_cb.setCurrentIndex(idx)
+        finally:
+            self._columns_cb.blockSignals(False)
+
+    def syncSpellcheck(self, enabled: bool) -> None:
+        """Synchronize Review tab Spellcheck toggle without emitting signals."""
+        self._spellcheck_btn.blockSignals(True)
+        try:
+            self._spellcheck_btn.setChecked(bool(enabled))
+        finally:
+            self._spellcheck_btn.blockSignals(False)
+
+    def syncRuler(self, visible: bool) -> None:
+        """Synchronize View tab Ruler toggle without emitting signals."""
+        self._ruler_btn.blockSignals(True)
+        try:
+            self._ruler_btn.setChecked(bool(visible))
+        finally:
+            self._ruler_btn.blockSignals(False)
 
     def syncZoom(self, zoom_pct: int) -> None:
         """Synchronize the View tab Zoom dropdown."""

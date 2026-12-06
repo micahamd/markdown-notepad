@@ -48,6 +48,9 @@ _DOC_LAYOUT_RE = re.compile(r'^\s*<!--\s*doc-layout\s*:\s*(.*?)\s*-->\s*$', re.I
 _PAGEBREAK_RE = re.compile(r'^\s*<!--\s*page-?break(?:\s*[:\s]\s*(.*?))?\s*-->\s*$', re.IGNORECASE)
 _SECTIONBREAK_RE = re.compile(r'^\s*<!--\s*section-?break(?:\s*[:\s]\s*(.*?))?\s*-->\s*$', re.IGNORECASE)
 _TABLE_STYLE_RE = re.compile(r'^\s*<!--\s*table-style\s*:\s*([A-Za-z0-9_-]+)\s*-->\s*$', re.IGNORECASE)
+_INDENT_RE = re.compile(r'^\s*<!--\s*indent\s*:\s*(.*?)\s*-->\s*$', re.IGNORECASE)
+_INDENT_PREFIX_RE = re.compile(r'^\s*<!--\s*indent\s*:\s*(.*?)\s*-->\s*', re.IGNORECASE)
+_CAPTION_RE = re.compile(r'^\s*<!--\s*caption\s*:\s*([A-Za-z]+)\s*:\s*([^\s>]+?)\s*-->\s*(.*)$', re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
 _PAGE_SIZE_CANON = {k.lower(): k for k in PAGE_DIMENSIONS}
@@ -71,6 +74,7 @@ _INLINE_RE = re.compile(
     r'|(?P<code1>`[^`\n]+`)'
     r'|(?P<cstart><!--\s*c:(?P<cstart_id>[A-Za-z0-9_-]+)\s*-->)'
     r'|(?P<cend><!--\s*/c:(?P<cend_id>[A-Za-z0-9_-]+)\s*-->)'
+    r'|(?P<cross_ref><!--\s*ref\s*:\s*(?P<cref_id>[^\s>]+?)\s*-->(?P<cref_body>.*?)<!--\s*/ref\s*-->)'
     r'|(?P<img_md>!\[(?P<img_alt>[^\]]*)\]\((?P<img_src>[^)\n]+)\))'
     r'|(?P<link>\[(?P<link_txt>[^\]]+)\]\((?P<link_url>[^)\n]+)\))'
     r'|(?P<span_tag><span\s+style=(?P<span_q>["\'])(?P<span_style>(?:(?!(?P=span_q))[^\n])+)(?P=span_q)\s*>(?P<span_body>.*?)</span>)'
@@ -114,7 +118,42 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
             if line.strip():
                 break
             continue
-        body = m.group(1) or ''
+        body = (m.group(1) or '').strip()
+        if body.startswith('{'):
+            try:
+                parsed_json = json.loads(body)
+            except Exception:
+                parsed_json = None
+            if isinstance(parsed_json, dict):
+                ps = str(parsed_json.get('page_size') or '').strip().lower()
+                if ps in _PAGE_SIZE_CANON:
+                    setup['page_size'] = _PAGE_SIZE_CANON[ps]
+                mg = str(parsed_json.get('margin') or '').strip().lower()
+                if mg in _MARGIN_CANON:
+                    setup['margin'] = _MARGIN_CANON[mg]
+                ori = str(parsed_json.get('orientation') or '').strip().lower()
+                if ori in _ORIENT_CANON:
+                    setup['orientation'] = _ORIENT_CANON[ori]
+                if 'type' in parsed_json:
+                    setup['type'] = str(parsed_json['type']).strip().lower()
+                if 'paginated' in parsed_json:
+                    setup['paginated'] = bool(parsed_json['paginated'])
+                if 'columns' in parsed_json:
+                    try:
+                        setup['columns'] = max(1, min(3, int(parsed_json['columns'])))
+                    except (TypeError, ValueError):
+                        pass
+                if 'different_first_page' in parsed_json:
+                    setup['different_first_page'] = bool(parsed_json['different_first_page'])
+                for mk in ('margin_left_in', 'margin_right_in'):
+                    if parsed_json.get(mk) is not None:
+                        try:
+                            vf = float(parsed_json[mk])
+                            if vf > 0:
+                                setup[mk] = round(vf, 4)
+                        except (TypeError, ValueError):
+                            pass
+                break
         for km in re.finditer(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^,;\s]+))', body):
             key = km.group(1).strip().lower()
             val = (
@@ -138,6 +177,30 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
             elif key == 'line_spacing':
                 try:
                     setup['line_spacing'] = max(1.0, min(3.0, float(val)))
+                except ValueError:
+                    pass
+            elif key in ('columns', 'cols'):
+                try:
+                    setup['columns'] = max(1, min(3, int(float(val))))
+                except ValueError:
+                    pass
+            elif key == 'different_first_page':
+                if vl in ('true', '1', 'yes'):
+                    setup['different_first_page'] = True
+                elif vl in ('false', '0', 'no'):
+                    setup['different_first_page'] = False
+            elif key == 'margin_left_in':
+                try:
+                    vf = float(val)
+                    if vf > 0:
+                        setup['margin_left_in'] = round(vf, 4)
+                except ValueError:
+                    pass
+            elif key == 'margin_right_in':
+                try:
+                    vf = float(val)
+                    if vf > 0:
+                        setup['margin_right_in'] = round(vf, 4)
                 except ValueError:
                     pass
         break
@@ -170,8 +233,29 @@ def _parse_sectionbreak_directive(line: str) -> Optional[Dict[str, Any]]:
     m = _SECTIONBREAK_RE.match(line or '')
     if not m:
         return None
-    orientation = _extract_break_orientation((m.group(1) or '').strip()) or 'portrait'
-    return {'orientation': orientation, 'breakType': 'nextPage'}
+    arg_str = (m.group(1) or '').strip()
+    orientation = _extract_break_orientation(arg_str) or 'portrait'
+    cols = 1
+    cm = re.search(r'(?:cols|columns)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,;]+))', arg_str, re.IGNORECASE)
+    if cm:
+        raw_c = (cm.group(1) or cm.group(2) or cm.group(3) or '').strip()
+        try:
+            cols = max(1, min(3, int(float(raw_c))))
+        except ValueError:
+            cols = 1
+    return {'orientation': orientation, 'columns': cols, 'breakType': 'nextPage'}
+
+
+def _parse_indent_args(arg_str: str) -> Dict[str, int]:
+    res: Dict[str, int] = {}
+    for km in re.finditer(r'(left|first)\s*=\s*(-?\d+)', arg_str or '', re.IGNORECASE):
+        k = km.group(1).lower()
+        v = int(km.group(2))
+        if k == 'left' and v > 0:
+            res['leftIndent'] = v
+        elif k == 'first' and v != 0:
+            res['firstLineIndent'] = v
+    return res
 
 
 def _parse_image_params(alt_text: str) -> Dict[str, Any]:
@@ -427,6 +511,19 @@ def _parse_inline_md(
             cid = m.group('cend_id')
             if cid and cid in comments_state:
                 comments_state.remove(cid)
+        elif kind == 'cross_ref':
+            target_id = (m.group('cref_id') or '').strip()
+            display = (m.group('cref_body') or '').strip()
+            m_lbl = re.match(r'^\s*(Figure|Table|Equation)\b', display, re.IGNORECASE)
+            label = m_lbl.group(1).capitalize() if m_lbl else 'Figure'
+            nodes.append({
+                'type': 'crossRef',
+                'attrs': {
+                    'targetId': target_id,
+                    'label': label,
+                    'display': display or target_id,
+                },
+            })
         elif kind == 'img_md':
             nodes.append(_make_image_node(m.group('img_src'), m.group('img_alt'), base_path))
         elif kind == 'link':
@@ -515,6 +612,8 @@ def _is_special_block_start(lines: List[str], idx: int) -> bool:
         _parse_pagebreak_directive(line) is not None
         or _SECTIONBREAK_RE.match(line)
         or _TABLE_STYLE_RE.match(line)
+        or _INDENT_RE.match(line)
+        or _CAPTION_RE.match(line)
     ):
         return True
     if _FENCE_OPEN_RE.match(line):
@@ -545,6 +644,8 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
     i = 0
     n = len(lines)
     pending_table_style: Optional[str] = None
+    pending_indent: Optional[Dict[str, int]] = None
+    cap_counters: Dict[str, int] = {}
 
     while i < n:
         line = lines[i]
@@ -561,11 +662,57 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
             i += 1
             continue
 
+        # Indent directive for the immediately following paragraph/heading
+        m_ind = _INDENT_RE.match(line)
+        if m_ind:
+            parsed_ind = _parse_indent_args(m_ind.group(1))
+            if parsed_ind:
+                pending_indent = parsed_ind
+            i += 1
+            continue
+
         active_table_style = pending_table_style
         pending_table_style = None
+        active_indent = pending_indent
+        pending_indent = None
 
         # Metadata directives (already parsed)
         if _DOC_LAYOUT_RE.match(line) or comments_manager._DOC_COMMENTS_RE.match(line):
+            i += 1
+            continue
+
+        # Caption block
+        m_cap = _CAPTION_RE.match(line)
+        if m_cap:
+            raw_lbl = m_cap.group(1).strip()
+            label = raw_lbl.capitalize() if raw_lbl.lower() in ('figure', 'table', 'equation') else raw_lbl
+            caption_id = m_cap.group(2).strip()
+            rest = (m_cap.group(3) or '').strip()
+            m_num = re.match(
+                r'^(?:\*\*)?(Figure|Table|Equation)\s+(\d+)\s*(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$',
+                rest,
+                re.IGNORECASE,
+            )
+            if m_num:
+                label = m_num.group(1).capitalize()
+                number = int(m_num.group(2))
+                body_str = m_num.group(3)
+            else:
+                number = cap_counters.get(label, 0) + 1
+                body_str = rest
+            cap_counters[label] = max(cap_counters.get(label, 0), number)
+            cap_node: Dict[str, Any] = {
+                'type': 'caption',
+                'attrs': {
+                    'label': label,
+                    'captionId': caption_id,
+                    'number': number,
+                },
+            }
+            inl_cap = _parse_inline_md(body_str, base_path, active_comments=active_comments)
+            if inl_cap:
+                cap_node['content'] = inl_cap
+            blocks.append(cap_node)
             i += 1
             continue
 
@@ -621,6 +768,9 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
                 for b in inner_blks:
                     if b.get('type') in ('paragraph', 'heading'):
                         b.setdefault('attrs', {})['textAlign'] = align_val
+                        if active_indent:
+                            b['attrs'].update(active_indent)
+                            active_indent = None
                 blocks.extend(inner_blks)
             i += 1
             continue
@@ -648,6 +798,9 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
             for b in inner_blks:
                 if b.get('type') in ('paragraph', 'heading'):
                     b.setdefault('attrs', {})['textAlign'] = align_val
+                    if active_indent:
+                        b['attrs'].update(active_indent)
+                        active_indent = None
             blocks.extend(inner_blks)
             continue
 
@@ -683,7 +836,10 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
         if m_head:
             level = len(m_head.group(1))
             h_text = re.sub(r'\s+#+\s*$', '', m_head.group(2).strip())
-            h_node: Dict[str, Any] = {'type': 'heading', 'attrs': {'level': level}}
+            h_attrs: Dict[str, Any] = {'level': level}
+            if active_indent:
+                h_attrs.update(active_indent)
+            h_node: Dict[str, Any] = {'type': 'heading', 'attrs': h_attrs}
             inline = _parse_inline_md(h_text, base_path, active_comments=active_comments)
             if inline:
                 h_node['content'] = inline
@@ -830,7 +986,13 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
             i += 1
 
         if para_lines:
+            p_attrs: Dict[str, Any] = dict(active_indent or {})
+            m_ipref = _INDENT_PREFIX_RE.match(para_lines[0])
+            if m_ipref:
+                p_attrs.update(_parse_indent_args(m_ipref.group(1)))
+                para_lines[0] = para_lines[0][m_ipref.end():]
             inline_all: List[dict] = []
+            prev_hard_br = False
             for p_idx, pline in enumerate(para_lines):
                 hard_br = pline.endswith('  ') or pline.endswith('\\')
                 clean_pl = pline[:-1] if pline.endswith('\\') else pline.rstrip()
@@ -842,6 +1004,8 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
                 inline_all.extend(_parse_inline_md(clean_pl.lstrip() if p_idx > 0 else clean_pl, base_path, active_comments=active_comments))
                 prev_hard_br = hard_br
             p_node: Dict[str, Any] = {'type': 'paragraph'}
+            if p_attrs:
+                p_node['attrs'] = p_attrs
             merged = _merge_inline(inline_all)
             if merged:
                 p_node['content'] = merged
@@ -882,12 +1046,20 @@ def markdown_to_prosemirror(md_text: str, base_path: Optional[str] = None) -> di
 def _is_non_default_setup(page_setup: dict) -> bool:
     if not page_setup:
         return False
+    try:
+        cols = int(page_setup.get('columns') or 1)
+    except (TypeError, ValueError):
+        cols = 1
     return (
         str(page_setup.get('page_size') or 'Letter') != DEFAULT_PAGE_SETUP['page_size']
         or str(page_setup.get('orientation') or 'portrait') != DEFAULT_PAGE_SETUP['orientation']
         or str(page_setup.get('margin') or 'Normal') != DEFAULT_PAGE_SETUP['margin']
         or bool(page_setup.get('paginated', False))
         or str(page_setup.get('type') or 'continuous') != 'continuous'
+        or cols != 1
+        or bool(page_setup.get('different_first_page', False))
+        or page_setup.get('margin_left_in') is not None
+        or page_setup.get('margin_right_in') is not None
     )
 
 
@@ -897,7 +1069,34 @@ def _format_doc_layout_line(page_setup: dict) -> str:
     mg = _MARGIN_CANON.get(str(page_setup.get('margin') or 'Normal').strip().lower(), 'Normal')
     ori = _ORIENT_CANON.get(str(page_setup.get('orientation') or 'portrait').strip().lower(), 'portrait')
     pag = 'true' if page_setup.get('paginated', False) else 'false'
-    return f'<!-- doc-layout: type={ltype}, page_size={ps}, margin={mg}, orientation={ori}, paginated={pag} -->'
+    parts = [
+        f'type={ltype}',
+        f'page_size={ps}',
+        f'margin={mg}',
+        f'orientation={ori}',
+        f'paginated={pag}',
+    ]
+    try:
+        cols = max(1, min(3, int(page_setup.get('columns') or 1)))
+    except (TypeError, ValueError):
+        cols = 1
+    if cols != 1:
+        parts.append(f'columns={cols}')
+    if page_setup.get('different_first_page'):
+        parts.append('different_first_page=true')
+    ml = page_setup.get('margin_left_in')
+    if ml is not None:
+        try:
+            parts.append(f'margin_left_in={float(ml):g}')
+        except (TypeError, ValueError):
+            pass
+    mr = page_setup.get('margin_right_in')
+    if mr is not None:
+        try:
+            parts.append(f'margin_right_in={float(mr):g}')
+        except (TypeError, ValueError):
+            pass
+    return f'<!-- doc-layout: {", ".join(parts)} -->'
 
 
 def _format_inline_marks(txt: str, marks: List[dict]) -> str:
@@ -1031,6 +1230,11 @@ def _serialize_inline_nodes(
             parts.append(f'${latex}$')
         elif ntype == 'image':
             parts.append(_serialize_image_md(node.get('attrs') or {}))
+        elif ntype == 'crossRef':
+            cr_attrs = node.get('attrs') or {}
+            target_id = str(cr_attrs.get('targetId') or '').strip()
+            display = str(cr_attrs.get('display') or cr_attrs.get('label') or target_id or '')
+            parts.append(f'<!-- ref:{target_id} -->{display}<!-- /ref -->')
 
     _sync_comments([])
     return ''.join(parts)
@@ -1142,12 +1346,32 @@ def _serialize_table_md(
     return '\n'.join(out_lines)
 
 
+def _format_indent_prefix(attrs: dict) -> str:
+    ind_parts: List[str] = []
+    left_v = attrs.get('leftIndent')
+    first_v = attrs.get('firstLineIndent')
+    try:
+        left_i = int(round(float(left_v))) if left_v is not None else 0
+    except (TypeError, ValueError):
+        left_i = 0
+    try:
+        first_i = int(round(float(first_v))) if first_v is not None else 0
+    except (TypeError, ValueError):
+        first_i = 0
+    if left_i > 0:
+        ind_parts.append(f'left={left_i}')
+    if first_i != 0:
+        ind_parts.append(f'first={first_i}')
+    return f'<!-- indent:{",".join(ind_parts)} -->\n' if ind_parts else ''
+
+
 def _serialize_blocks_md(
     blocks: List[dict],
     include_deleted: bool,
     include_comments: bool,
 ) -> List[str]:
     out_blocks: List[str] = []
+    cap_counters: Dict[str, int] = {}
     for node in blocks or ():
         if not isinstance(node, dict):
             continue
@@ -1161,14 +1385,16 @@ def _serialize_blocks_md(
             align = attrs.get('textAlign')
             if align in ('center', 'right', 'justify'):
                 line = f'<div align="{align}">{line}</div>'
-            out_blocks.append(line)
+            ind_pref = _format_indent_prefix(attrs)
+            out_blocks.append(f'{ind_pref}{line}')
 
         elif ntype == 'paragraph':
             txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
             align = attrs.get('textAlign')
             if align in ('center', 'right', 'justify'):
                 txt = f'<div align="{align}">{txt}</div>'
-            out_blocks.append(txt)
+            ind_pref = _format_indent_prefix(attrs)
+            out_blocks.append(f'{ind_pref}{txt}')
 
         elif ntype == 'blockquote':
             inner_blks = _serialize_blocks_md(node.get('content') or [], include_deleted, include_comments)
@@ -1205,7 +1431,33 @@ def _serialize_blocks_md(
             ori = attrs.get('orientation')
             if ori not in ('portrait', 'landscape'):
                 ori = 'portrait'
-            out_blocks.append(f'<!-- sectionbreak orientation="{ori}" -->')
+            try:
+                cols = max(1, min(3, int(attrs.get('columns') or 1)))
+            except (TypeError, ValueError):
+                cols = 1
+            if cols > 1:
+                out_blocks.append(f'<!-- section-break: {ori}, cols={cols} -->')
+            else:
+                out_blocks.append(f'<!-- sectionbreak orientation="{ori}" -->')
+
+        elif ntype == 'caption':
+            raw_lbl = str(attrs.get('label') or 'Figure').strip()
+            label = raw_lbl.capitalize() if raw_lbl.lower() in ('figure', 'table', 'equation') else (raw_lbl or 'Figure')
+            caption_id = str(attrs.get('captionId') or 'cap-1').strip()
+            raw_num = attrs.get('number')
+            if raw_num is not None:
+                try:
+                    num_val = max(1, int(raw_num))
+                except (TypeError, ValueError):
+                    num_val = cap_counters.get(label, 0) + 1
+            else:
+                num_val = cap_counters.get(label, 0) + 1
+            cap_counters[label] = max(cap_counters.get(label, 0), num_val)
+            body_txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
+            if body_txt:
+                out_blocks.append(f'<!-- caption:{label}:{caption_id} -->**{label} {num_val}:** {body_txt}')
+            else:
+                out_blocks.append(f'<!-- caption:{label}:{caption_id} -->**{label} {num_val}:**')
 
         elif ntype == 'image':
             out_blocks.append(_serialize_image_md(attrs))

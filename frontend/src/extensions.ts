@@ -1,9 +1,11 @@
 import { Extension, Mark, Node, mergeAttributes } from '@tiptap/core';
 import Image from '@tiptap/extension-image';
+import Paragraph from '@tiptap/extension-paragraph';
 import Table, { TableView } from '@tiptap/extension-table';
 import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
 import type { Node as PMNode } from '@tiptap/pm/model';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
 import katex from 'katex';
 
 export const TABLE_STYLES = ['modern', 'word-grid', 'apa', 'striped', 'accent-header'] as const;
@@ -24,6 +26,13 @@ declare module '@tiptap/core' {
       setSpaceAfter: (spaceAfter: number | null) => ReturnType;
       setIndent: (indent: number | null) => ReturnType;
     };
+    customParagraph: {
+      setParagraphIndents: (attrs: {
+        leftIndent?: number;
+        firstLineIndent?: number;
+        tabStops?: number[];
+      }) => ReturnType;
+    };
     customTable: {
       setTableStyle: (tableStyle: string) => ReturnType;
     };
@@ -31,7 +40,13 @@ declare module '@tiptap/core' {
       setPageBreak: (orientation?: string | null) => ReturnType;
     };
     sectionBreak: {
-      setSectionBreak: (orientation?: 'portrait' | 'landscape') => ReturnType;
+      setSectionBreak: (orientation?: 'portrait' | 'landscape', columns?: number) => ReturnType;
+    };
+    caption: {
+      insertCaption: (label?: 'Figure' | 'Table' | 'Equation', text?: string) => ReturnType;
+    };
+    crossRef: {
+      insertCrossRef: (targetId: string, label?: string, display?: string) => ReturnType;
     };
     mathInline: {
       setMathInline: (latex: string) => ReturnType;
@@ -108,6 +123,94 @@ function _formatPtOrCss(val: unknown): string | null {
   return s;
 }
 
+function _parsePxAttr(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  if (!s) return 0;
+  const n = parseFloat(s);
+  if (!Number.isFinite(n)) return 0;
+  if (s.endsWith('pt')) return Math.round((n * 96) / 72);
+  if (s.endsWith('in')) return Math.round(n * 96);
+  return Math.round(n);
+}
+
+function _parseTabStopsAttr(el: HTMLElement): number[] {
+  const raw = el.getAttribute('data-tab-stops');
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((n) => Math.round(Number(n))).filter((n) => Number.isFinite(n) && n >= 0);
+  } catch {
+    return [];
+  }
+}
+
+export const CustomParagraph = Paragraph.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      leftIndent: {
+        default: 0,
+        parseHTML: (el) => Math.max(0, _parsePxAttr(el.style.marginLeft)),
+        renderHTML: (attrs) => {
+          const v = Number(attrs.leftIndent) || 0;
+          return v > 0 ? { style: `margin-left: ${v}px` } : {};
+        },
+      },
+      firstLineIndent: {
+        default: 0,
+        parseHTML: (el) => _parsePxAttr(el.style.textIndent),
+        renderHTML: (attrs) => {
+          const v = Number(attrs.firstLineIndent) || 0;
+          return v !== 0 ? { style: `text-indent: ${v}px` } : {};
+        },
+      },
+      tabStops: {
+        default: [],
+        parseHTML: (el) => _parseTabStopsAttr(el),
+        renderHTML: (attrs) => {
+          const stops = Array.isArray(attrs.tabStops) ? attrs.tabStops : [];
+          return stops.length > 0 ? { 'data-tab-stops': JSON.stringify(stops) } : {};
+        },
+      },
+    };
+  },
+
+  addCommands() {
+    return {
+      ...this.parent?.(),
+      setParagraphIndents:
+        (attrs: { leftIndent?: number; firstLineIndent?: number; tabStops?: number[] }) =>
+        ({ commands }) => {
+          const patch: Record<string, unknown> = {};
+          if (attrs.leftIndent !== undefined) {
+            patch.leftIndent = Math.max(0, Math.round(Number(attrs.leftIndent) || 0));
+          }
+          if (attrs.firstLineIndent !== undefined) {
+            patch.firstLineIndent = Math.round(Number(attrs.firstLineIndent) || 0);
+          }
+          if (attrs.tabStops !== undefined) {
+            patch.tabStops = Array.isArray(attrs.tabStops)
+              ? attrs.tabStops
+                  .map((n) => Math.round(Number(n)))
+                  .filter((n) => Number.isFinite(n) && n >= 0)
+                  .sort((a, b) => a - b)
+              : [];
+          }
+          if (Object.keys(patch).length === 0) return false;
+          let applied = false;
+          for (const t of ['paragraph', 'heading']) {
+            if (commands.updateAttributes(t, patch)) {
+              applied = true;
+            }
+          }
+          return applied;
+        },
+    };
+  },
+});
+
 export const ParagraphLayout = Extension.create({
   name: 'paragraphLayout',
 
@@ -175,6 +278,35 @@ export const ParagraphLayout = Extension.create({
               if (attributes.indent === 0 || attributes.indent === '0') return {};
               const css = _formatPtOrCss(attributes.indent);
               return css ? { style: `margin-left: ${css}` } : {};
+            },
+          },
+        },
+      },
+      {
+        types: ['heading'],
+        attributes: {
+          leftIndent: {
+            default: 0,
+            parseHTML: (el) => _parsePxAttr(el.style.marginLeft),
+            renderHTML: (attrs) => {
+              const v = Number(attrs.leftIndent) || 0;
+              return v > 0 ? { style: `margin-left: ${v}px` } : {};
+            },
+          },
+          firstLineIndent: {
+            default: 0,
+            parseHTML: (el) => _parsePxAttr(el.style.textIndent),
+            renderHTML: (attrs) => {
+              const v = Number(attrs.firstLineIndent) || 0;
+              return v !== 0 ? { style: `text-indent: ${v}px` } : {};
+            },
+          },
+          tabStops: {
+            default: [],
+            parseHTML: (el) => _parseTabStopsAttr(el),
+            renderHTML: (attrs) => {
+              const stops = Array.isArray(attrs.tabStops) ? attrs.tabStops : [];
+              return stops.length > 0 ? { 'data-tab-stops': JSON.stringify(stops) } : {};
             },
           },
         },
@@ -631,6 +763,18 @@ export const SectionBreak = Node.create({
         parseHTML: (el) => (el.getAttribute('data-orientation') === 'portrait' ? 'portrait' : 'landscape'),
         renderHTML: (attrs) => ({ 'data-orientation': attrs.orientation === 'portrait' ? 'portrait' : 'landscape' }),
       },
+      columns: {
+        default: 1,
+        parseHTML: (el) => {
+          const n = parseInt(el.getAttribute('data-columns') || '1', 10);
+          return n === 2 || n === 3 ? n : 1;
+        },
+        renderHTML: (attrs) => {
+          const n = Number(attrs.columns);
+          const cols = n === 2 || n === 3 ? n : 1;
+          return { 'data-columns': String(cols) };
+        },
+      },
       breakType: {
         default: 'nextPage',
         parseHTML: (el) => el.getAttribute('data-break-type') || 'nextPage',
@@ -653,12 +797,14 @@ export const SectionBreak = Node.create({
   addCommands() {
     return {
       setSectionBreak:
-        (orientation: 'portrait' | 'landscape' = 'landscape') =>
+        (orientation: 'portrait' | 'landscape' = 'landscape', columns = 1) =>
         ({ commands }) => {
+          const cols = columns === 2 || columns === 3 ? columns : 1;
           return commands.insertContent({
             type: this.name,
             attrs: {
               orientation: orientation === 'portrait' ? 'portrait' : 'landscape',
+              columns: cols,
               breakType: 'nextPage',
             },
           });
@@ -689,8 +835,8 @@ export const SectionBreak = Node.create({
       const badge = document.createElement('span');
       badge.className = 'section-break-badge';
       const label = document.createElement('span');
-      label.className = 'page-break-label';
-      label.textContent = 'Section Break (Next Page)';
+      label.className = 'page-break-label section-break-label';
+      label.textContent = 'Section Break — Landscape';
 
       const pill = document.createElement('button');
       pill.type = 'button';
@@ -714,10 +860,15 @@ export const SectionBreak = Node.create({
 
       const sync = (n: typeof node) => {
         const ori = n.attrs.orientation === 'portrait' ? 'portrait' : 'landscape';
+        const cols = n.attrs.columns === 2 || n.attrs.columns === 3 ? Number(n.attrs.columns) : 1;
         const breakType = String(n.attrs.breakType || 'nextPage');
         dom.setAttribute('data-orientation', ori);
+        dom.setAttribute('data-columns', String(cols));
         dom.setAttribute('data-break-type', breakType);
-        pill.textContent = ori === 'landscape' ? 'Landscape' : 'Portrait';
+        const oriTitle = ori === 'landscape' ? 'Landscape' : 'Portrait';
+        const colSuffix = cols > 1 ? ` · ${cols} Columns` : '';
+        label.textContent = `Section Break — ${oriTitle}${colSuffix}`;
+        pill.textContent = oriTitle;
         pill.dataset.orientation = ori;
       };
 
@@ -1022,5 +1173,302 @@ export const CommentMark = Mark.create({
           return changed;
         },
     };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 8. Caption, CrossRef & CaptionNumberingExtension
+// ---------------------------------------------------------------------------
+
+type CaptionLabel = 'Figure' | 'Table' | 'Equation';
+
+function normalizeCaptionLabel(raw: unknown): CaptionLabel {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'table') return 'Table';
+  if (s === 'equation') return 'Equation';
+  return 'Figure';
+}
+
+let _captionSeq = 1;
+function nextCaptionId(): string {
+  const id = `cap-${Date.now().toString(36)}-${_captionSeq}`;
+  _captionSeq += 1;
+  return id;
+}
+
+export const Caption = Node.create({
+  name: 'caption',
+  group: 'block',
+  content: 'inline*',
+
+  addAttributes() {
+    return {
+      label: {
+        default: 'Figure',
+        parseHTML: (el) => normalizeCaptionLabel(el.getAttribute('data-caption-label')),
+        renderHTML: () => ({}),
+      },
+      captionId: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-caption-id') || '',
+        renderHTML: () => ({}),
+      },
+      number: {
+        default: 1,
+        parseHTML: (el) => {
+          const n = parseInt(el.getAttribute('data-caption-number') || '1', 10);
+          return Number.isFinite(n) && n > 0 ? n : 1;
+        },
+        renderHTML: () => ({}),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'p.doc-caption' }, { tag: 'p[data-caption-id]' }];
+  },
+
+  renderHTML({ node, HTMLAttributes }) {
+    const label = normalizeCaptionLabel(node.attrs.label);
+    const num = Number(node.attrs.number) || 1;
+    const cid = String(node.attrs.captionId || '');
+    return [
+      'p',
+      mergeAttributes(HTMLAttributes, {
+        class: 'doc-caption',
+        'data-caption-id': cid,
+        'data-caption-label': label,
+        'data-caption-number': String(num),
+        'data-caption-prefix': `${label} ${num}: `,
+      }),
+      0,
+    ];
+  },
+
+  addCommands() {
+    return {
+      insertCaption:
+        (label: CaptionLabel = 'Figure', text = '') =>
+        ({ commands }) => {
+          const normLabel = normalizeCaptionLabel(label);
+          const cid = nextCaptionId();
+          const cleanText = String(text || '');
+          return commands.insertContent({
+            type: this.name,
+            attrs: {
+              label: normLabel,
+              captionId: cid,
+              number: 1,
+            },
+            content: cleanText ? [{ type: 'text', text: cleanText }] : [],
+          });
+        },
+    };
+  },
+});
+
+export const CrossRef = Node.create({
+  name: 'crossRef',
+  inline: true,
+  group: 'inline',
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      targetId: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-ref-target') || '',
+        renderHTML: (attrs) => ({ 'data-ref-target': String(attrs.targetId || '') }),
+      },
+      label: {
+        default: 'Figure',
+        parseHTML: (el) => normalizeCaptionLabel(el.getAttribute('data-ref-label')),
+        renderHTML: (attrs) => ({ 'data-ref-label': normalizeCaptionLabel(attrs.label) }),
+      },
+      display: {
+        default: '[Ref]',
+        parseHTML: (el) => el.textContent || '[Ref]',
+        renderHTML: () => ({}),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'span.doc-cross-ref' }, { tag: 'span[data-ref-target]' }];
+  },
+
+  renderHTML({ node, HTMLAttributes }) {
+    return [
+      'span',
+      mergeAttributes(HTMLAttributes, {
+        class: 'doc-cross-ref',
+        'data-ref-target': String(node.attrs.targetId || ''),
+        contenteditable: 'false',
+      }),
+      String(node.attrs.display || '[Ref]'),
+    ];
+  },
+
+  addCommands() {
+    return {
+      insertCrossRef:
+        (targetId: string, label = 'Figure', display = '') =>
+        ({ state, commands }) => {
+          const tid = String(targetId || '').trim();
+          if (!tid) return false;
+          let resolvedLabel = normalizeCaptionLabel(label);
+          let resolvedDisplay = String(display || '').trim();
+          if (!resolvedDisplay) {
+            state.doc.descendants((node) => {
+              if (node.type.name === 'caption' && String(node.attrs.captionId || '') === tid) {
+                resolvedLabel = normalizeCaptionLabel(node.attrs.label);
+                resolvedDisplay = `${resolvedLabel} ${Number(node.attrs.number) || 1}`;
+                return false;
+              }
+              return true;
+            });
+          }
+          return commands.insertContent({
+            type: this.name,
+            attrs: {
+              targetId: tid,
+              label: resolvedLabel,
+              display: resolvedDisplay || '[Broken Ref]',
+            },
+          });
+        },
+    };
+  },
+
+  addNodeView() {
+    return ({ node }) => {
+      let currentNode = node;
+      const dom = document.createElement('span');
+      dom.className = 'doc-cross-ref';
+      dom.contentEditable = 'false';
+
+      const sync = (n: PMNode) => {
+        const tid = String(n.attrs.targetId || '');
+        const lbl = normalizeCaptionLabel(n.attrs.label);
+        const disp = String(n.attrs.display || '[Ref]');
+        dom.setAttribute('data-ref-target', tid);
+        dom.setAttribute('data-ref-label', lbl);
+        dom.textContent = disp;
+        dom.title = `Jump to ${disp}`;
+      };
+
+      sync(currentNode);
+
+      dom.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const tid = String(currentNode.attrs.targetId || '');
+        if (!tid) return;
+        const targetEl = document.querySelector<HTMLElement>(
+          `.doc-caption[data-caption-id="${CSS.escape(tid)}"]`
+        );
+        if (targetEl) {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          targetEl.classList.add('caption-flash');
+          window.setTimeout(() => targetEl.classList.remove('caption-flash'), 1200);
+        }
+      });
+
+      return {
+        dom,
+        update(updatedNode) {
+          if (updatedNode.type !== currentNode.type) return false;
+          currentNode = updatedNode;
+          sync(currentNode);
+          return true;
+        },
+        selectNode() {
+          dom.classList.add('ProseMirror-selectednode');
+        },
+        deselectNode() {
+          dom.classList.remove('ProseMirror-selectednode');
+        },
+        ignoreMutation() {
+          return true;
+        },
+      };
+    };
+  },
+});
+
+const captionNumberingPluginKey = new PluginKey('captionNumbering');
+
+export const CaptionNumberingExtension = Extension.create({
+  name: 'captionNumbering',
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: captionNumberingPluginKey,
+        appendTransaction(transactions, _oldState, newState) {
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+
+          const counts: Record<string, number> = {};
+          const captionMap = new Map<string, { label: CaptionLabel; number: number }>();
+          const updates: Array<{ pos: number; attrs: Record<string, unknown> }> = [];
+
+          newState.doc.descendants((node, pos) => {
+            if (node.type.name === 'caption') {
+              const label = normalizeCaptionLabel(node.attrs.label);
+              const nextNum = (counts[label] || 0) + 1;
+              counts[label] = nextNum;
+              const cid = String(node.attrs.captionId || '').trim() || `cap-${pos}`;
+              captionMap.set(cid, { label, number: nextNum });
+
+              if (
+                node.attrs.number !== nextNum ||
+                node.attrs.label !== label ||
+                node.attrs.captionId !== cid
+              ) {
+                updates.push({
+                  pos,
+                  attrs: {
+                    ...node.attrs,
+                    label,
+                    captionId: cid,
+                    number: nextNum,
+                  },
+                });
+              }
+            }
+          });
+
+          newState.doc.descendants((node, pos) => {
+            if (node.type.name === 'crossRef') {
+              const tid = String(node.attrs.targetId || '');
+              const target = tid ? captionMap.get(tid) : undefined;
+              const expectedDisplay = target ? `${target.label} ${target.number}` : '[Broken Ref]';
+              const expectedLabel = target ? target.label : normalizeCaptionLabel(node.attrs.label);
+
+              if (node.attrs.display !== expectedDisplay || node.attrs.label !== expectedLabel) {
+                updates.push({
+                  pos,
+                  attrs: {
+                    ...node.attrs,
+                    label: expectedLabel,
+                    display: expectedDisplay,
+                  },
+                });
+              }
+            }
+          });
+
+          if (updates.length === 0) return null;
+
+          const tr = newState.tr;
+          for (const u of updates) {
+            tr.setNodeMarkup(u.pos, undefined, u.attrs);
+          }
+          tr.setMeta('addToHistory', false);
+          return tr;
+        },
+      }),
+    ];
   },
 });

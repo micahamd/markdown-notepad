@@ -116,7 +116,8 @@ body {
 
 #page-zoom-wrapper {
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
   min-width: min-content;
 }
 
@@ -213,7 +214,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px var(--page-pad-x);
+  padding: 14px var(--page-pad-right, var(--page-pad-x)) 14px var(--page-pad-left, var(--page-pad-x));
   color: var(--page-muted);
   font-size: 9.5pt;
   user-select: text;
@@ -280,7 +281,7 @@ body {
 
 #editor {
   flex: 1 1 auto;
-  padding: 14px var(--page-pad-x) var(--page-pad-y);
+  padding: 14px var(--page-pad-right, var(--page-pad-x)) var(--page-pad-y) var(--page-pad-left, var(--page-pad-x));
   display: flex;
   flex-direction: column;
 }
@@ -576,8 +577,9 @@ body {
 .ProseMirror .sheet-break-gap {
   display: flex;
   flex-direction: column;
-  margin-left: calc(-1 * var(--page-pad-x));
-  margin-right: calc(-1 * var(--page-pad-x));
+  margin-left: calc(-1 * var(--page-pad-left, var(--page-pad-x)));
+  margin-right: calc(-1 * var(--page-pad-right, var(--page-pad-x)));
+  column-span: all;
   user-select: none;
   cursor: default;
 }
@@ -959,6 +961,326 @@ body[data-theme='dark'] .sheet-break-band {
 }
 
 /* -------------------------------------------------------------------------
+   Multi-Column & Mixed Section Orientation
+   ------------------------------------------------------------------------- */
+
+#page-sheet[data-columns='2'] .ProseMirror {
+  column-count: 2;
+  column-gap: 28px;
+  column-rule: 1px dashed var(--border-subtle);
+}
+
+#page-sheet[data-columns='3'] .ProseMirror {
+  column-count: 3;
+  column-gap: 22px;
+  column-rule: 1px dashed var(--border-subtle);
+}
+
+.ProseMirror [data-sec-cols='1'] {
+  column-count: 1;
+  column-span: all;
+}
+
+.ProseMirror [data-sec-cols='2'] {
+  column-count: 2;
+  column-gap: 28px;
+  column-rule: 1px dashed var(--border-subtle);
+}
+
+.ProseMirror [data-sec-cols='3'] {
+  column-count: 3;
+  column-gap: 22px;
+  column-rule: 1px dashed var(--border-subtle);
+}
+
+#page-sheet[data-orientation='portrait'] .ProseMirror [data-sec-orient='landscape'] {
+  border-left: 3px solid var(--accent);
+  padding-left: 10px;
+  background: linear-gradient(90deg, var(--accent-soft), transparent 22px);
+}
+
+#page-sheet[data-orientation='landscape'] .ProseMirror [data-sec-orient='portrait'] {
+  border-left: 3px solid var(--blockquote-border);
+  padding-left: 10px;
+}
+
+/* -------------------------------------------------------------------------
+   Horizontal Ruler
+   ------------------------------------------------------------------------- */
+
+#horizontal-ruler,
+.horizontal-ruler {
+  position: relative;
+  height: 24px;
+  margin-bottom: 10px;
+  background: var(--page-bg);
+  border: 1px solid var(--desk-border);
+  border-radius: 3px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+  user-select: none;
+  overflow: visible;
+  font-size: 9px;
+  color: var(--page-muted);
+}
+
+#horizontal-ruler[hidden],
+.horizontal-ruler[hidden] {
+  display: none !important;
+}
+
+.ruler-track {
+  position: relative;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.ruler-margin-shade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--desk-bg);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.ruler-margin-shade.left {
+  left: 0;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.ruler-margin-shade.right {
+  right: 0;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.ruler-tick {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  background: var(--page-muted);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ruler-tick.minor {
+  height: 4px;
+}
+
+.ruler-tick.quarter {
+  height: 6px;
+}
+
+.ruler-tick.half {
+  height: 9px;
+  opacity: 0.75;
+}
+
+.ruler-tick.major {
+  height: 14px;
+  opacity: 0.9;
+}
+
+.ruler-number {
+  position: absolute;
+  top: 2px;
+  transform: translateX(-50%);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--page-muted);
+  pointer-events: none;
+}
+
+.ruler-handle {
+  position: absolute;
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  z-index: 4;
+}
+
+.ruler-margin-handle {
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  background: transparent;
+}
+
+.ruler-margin-handle::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent);
+  opacity: 0.45;
+}
+
+.ruler-margin-handle:hover::after {
+  opacity: 1;
+}
+
+.ruler-first-line-handle {
+  top: 1px;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 7px solid var(--accent);
+}
+
+.ruler-left-indent-handle {
+  bottom: 1px;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 7px solid var(--accent);
+}
+
+.ruler-tab-stop {
+  position: absolute;
+  bottom: 2px;
+  width: 7px;
+  height: 7px;
+  border-left: 2px solid var(--page-fg);
+  border-bottom: 2px solid var(--page-fg);
+  transform: translateX(-1px);
+  cursor: ew-resize;
+  z-index: 5;
+}
+
+.ruler-tab-stop.removing {
+  border-color: #dc2626;
+  opacity: 0.55;
+}
+
+/* -------------------------------------------------------------------------
+   Captions & Cross-References
+   ------------------------------------------------------------------------- */
+
+.doc-caption {
+  margin: 4pt 0 10pt;
+  font-size: 9.5pt;
+  color: var(--page-muted);
+  text-align: center;
+  transition: background-color 200ms ease, box-shadow 200ms ease;
+}
+
+.doc-caption::before {
+  content: attr(data-caption-prefix);
+  font-weight: 700;
+  margin-right: 4px;
+  color: var(--page-fg);
+}
+
+.doc-caption.caption-flash {
+  background-color: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-radius: 3px;
+}
+
+.doc-cross-ref {
+  display: inline;
+  padding: 0 3px;
+  border-radius: 3px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.doc-cross-ref:hover,
+.doc-cross-ref.ProseMirror-selectednode {
+  outline: 1px solid var(--accent);
+}
+
+/* -------------------------------------------------------------------------
+   Spellcheck Squiggles & Floating Popover
+   ------------------------------------------------------------------------- */
+
+.spellcheck-error {
+  text-decoration: wavy underline #dc2626;
+  text-decoration-skip-ink: none;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+#spellcheck-popover,
+.spellcheck-popover {
+  position: fixed;
+  z-index: 10000;
+  min-width: 190px;
+  max-width: 280px;
+  padding: 6px;
+  background: var(--popover-bg);
+  color: var(--popover-fg);
+  border: 1px solid var(--popover-border);
+  border-radius: 8px;
+  box-shadow: var(--popover-shadow);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#spellcheck-popover.hidden,
+.spellcheck-popover.hidden {
+  display: none;
+}
+
+.spellcheck-popover-header {
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--page-muted);
+  border-bottom: 1px solid var(--popover-border);
+}
+
+.spellcheck-suggestions,
+.spellcheck-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.spellcheck-suggestion-btn,
+.spellcheck-action-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--popover-fg);
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.spellcheck-suggestion-btn {
+  font-weight: 600;
+}
+
+.spellcheck-suggestion-btn:hover,
+.spellcheck-action-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.spellcheck-no-suggestions {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  color: var(--page-muted);
+  font-style: italic;
+}
+
+.spellcheck-popover-divider {
+  height: 1px;
+  background: var(--popover-border);
+  margin: 2px 0;
+}
+
+/* -------------------------------------------------------------------------
    Print Media Rules
    ------------------------------------------------------------------------- */
 
@@ -991,6 +1313,10 @@ body[data-theme='dark'] .sheet-break-band {
     padding: 0 !important;
   }
 
+  #horizontal-ruler,
+  #spellcheck-popover,
+  #page-header-strip,
+  #page-footer-strip,
   #page-metrics-badge,
   #floating-review-bar,
   .resize-handle,

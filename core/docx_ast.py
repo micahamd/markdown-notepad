@@ -20,7 +20,7 @@ try:
     from docx.opc.constants import RELATIONSHIP_TYPE as RT
     from docx.oxml import OxmlElement, parse_xml
     from docx.oxml.ns import nsdecls, qn
-    from docx.shared import Cm, Inches, Pt, RGBColor
+    from docx.shared import Cm, Inches, Pt, RGBColor, Twips
     DOCX_AVAILABLE = True
 except ImportError:
     DocxDocument = None  # type: ignore
@@ -40,6 +40,10 @@ DEFAULT_PAGE_SETUP: Dict[str, Any] = {
     'header_text': '',
     'footer_text': '',
     'show_page_numbers': True,
+    'columns': 1,
+    'different_first_page': False,
+    'margin_left_in': None,
+    'margin_right_in': None,
 }
 
 PAGE_DIMENSIONS: Dict[str, Tuple[float, float]] = {
@@ -450,6 +454,18 @@ def _extract_sectpr_orientation(sect_pr: Optional[etree._Element]) -> Optional[s
     return None
 
 
+def _extract_sectpr_columns(sect_pr: Optional[etree._Element]) -> int:
+    if sect_pr is None:
+        return 1
+    cols_el = sect_pr.find(_wtag('cols'))
+    if cols_el is None:
+        return 1
+    num = _safe_int(cols_el.get(_wtag('num')), 1)
+    if num is None:
+        return 1
+    return max(1, min(3, num))
+
+
 def _extract_hf_text_and_page_flag(xml_bytes: bytes, parser: etree.XMLParser) -> Tuple[str, bool]:
     """Extract clean header/footer text (excluding PAGE/NUMPAGES field artifacts) and detect PAGE field."""
     try:
@@ -516,21 +532,31 @@ def _extract_hf_text_and_page_flag(xml_bytes: bytes, parser: etree.XMLParser) ->
     return text, has_page_field
 
 
-def _collect_body_sect_orients(body: Optional[etree._Element]) -> List[Optional[str]]:
-    """Collect orientations for every <w:sectPr> in <w:body> in section order."""
+def _collect_body_sect_prs(body: Optional[etree._Element]) -> List[etree._Element]:
+    """Collect every <w:sectPr> element in <w:body> in section order."""
     if body is None:
         return []
-    orients: List[Optional[str]] = []
+    prs: List[etree._Element] = []
     for child in body:
         if child.tag == _wtag('p'):
             ppr = child.find(_wtag('pPr'))
             if ppr is not None:
                 sp = ppr.find(_wtag('sectPr'))
                 if sp is not None:
-                    orients.append(_extract_sectpr_orientation(sp))
+                    prs.append(sp)
         elif child.tag == _wtag('sectPr'):
-            orients.append(_extract_sectpr_orientation(child))
-    return orients
+            prs.append(child)
+    return prs
+
+
+def _collect_body_sect_orients(body: Optional[etree._Element]) -> List[Optional[str]]:
+    """Collect orientations for every <w:sectPr> in <w:body> in section order."""
+    return [_extract_sectpr_orientation(sp) for sp in _collect_body_sect_prs(body)]
+
+
+def _collect_body_sect_cols(body: Optional[etree._Element]) -> List[int]:
+    """Collect clamped column counts (1..3) for every <w:sectPr> in <w:body> in section order."""
+    return [_extract_sectpr_columns(sp) for sp in _collect_body_sect_prs(body)]
 
 
 def _parse_page_setup(
@@ -542,29 +568,57 @@ def _parse_page_setup(
 ) -> Dict[str, Any]:
     setup = copy.deepcopy(DEFAULT_PAGE_SETUP)
     sect_pr = body.find(_wtag('sectPr')) if body is not None else None
-    all_orients = _collect_body_sect_orients(body)
-    if sect_pr is not None:
-        pg_sz = sect_pr.find(_wtag('pgSz'))
+    all_sect_prs = _collect_body_sect_prs(body)
+    all_orients = [_extract_sectpr_orientation(sp) for sp in all_sect_prs]
+    all_cols = [_extract_sectpr_columns(sp) for sp in all_sect_prs]
+    first_sect_pr = all_sect_prs[0] if all_sect_prs else sect_pr
+
+    ref_sect_pr = first_sect_pr if first_sect_pr is not None else sect_pr
+    if ref_sect_pr is not None:
+        pg_sz = ref_sect_pr.find(_wtag('pgSz'))
+        if pg_sz is None and sect_pr is not None:
+            pg_sz = sect_pr.find(_wtag('pgSz'))
         if pg_sz is not None:
             w_tw = _safe_int(pg_sz.get(_wtag('w')))
             h_tw = _safe_int(pg_sz.get(_wtag('h')))
             if w_tw and h_tw:
                 setup['page_size'] = _detect_page_size(w_tw / _TWIPS_PER_INCH, h_tw / _TWIPS_PER_INCH)
-            orient = _extract_sectpr_orientation(sect_pr)
+            orient = _extract_sectpr_orientation(ref_sect_pr)
             if orient:
                 setup['orientation'] = orient
 
-        pg_mar = sect_pr.find(_wtag('pgMar'))
+        pg_mar = ref_sect_pr.find(_wtag('pgMar'))
+        if pg_mar is None and sect_pr is not None:
+            pg_mar = sect_pr.find(_wtag('pgMar'))
         if pg_mar is not None:
             left_tw = _safe_int(pg_mar.get(_wtag('left')))
+            right_tw = _safe_int(pg_mar.get(_wtag('right')))
             top_tw = _safe_int(pg_mar.get(_wtag('top')))
-            ref_tw = left_tw if left_tw is not None else top_tw
+            ref_tw = top_tw if top_tw is not None else left_tw
             if ref_tw is not None:
                 setup['margin'] = _detect_margin_name(ref_tw / _TWIPS_PER_INCH)
+            preset_in = MARGIN_INCHES.get(setup['margin'], 1.0)
+            if left_tw is not None:
+                left_in = round(left_tw / _TWIPS_PER_INCH, 4)
+                if abs(left_in - preset_in) > 0.02:
+                    setup['margin_left_in'] = left_in
+            if right_tw is not None:
+                right_in = round(right_tw / _TWIPS_PER_INCH, 4)
+                if abs(right_in - preset_in) > 0.02:
+                    setup['margin_right_in'] = right_in
 
-    # First section determines initial document orientation in multi-section docs
+        if _is_bool_prop_on(ref_sect_pr.find(_wtag('titlePg'))):
+            setup['different_first_page'] = True
+        elif sect_pr is not None and _is_bool_prop_on(sect_pr.find(_wtag('titlePg'))):
+            setup['different_first_page'] = True
+
+    # First section determines initial document orientation & columns in multi-section docs
     if all_orients and all_orients[0] in ('portrait', 'landscape'):
         setup['orientation'] = all_orients[0]
+    if all_cols:
+        setup['columns'] = all_cols[0]
+    elif sect_pr is not None:
+        setup['columns'] = _extract_sectpr_columns(sect_pr)
 
     header_parts: List[str] = []
     footer_parts: List[str] = []
@@ -810,6 +864,26 @@ def _dedupe_marks(marks: List[dict]) -> List[dict]:
     return out
 
 
+def _infer_ref_label(display: str) -> str:
+    m = re.match(r'^\s*(Figure|Table|Equation)\b', display or '', re.IGNORECASE)
+    return m.group(1).capitalize() if m else 'Figure'
+
+
+def _parse_field_ref(instr: str) -> Optional[str]:
+    m = re.match(r'^\s*REF\s+(?:"([^"]+)"|([^\s\\]+))(?:\s|$)', instr or '', re.IGNORECASE)
+    if not m:
+        return None
+    return (m.group(1) or m.group(2) or '').strip() or None
+
+
+def _parse_field_seq(instr: str) -> Optional[str]:
+    m = re.match(r'^\s*SEQ\s+(?:"([^"]+)"|([^\s\\]+))(?:\s|$)', instr or '', re.IGNORECASE)
+    if not m:
+        return None
+    lbl = (m.group(1) or m.group(2) or '').strip()
+    return lbl if lbl.lower() in ('figure', 'table', 'equation') else None
+
+
 def _parse_paragraph_segments(
     p_el: etree._Element,
     zf: zipfile.ZipFile,
@@ -818,12 +892,17 @@ def _parse_paragraph_segments(
     cid_to_thread: Dict[str, str],
     active_comments: List[str],
     para_align: Optional[str],
+    seq_infos_out: Optional[List[Tuple[str, Optional[int]]]] = None,
 ) -> List[List[dict]]:
     """Parse a <w:p> into one or more inline node lists (splitting on page breaks)."""
     segments: List[List[dict]] = [[]]
+    field_stack: List[Dict[str, Any]] = []
 
     def _emit_inline(node: dict):
-        segments[-1].append(node)
+        if field_stack and field_stack[-1]['in_result'] and field_stack[-1]['kind'] in ('REF', 'SEQ'):
+            field_stack[-1]['result_nodes'].append(node)
+        else:
+            segments[-1].append(node)
 
     def _emit_text(txt: str, marks: List[dict]):
         if not txt:
@@ -840,6 +919,50 @@ def _parse_paragraph_segments(
         base_marks = _extract_run_marks(r_el) + extra_marks
         for child in r_el:
             tag = child.tag
+            if tag == _wtag('fldChar'):
+                ftype = (child.get(_wtag('fldCharType')) or '').lower()
+                if ftype == 'begin':
+                    field_stack.append({'instr': '', 'in_result': False, 'kind': '', 'result_nodes': []})
+                elif ftype == 'separate':
+                    if field_stack:
+                        top = field_stack[-1]
+                        top['in_result'] = True
+                        if _parse_field_ref(top['instr']):
+                            top['kind'] = 'REF'
+                        elif _parse_field_seq(top['instr']):
+                            top['kind'] = 'SEQ'
+                elif ftype == 'end':
+                    if field_stack:
+                        frame = field_stack.pop()
+                        bm = _parse_field_ref(frame['instr'])
+                        if bm:
+                            display = ''.join(
+                                n.get('text', '') for n in frame['result_nodes'] if n.get('type') == 'text'
+                            ).strip() or bm
+                            _emit_inline({
+                                'type': 'crossRef',
+                                'attrs': {
+                                    'targetId': bm,
+                                    'label': _infer_ref_label(display),
+                                    'display': display,
+                                },
+                            })
+                        else:
+                            seq_lbl = _parse_field_seq(frame['instr'])
+                            if seq_lbl and seq_infos_out is not None:
+                                num_txt = ''.join(
+                                    n.get('text', '') for n in frame['result_nodes'] if n.get('type') == 'text'
+                                ).strip()
+                                seq_infos_out.append((seq_lbl, _safe_int(num_txt)))
+                            for rn in frame['result_nodes']:
+                                _emit_inline(rn)
+                continue
+            if tag == _wtag('instrText'):
+                if field_stack and not field_stack[-1]['in_result']:
+                    field_stack[-1]['instr'] += (child.text or '')
+                continue
+            if field_stack and not field_stack[-1]['in_result']:
+                continue
             if tag in (_wtag('t'), _wtag('delText')):
                 _emit_text(child.text or '', base_marks)
             elif tag == _wtag('tab'):
@@ -908,7 +1031,26 @@ def _parse_paragraph_segments(
                     },
                 }
                 _walk_container(child, extra_marks + [del_mark])
-            elif tag in (_wtag('sdt'), _wtag('sdtContent'), _wtag('fldSimple'), _wtag('smartTag')):
+            elif tag == _wtag('fldSimple'):
+                instr_s = child.get(_wtag('instr')) or ''
+                bm = _parse_field_ref(instr_s)
+                if bm:
+                    display = ''.join(t.text or '' for t in child.findall(f'.//{_wtag("t")}')).strip() or bm
+                    _emit_inline({
+                        'type': 'crossRef',
+                        'attrs': {
+                            'targetId': bm,
+                            'label': _infer_ref_label(display),
+                            'display': display,
+                        },
+                    })
+                    continue
+                seq_lbl = _parse_field_seq(instr_s)
+                if seq_lbl and seq_infos_out is not None:
+                    num_txt = ''.join(t.text or '' for t in child.findall(f'.//{_wtag("t")}')).strip()
+                    seq_infos_out.append((seq_lbl, _safe_int(num_txt)))
+                _walk_container(child, extra_marks)
+            elif tag in (_wtag('sdt'), _wtag('sdtContent'), _wtag('smartTag')):
                 _walk_container(child, extra_marks)
 
     _walk_container(p_el, [])
@@ -963,6 +1105,39 @@ def _extract_para_attrs(p_el: etree._Element) -> Tuple[Dict[str, Any], Optional[
                 ilvl = _safe_int(ilvl_el.get(_wtag('val')) if ilvl_el is not None else None, 0) or 0
                 num_info = (nid, ilvl)
 
+        ind_el = ppr.find(_wtag('ind'))
+        if ind_el is not None:
+            left_tw = _safe_int(ind_el.get(_wtag('left')) or ind_el.get(_wtag('start')))
+            if left_tw is not None and left_tw > 0:
+                left_px = round(left_tw / 15.0)
+                if left_px > 0:
+                    attrs['leftIndent'] = left_px
+            first_tw = _safe_int(ind_el.get(_wtag('firstLine')))
+            hang_tw = _safe_int(ind_el.get(_wtag('hanging')))
+            if first_tw is not None and first_tw > 0:
+                first_px = round(first_tw / 15.0)
+                if first_px > 0:
+                    attrs['firstLineIndent'] = first_px
+            elif hang_tw is not None and hang_tw > 0:
+                hang_px = round(hang_tw / 15.0)
+                if hang_px > 0:
+                    attrs['firstLineIndent'] = -hang_px
+
+        tabs_el = ppr.find(_wtag('tabs'))
+        if tabs_el is not None:
+            stops: List[int] = []
+            for tab_el in tabs_el.findall(_wtag('tab')):
+                tval = (tab_el.get(_wtag('val')) or 'left').strip().lower()
+                if tval == 'clear':
+                    continue
+                pos_tw = _safe_int(tab_el.get(_wtag('pos')))
+                if pos_tw is not None and pos_tw > 0:
+                    px = round(pos_tw / 15.0)
+                    if px > 0 and px not in stops:
+                        stops.append(px)
+            if stops:
+                attrs['tabStops'] = sorted(stops)
+
         sect_pr = ppr.find(_wtag('sectPr'))
         if sect_pr is not None:
             has_sect_break = True
@@ -1015,6 +1190,94 @@ def _extract_para_format_hints(p_el: etree._Element) -> Dict[str, Any]:
     return hints
 
 
+def _strip_inline_prefix(inline_nodes: List[dict], prefix_len: int) -> List[dict]:
+    """Strip ``prefix_len`` characters from leading text nodes while preserving marks."""
+    if prefix_len <= 0:
+        return list(inline_nodes)
+    rem = prefix_len
+    out: List[dict] = []
+    for node in inline_nodes:
+        if rem > 0 and node.get('type') == 'text':
+            txt = node.get('text', '')
+            if len(txt) <= rem:
+                rem -= len(txt)
+                continue
+            trimmed = dict(node)
+            trimmed['text'] = txt[rem:]
+            rem = 0
+            out.append(trimmed)
+        else:
+            rem = 0
+            out.append(node)
+    return out
+
+
+def _try_make_caption_block(
+    inline_nodes: List[dict],
+    style_name: str,
+    seq_infos: List[Tuple[str, Optional[int]]],
+    para_bookmarks: List[str],
+    cap_auto_counter: List[int],
+    cap_label_counters: Dict[str, int],
+) -> Optional[dict]:
+    """Return a caption ProseMirror block if paragraph carries a SEQ field or Caption style prefix."""
+    leading_parts: List[str] = []
+    for n in inline_nodes:
+        if n.get('type') == 'text':
+            leading_parts.append(n.get('text', ''))
+        else:
+            break
+    leading_text = ''.join(leading_parts)
+
+    seq_match = next(
+        ((lbl.strip().capitalize(), num) for lbl, num in seq_infos if lbl.strip().lower() in ('figure', 'table', 'equation')),
+        None,
+    )
+    if seq_match is not None:
+        label, seq_num = seq_match
+        m_pref = re.match(
+            r'^(?:(Figure|Table|Equation)\s+)?(\d+)\s*(?:[:.\-–—]\s*|\s+)?',
+            leading_text,
+            re.IGNORECASE,
+        )
+        if m_pref:
+            if m_pref.group(1):
+                label = m_pref.group(1).capitalize()
+            number = int(m_pref.group(2)) if m_pref.group(2) else (seq_num or 1)
+            body_nodes = _strip_inline_prefix(inline_nodes, m_pref.end())
+        else:
+            number = seq_num if seq_num is not None else (cap_label_counters.get(label, 0) + 1)
+            body_nodes = list(inline_nodes)
+    elif (style_name or '').strip().lower() == 'caption':
+        m_cap = re.match(r'^(Figure|Table|Equation)\s+(\d+)\s*:\s*', leading_text, re.IGNORECASE)
+        if not m_cap:
+            return None
+        label = m_cap.group(1).capitalize()
+        number = int(m_cap.group(2))
+        body_nodes = _strip_inline_prefix(inline_nodes, m_cap.end())
+    else:
+        return None
+
+    cap_label_counters[label] = max(cap_label_counters.get(label, 0), number)
+    if para_bookmarks:
+        caption_id = para_bookmarks[0]
+    else:
+        caption_id = f'cap-{cap_auto_counter[0]}'
+        cap_auto_counter[0] += 1
+
+    blk: Dict[str, Any] = {
+        'type': 'caption',
+        'attrs': {
+            'label': label,
+            'captionId': caption_id,
+            'number': number,
+        },
+    }
+    if body_nodes:
+        blk['content'] = body_nodes
+    return blk
+
+
 def _make_paragraph_or_image_blocks(
     inline_nodes: List[dict],
     para_attrs: Dict[str, Any],
@@ -1027,31 +1290,31 @@ def _make_paragraph_or_image_blocks(
         if len(inline_nodes) == 1:
             return 'image', inline_nodes[0]
 
+    def _copy_heading_attrs(base: Dict[str, Any]) -> Dict[str, Any]:
+        for k in ('textAlign', 'leftIndent', 'firstLineIndent', 'tabStops'):
+            if k in para_attrs:
+                base[k] = para_attrs[k]
+        return base
+
     sn = (style_name or '').strip().lower()
     m_h = re.match(r'^heading\s*([1-6])$', sn)
     if m_h:
         level = int(m_h.group(1))
-        h_attrs: Dict[str, Any] = {'level': level}
-        if 'textAlign' in para_attrs:
-            h_attrs['textAlign'] = para_attrs['textAlign']
+        h_attrs = _copy_heading_attrs({'level': level})
         blk: Dict[str, Any] = {'type': 'heading', 'attrs': h_attrs}
         if inline_nodes:
             blk['content'] = inline_nodes
         return 'heading', blk
 
     if sn == 'title':
-        h_attrs = {'level': 1}
-        if 'textAlign' in para_attrs:
-            h_attrs['textAlign'] = para_attrs['textAlign']
+        h_attrs = _copy_heading_attrs({'level': 1})
         blk = {'type': 'heading', 'attrs': h_attrs}
         if inline_nodes:
             blk['content'] = inline_nodes
         return 'heading', blk
 
     if sn == 'subtitle':
-        h_attrs = {'level': 2}
-        if 'textAlign' in para_attrs:
-            h_attrs['textAlign'] = para_attrs['textAlign']
+        h_attrs = _copy_heading_attrs({'level': 2})
         blk = {'type': 'heading', 'attrs': h_attrs}
         if inline_nodes:
             blk['content'] = inline_nodes
@@ -1318,6 +1581,7 @@ def _parse_block_children(
     active_comments: List[str],
     section_orients: Optional[List[Optional[str]]] = None,
     style_num_prs: Optional[Dict[str, Tuple[str, int]]] = None,
+    section_cols: Optional[List[int]] = None,
 ) -> List[dict]:
     blocks: List[dict] = []
     # Stack of active nested lists: [(list_type, ilvl, list_node)]
@@ -1325,13 +1589,24 @@ def _parse_block_children(
     active_bq: Optional[dict] = None
     active_code: Optional[dict] = None
     sect_idx = [0]
+    pending_bookmarks: List[str] = []
+    cap_auto_counter = [1]
+    cap_label_counters: Dict[str, int] = {}
 
-    def _next_section_orient(fallback: str) -> Optional[str]:
+    def _next_section_attrs(fallback: str) -> Dict[str, Any]:
         idx = sect_idx[0]
         sect_idx[0] += 1
-        if section_orients and (idx + 1) < len(section_orients):
-            return section_orients[idx + 1] or None
-        return fallback or None
+        orient = (
+            (section_orients[idx + 1] or None)
+            if section_orients and (idx + 1) < len(section_orients)
+            else (fallback or None)
+        )
+        cols = (
+            section_cols[idx + 1]
+            if section_cols and (idx + 1) < len(section_cols)
+            else 1
+        )
+        return {'orientation': orient, 'columns': cols, 'breakType': 'nextPage'}
 
     def _flush_lists():
         list_stack.clear()
@@ -1382,7 +1657,18 @@ def _parse_block_children(
                 active_comments.remove(tid)
             continue
 
+        if tag == _wtag('bookmarkStart'):
+            bname = (child.get(_wtag('name')) or '').strip()
+            if bname and not bname.startswith('_') and bname not in pending_bookmarks:
+                pending_bookmarks.append(bname)
+            continue
+
+        if tag == _wtag('bookmarkEnd'):
+            pending_bookmarks.clear()
+            continue
+
         if tag == _wtag('tbl'):
+            pending_bookmarks.clear()
             _flush_lists()
             _flush_bq()
             _flush_code()
@@ -1397,6 +1683,13 @@ def _parse_block_children(
         if tag != _wtag('p'):
             continue
 
+        para_bookmarks: List[str] = list(pending_bookmarks)
+        pending_bookmarks.clear()
+        for bm_el in child.findall(f'.//{_wtag("bookmarkStart")}'):
+            bname = (bm_el.get(_wtag('name')) or '').strip()
+            if bname and not bname.startswith('_') and bname not in para_bookmarks:
+                para_bookmarks.append(bname)
+
         para_attrs, style_id, num_info, sect_break_orient = _extract_para_attrs(child)
         para_hints = _extract_para_format_hints(child)
         style_name = styles.get(style_id or '', style_id or '')
@@ -1406,6 +1699,7 @@ def _parse_block_children(
             sn_l = style_name.lower()
             if sn_l.startswith('list bullet') or sn_l.startswith('list number'):
                 num_info = ('__style__', 0)
+        seq_infos: List[Tuple[str, Optional[int]]] = []
         segments = _parse_paragraph_segments(
             child,
             zf,
@@ -1414,12 +1708,15 @@ def _parse_block_children(
             cid_to_thread,
             active_comments,
             para_attrs.get('textAlign'),
+            seq_infos_out=seq_infos,
         )
 
         # Check if this paragraph is a list item
         if num_info is not None:
             _flush_bq()
             _flush_code()
+            for ik in ('leftIndent', 'firstLineIndent', 'tabStops'):
+                para_attrs.pop(ik, None)
             num_id, ilvl = num_info
             list_type = numbering.get(num_id, {}).get(ilvl)
             if not list_type:
@@ -1442,7 +1739,7 @@ def _parse_block_children(
                 _flush_lists()
                 blocks.append({
                     'type': 'sectionBreak',
-                    'attrs': {'orientation': _next_section_orient(sect_break_orient), 'breakType': 'nextPage'},
+                    'attrs': _next_section_attrs(sect_break_orient),
                 })
             continue
 
@@ -1457,6 +1754,16 @@ def _parse_block_children(
             # If this was an empty paragraph whose only purpose was a page break or sectPr break
             if not seg and (len(segments) > 1 or sect_break_orient is not None):
                 continue
+
+            if seg_idx == 0:
+                cap_blk = _try_make_caption_block(
+                    seg, style_name, seq_infos, para_bookmarks, cap_auto_counter, cap_label_counters
+                )
+                if cap_blk is not None:
+                    _flush_bq()
+                    _flush_code()
+                    blocks.append(cap_blk)
+                    continue
 
             kind, blk = _make_paragraph_or_image_blocks(
                 seg, dict(para_attrs), style_name, para_hints=para_hints
@@ -1489,7 +1796,7 @@ def _parse_block_children(
             _flush_code()
             blocks.append({
                 'type': 'sectionBreak',
-                'attrs': {'orientation': _next_section_orient(sect_break_orient), 'breakType': 'nextPage'},
+                'attrs': _next_section_attrs(sect_break_orient),
             })
 
     return blocks
@@ -1518,6 +1825,7 @@ def docx_to_prosemirror(docx_path: str) -> dict:
         body = doc_root.find(_wtag('body'))
         page_setup = _parse_page_setup(zf, names, parser, body, rels)
         section_orients = _collect_body_sect_orients(body)
+        section_cols = _collect_body_sect_cols(body)
 
         active_comments: List[str] = []
         blocks: List[dict] = []
@@ -1526,6 +1834,7 @@ def docx_to_prosemirror(docx_path: str) -> dict:
                 body, zf, names, rels, numbering, styles, cid_to_thread, active_comments,
                 section_orients=section_orients,
                 style_num_prs=style_num_prs,
+                section_cols=section_cols,
             )
 
     if not blocks:
@@ -1542,7 +1851,13 @@ def docx_to_prosemirror(docx_path: str) -> dict:
 # ProseMirror -> DOCX Helpers
 # ---------------------------------------------------------------------------
 
-def _configure_docx_section(section, page_setup: dict, orientation_override: Optional[str] = None):
+def _configure_docx_section(
+    section,
+    page_setup: dict,
+    orientation_override: Optional[str] = None,
+    columns_override: Optional[int] = None,
+    apply_title_pg: bool = False,
+):
     ps_raw = str(page_setup.get('page_size') or 'Letter').strip().lower()
     ps_name = _PAGE_SIZE_CANON.get(ps_raw, 'Letter')
     w_in, h_in = PAGE_DIMENSIONS.get(ps_name, (8.5, 11.0))
@@ -1550,6 +1865,17 @@ def _configure_docx_section(section, page_setup: dict, orientation_override: Opt
     mg_raw = str(page_setup.get('margin') or 'Normal').strip().lower()
     mg_name = _MARGIN_CANON.get(mg_raw, 'Normal')
     m_in = MARGIN_INCHES.get(mg_name, 1.0)
+
+    raw_ml = page_setup.get('margin_left_in')
+    raw_mr = page_setup.get('margin_right_in')
+    try:
+        left_in = max(0.25, min(4.0, float(raw_ml))) if raw_ml is not None else m_in
+    except (TypeError, ValueError):
+        left_in = m_in
+    try:
+        right_in = max(0.25, min(4.0, float(raw_mr))) if raw_mr is not None else m_in
+    except (TypeError, ValueError):
+        right_in = m_in
 
     raw_ori = orientation_override or page_setup.get('orientation') or 'portrait'
     orient = 'landscape' if str(raw_ori).strip().lower() == 'landscape' else 'portrait'
@@ -1565,14 +1891,49 @@ def _configure_docx_section(section, page_setup: dict, orientation_override: Opt
     section.page_height = Inches(eff_h)
     section.top_margin = Inches(m_in)
     section.bottom_margin = Inches(m_in)
-    section.left_margin = Inches(m_in)
-    section.right_margin = Inches(m_in)
-    return max(1.0, eff_w - 2.0 * m_in)
+    section.left_margin = Inches(left_in)
+    section.right_margin = Inches(right_in)
+
+    raw_cols = columns_override if columns_override is not None else page_setup.get('columns')
+    try:
+        cols = max(1, min(3, int(raw_cols or 1)))
+    except (TypeError, ValueError):
+        cols = 1
+
+    sect_pr = section._sectPr
+    for existing in sect_pr.findall(qn('w:cols')):
+        sect_pr.remove(existing)
+    if cols > 1:
+        cols_el = OxmlElement('w:cols')
+        cols_el.set(qn('w:num'), str(cols))
+        cols_el.set(qn('w:space'), '720')
+        if hasattr(sect_pr, 'insert_element_before'):
+            sect_pr.insert_element_before(
+                cols_el,
+                'w:formProt', 'w:vAlign', 'w:noEndnote', 'w:titlePg',
+                'w:textDirection', 'w:bidi', 'w:rtlGutter', 'w:docGrid',
+                'w:printerSettings', 'w:sectPrChange',
+            )
+        else:
+            sect_pr.append(cols_el)
+
+    if apply_title_pg:
+        section.different_first_page_header_footer = bool(page_setup.get('different_first_page', False))
+    else:
+        section.different_first_page_header_footer = False
+
+    return max(1.0, eff_w - left_in - right_in)
 
 
-def _append_ooxml_field(paragraph, field_name: str):
-    """Append a real Word OOXML field (e.g. PAGE, NUMPAGES) to paragraph."""
+def _append_ooxml_field(
+    paragraph,
+    field_name: str,
+    default_value: str = '1',
+    rpr: Optional[OxmlElement] = None,
+):
+    """Append a real Word OOXML field (e.g. PAGE, NUMPAGES, SEQ, REF) to paragraph."""
     p_el = paragraph._p
+    val_str = str(default_value)
     for ftype in ('begin', 'separate', 'end'):
         if ftype == 'separate':
             r_instr = OxmlElement('w:r')
@@ -1590,8 +1951,12 @@ def _append_ooxml_field(paragraph, field_name: str):
 
         if ftype == 'separate':
             r_val = OxmlElement('w:r')
+            if rpr is not None:
+                r_val.append(copy.deepcopy(rpr))
             t_el = OxmlElement('w:t')
-            t_el.text = '1'
+            if val_str != val_str.strip():
+                t_el.set(qn('xml:space'), 'preserve')
+            t_el.text = val_str
             r_val.append(t_el)
             p_el.append(r_val)
 
@@ -1954,6 +2319,21 @@ def _apply_paragraph_attrs(paragraph, attrs: Optional[dict]):
     if isinstance(sa, (int, float)) and sa >= 0:
         paragraph.paragraph_format.space_after = Pt(float(sa))
 
+    left_ind = attrs.get('leftIndent')
+    if isinstance(left_ind, (int, float)) and not isinstance(left_ind, bool) and left_ind > 0:
+        paragraph.paragraph_format.left_indent = Twips(int(round(float(left_ind) * 15.0)))
+
+    first_ind = attrs.get('firstLineIndent')
+    if isinstance(first_ind, (int, float)) and not isinstance(first_ind, bool) and first_ind != 0:
+        paragraph.paragraph_format.first_line_indent = Twips(int(round(float(first_ind) * 15.0)))
+
+    tab_stops = attrs.get('tabStops')
+    if isinstance(tab_stops, list):
+        for stop in tab_stops:
+            pos_px = stop.get('pos') if isinstance(stop, dict) else stop
+            if isinstance(pos_px, (int, float)) and not isinstance(pos_px, bool) and pos_px > 0:
+                paragraph.paragraph_format.tab_stops.add_tab_stop(Twips(int(round(float(pos_px) * 15.0))))
+
 
 def _close_open_comments(comment_ctx: Optional[dict], fallback_paragraph=None):
     """Close any open comment ranges on the last rendered paragraph (or fallback)."""
@@ -2033,6 +2413,18 @@ def _render_inline_nodes(
             run = paragraph.add_run(latex)
             run.font.name = 'Cambria Math'
             run.italic = True
+            if comment_ctx is not None:
+                comment_ctx['last_paragraph'] = paragraph
+        elif ntype == 'crossRef':
+            _sync_comments(st['comments'])
+            cr_attrs = node.get('attrs') or {}
+            target_id = str(cr_attrs.get('targetId') or '').strip()
+            display = str(cr_attrs.get('display') or cr_attrs.get('label') or target_id or 'Reference')
+            safe_bm = re.sub(r'[^A-Za-z0-9_]', '_', target_id) if target_id else 'ref'
+            if not safe_bm:
+                safe_bm = 'ref'
+            rpr = _build_ooxml_rpr(st, defaults=defaults)
+            _append_ooxml_field(paragraph, f'REF {safe_bm} \\h', default_value=display, rpr=rpr)
             if comment_ctx is not None:
                 comment_ctx['last_paragraph'] = paragraph
 
@@ -2370,6 +2762,13 @@ def _populate_table(
             elif btype == 'mathBlock':
                 p = _next_cell_paragraph()
                 _render_math_block_paragraph(p, blk)
+            elif btype == 'caption':
+                p = _next_cell_paragraph()
+                try:
+                    p.style = 'Caption'
+                except KeyError:
+                    pass
+                _render_caption_paragraph(p, blk, comment_ctx, tc_counter, cell_width)
             elif btype == 'image':
                 p = _next_cell_paragraph()
                 _render_image_block_paragraph(p, blk.get('attrs') or {}, cell_width)
@@ -2393,6 +2792,59 @@ def _populate_table(
         _close_open_comments(comment_ctx)
 
 
+def _render_caption_paragraph(
+    p,
+    node: dict,
+    comment_ctx: Optional[dict],
+    tc_counter: List[int],
+    max_width_in: float,
+    bm_counter: Optional[List[int]] = None,
+    cap_counters: Optional[Dict[str, int]] = None,
+):
+    """Render a caption block node into a Caption-styled paragraph with bookmark and SEQ field."""
+    attrs = node.get('attrs') or {}
+    raw_label = str(attrs.get('label') or 'Figure').strip()
+    label = raw_label.capitalize() if raw_label.lower() in ('figure', 'table', 'equation') else (raw_label or 'Figure')
+
+    if cap_counters is None:
+        cap_counters = {}
+    raw_num = attrs.get('number')
+    if raw_num is not None:
+        try:
+            number = max(1, int(raw_num))
+        except (TypeError, ValueError):
+            number = cap_counters.get(label, 0) + 1
+    else:
+        number = cap_counters.get(label, 0) + 1
+    cap_counters[label] = max(cap_counters.get(label, 0), number)
+
+    if bm_counter is not None:
+        bm_id = bm_counter[0]
+        bm_counter[0] += 1
+    else:
+        bm_id = tc_counter[0]
+        tc_counter[0] += 1
+
+    caption_id = str(attrs.get('captionId') or f'cap-{bm_id}')
+    safe_bm = re.sub(r'[^A-Za-z0-9_]', '_', caption_id) or f'cap_{bm_id}'
+
+    _apply_paragraph_attrs(p, attrs)
+
+    bm_start = OxmlElement('w:bookmarkStart')
+    bm_start.set(qn('w:id'), str(bm_id))
+    bm_start.set(qn('w:name'), safe_bm)
+    p._p.append(bm_start)
+
+    p.add_run(f'{label} ')
+    _append_ooxml_field(p, f'SEQ {label} \\* ARABIC', default_value=str(number))
+    p.add_run(': ')
+    _render_inline_nodes(p, node.get('content') or [], comment_ctx, tc_counter, max_width_in)
+
+    bm_end = OxmlElement('w:bookmarkEnd')
+    bm_end.set(qn('w:id'), str(bm_id))
+    p._p.append(bm_end)
+
+
 def _populate_blocks(
     doc,
     blocks: List[dict],
@@ -2403,7 +2855,13 @@ def _populate_blocks(
     accent_hex: str = '#5b21b6',
 ):
     cur_orient = str(page_setup.get('orientation') or 'portrait').strip().lower()
+    try:
+        cur_cols = max(1, min(3, int(page_setup.get('columns') or 1)))
+    except (TypeError, ValueError):
+        cur_cols = 1
     cur_width = usable_width_in
+    bm_counter = [1]
+    cap_counters: Dict[str, int] = {}
 
     for node in blocks or ():
         if not isinstance(node, dict):
@@ -2461,18 +2919,44 @@ def _populate_blocks(
         elif ntype == 'sectionBreak':
             raw_req = attrs.get('orientation')
             req_orient = raw_req if raw_req in ('portrait', 'landscape') else cur_orient
+            raw_cols = attrs.get('columns')
+            try:
+                req_cols = max(1, min(3, int(raw_cols))) if raw_cols is not None else cur_cols
+            except (TypeError, ValueError):
+                req_cols = cur_cols
             new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
-            cur_width = _configure_docx_section(new_sec, page_setup, orientation_override=req_orient)
+            cur_width = _configure_docx_section(
+                new_sec,
+                page_setup,
+                orientation_override=req_orient,
+                columns_override=req_cols,
+            )
             cur_orient = req_orient
+            cur_cols = req_cols
 
         elif ntype == 'pageBreak':
             req_orient = attrs.get('orientation')
             if req_orient in ('portrait', 'landscape') and req_orient != cur_orient:
                 new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
-                cur_width = _configure_docx_section(new_sec, page_setup, orientation_override=req_orient)
+                cur_width = _configure_docx_section(
+                    new_sec,
+                    page_setup,
+                    orientation_override=req_orient,
+                    columns_override=cur_cols,
+                )
                 cur_orient = req_orient
             else:
                 doc.add_page_break()
+
+        elif ntype == 'caption':
+            try:
+                p = doc.add_paragraph(style='Caption')
+            except KeyError:
+                p = doc.add_paragraph()
+            _render_caption_paragraph(
+                p, node, comment_ctx, tc_counter, cur_width,
+                bm_counter=bm_counter, cap_counters=cap_counters,
+            )
 
         elif ntype == 'image':
             p = doc.add_paragraph()
@@ -2510,7 +2994,7 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
                 page_setup[k] = v
 
     doc = DocxDocument()
-    usable_width_in = _configure_docx_section(doc.sections[0], page_setup)
+    usable_width_in = _configure_docx_section(doc.sections[0], page_setup, apply_title_pg=True)
     _apply_header_footer(doc.sections[0], page_setup)
 
     normal_style = doc.styles['Normal']
