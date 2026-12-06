@@ -1207,6 +1207,16 @@ class NoteProcessorWindow(QMainWindow):
 
         if hasattr(tab, "selectionStateChanged"):
             tab.selectionStateChanged.connect(lambda st, t=tab: _sync_sheet_state(st))
+        if hasattr(tab, "activeSheetChanged"):
+            def _on_active_ws_changed(ws_name: str, t=tab) -> None:
+                _sync_sheet_state(None)
+                if self._current_sheet_tab() is t:
+                    if hasattr(self.ai_dock, "_schedule_context_refresh"):
+                        self.ai_dock._schedule_context_refresh(30)
+                    if hasattr(self, "statusBar"):
+                        self.statusBar().showMessage(f"Active Worksheet: {ws_name}", 2500)
+
+            tab.activeSheetChanged.connect(_on_active_ws_changed)
         if hasattr(tab, "aiReferSelectionRequested"):
             tab.aiReferSelectionRequested.connect(
                 lambda ref_text, mode, t=tab: self._handle_sheet_ai_refer(t, ref_text, mode)
@@ -1547,7 +1557,14 @@ class NoteProcessorWindow(QMainWindow):
             if old_key != new_key and hasattr(self.ai_dock, "migrate_document_key"):
                 self.ai_dock.migrate_document_key(old_key, new_key)
             self.ai_dock.on_active_document_changed(new_key, is_spreadsheet=True)
-            self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
+            saved_ext = os.path.splitext(out_path)[1].lower()
+            if saved_ext in (".csv", ".tsv") and hasattr(tab, "sheet_count") and tab.sheet_count() > 1:
+                self.statusBar().showMessage(
+                    f"Saved active sheet '{tab.active_sheet_name()}' to {os.path.basename(out_path)}",
+                    5000,
+                )
+            else:
+                self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return ok
 
     def export_pdf(self) -> None:
@@ -2561,6 +2578,7 @@ class NoteProcessorWindow(QMainWindow):
                     CommandEntry("sheet.insert_col", "Insert Column Left", "Spreadsheet", "", lambda s=active_sheet: s.insert_col_left(), "add column"),
                     CommandEntry("sheet.autofit", "Auto-Fit Columns", "Spreadsheet", "", lambda s=active_sheet: s.auto_fit_columns(), "width resize"),
                     CommandEntry("sheet.freeze", "Toggle Freeze Top Row", "Spreadsheet", "", lambda s=active_sheet: s.toggle_freeze_top_row(), "freeze header"),
+                    CommandEntry("sheet.add_sheet", "Add Worksheet", "Spreadsheet", "", lambda s=active_sheet: s.add_sheet(), "new tab sheet worksheet"),
                     CommandEntry("sheet.ai_refer", "Refer Selection in AI Chat", "AI", "", lambda s=active_sheet: self._handle_sheet_ai_refer(s, s.get_ai_selection_reference_text("refer"), "refer"), "cell column row reference"),
                     CommandEntry("sheet.ai_populate", "Ask AI to Populate Selection...", "AI", "", lambda s=active_sheet: self._handle_sheet_ai_refer(s, s.get_ai_selection_reference_text("populate"), "populate"), "populate fill cells"),
                 ]

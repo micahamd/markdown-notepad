@@ -7,10 +7,13 @@ Reuses the headless ``FormulaEngine``, coordinate utilities, and
 
 from __future__ import annotations
 
+import copy
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from PySide6.QtCore import (
     QAbstractTableModel,
@@ -32,11 +35,13 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
+    QTabBar,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -53,7 +58,9 @@ if _ROOT_DIR not in sys.path:
 from core.spreadsheet_io import (  # noqa: E402
     engine_to_markdown_table,
     load_spreadsheet_to_engine,
+    load_workbook_to_engines,
     save_engine_to_spreadsheet,
+    save_workbook_to_spreadsheet,
 )
 from spreadsheet_tab import (  # noqa: E402
     FormulaEngine,
@@ -445,6 +452,26 @@ class FormulaTableModel(QAbstractTableModel):
             self.engine.recalculate_all()
         self.endResetModel()
 
+    def swap_worksheet(
+        self,
+        engine: FormulaEngine,
+        rows: int,
+        cols: int,
+        undo_stack: List[Dict[str, Any]],
+        redo_stack: List[Dict[str, Any]],
+    ) -> None:
+        """Swap the active worksheet engine and undo/redo buffers without clearing them."""
+        self.beginResetModel()
+        self.engine = engine
+        self._rows = max(1, int(rows))
+        self._cols = max(1, int(cols))
+        self._undo_stack = undo_stack
+        self._redo_stack = redo_stack
+        self._display_cache.clear()
+        if self.engine.raw_cells and not self.engine.computed_values:
+            self.engine.recalculate_all()
+        self.endResetModel()
+
     def set_cells_batch(self, updates: Dict[Tuple[int, int], str]) -> int:
         if not updates:
             return 0
@@ -776,6 +803,7 @@ class _SpreadsheetDiffQtDialog(QDialog):
         engine: FormulaEngine,
         patches: Dict[str, str],
         dark: bool = False,
+        sheet_resolver: Optional[Callable[[str], Optional[FormulaEngine]]] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Preview AI Spreadsheet Changes")
@@ -784,10 +812,18 @@ class _SpreadsheetDiffQtDialog(QDialog):
         self._engine = engine
         self._patches = patches
         self._dark = bool(dark)
+        self._sheet_resolver = sheet_resolver
         self._rows_meta: List[Tuple[str, str, str]] = []
         self._selected: Dict[str, str] = {}
 
         self._setup_ui()
+
+    def _resolve_target_engine(self, coord_str: str) -> Tuple[Optional[FormulaEngine], str]:
+        sheet_name, inner_coord = SpreadsheetPatchParser.split_sheet_qualified_ref(coord_str)
+        if sheet_name is not None:
+            eng = self._sheet_resolver(sheet_name) if self._sheet_resolver is not None else None
+            return eng, inner_coord
+        return self._engine, inner_coord
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -796,8 +832,9 @@ class _SpreadsheetDiffQtDialog(QDialog):
         new_count = 0
         overwrite_count = 0
         for coord_str in self._patches:
-            pos = parse_cell_ref(coord_str)
-            old_raw = self._engine.get_raw(pos[0], pos[1]) if pos else ""
+            target_eng, inner_coord = self._resolve_target_engine(coord_str)
+            pos = parse_cell_ref(inner_coord)
+            old_raw = target_eng.get_raw(pos[0], pos[1]) if (target_eng is not None and pos) else ""
             if old_raw == "":
                 new_count += 1
             else:
@@ -817,19 +854,47 @@ class _SpreadsheetDiffQtDialog(QDialog):
         hdr.addWidget(self.empty_only_cb)
         layout.addLayout(hdr)
 
-        # Compute preview values on a temporary FormulaEngine
-        preview_eng = FormulaEngine()
-        preview_eng.raw_cells = dict(self._engine.raw_cells)
-        preview_eng.cell_styles = {k: dict(v) for k, v in self._engine.cell_styles.items()}
-        for coord_str, val in self._patches.items():
-            pos = parse_cell_ref(coord_str)
-            if pos:
-                preview_eng.set_cell(pos[0], pos[1], val)
-        preview_eng.recalculate_all()
+        # Compute preview values on cloned temporary FormulaEngines linked to a preview resolver
+        def _clone_engine(src: FormulaEngine) -> FormulaEngine:
+            cloned = FormulaEngine()
+            cloned.raw_cells = dict(src.raw_cells)
+            cloned.cell_styles = {k: dict(v) for k, v in src.cell_styles.items()}
+            return cloned
 
-        def _sort_key(item: Tuple[str, str]) -> Tuple[int, int]:
-            pos = parse_cell_ref(item[0])
-            return pos if pos else (999999, 999999)
+        preview_clones: Dict[int, FormulaEngine] = {
+            id(self._engine): _clone_engine(self._engine)
+        }
+        for coord_str, val in self._patches.items():
+            target_eng, inner_coord = self._resolve_target_engine(coord_str)
+            if target_eng is None:
+                continue
+            p_eng = preview_clones.get(id(target_eng))
+            if p_eng is None:
+                p_eng = _clone_engine(target_eng)
+                preview_clones[id(target_eng)] = p_eng
+            pos = parse_cell_ref(inner_coord)
+            if pos:
+                p_eng.set_cell(pos[0], pos[1], val)
+
+        preview_eval_stack: Set[Tuple[int, int, int]] = set()
+
+        def _preview_resolver(name: str) -> Optional[FormulaEngine]:
+            if self._sheet_resolver is None:
+                return None
+            orig = self._sheet_resolver(name)
+            if orig is None:
+                return None
+            return preview_clones.get(id(orig), orig)
+
+        for p_eng in preview_clones.values():
+            p_eng.set_workbook_context(_preview_resolver, preview_eval_stack)
+        for p_eng in preview_clones.values():
+            p_eng.recalculate_all()
+
+        def _sort_key(item: Tuple[str, str]) -> Tuple[str, int, int]:
+            sheet_name, inner_coord = SpreadsheetPatchParser.split_sheet_qualified_ref(item[0])
+            pos = parse_cell_ref(inner_coord)
+            return (sheet_name or "", pos[0] if pos else 999999, pos[1] if pos else 999999)
 
         sorted_items = sorted(self._patches.items(), key=_sort_key)
 
@@ -848,11 +913,13 @@ class _SpreadsheetDiffQtDialog(QDialog):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
 
         for r_idx, (coord_str, new_val) in enumerate(sorted_items):
-            pos = parse_cell_ref(coord_str)
-            old_raw = self._engine.get_raw(pos[0], pos[1]) if pos else ""
-            comp_val = preview_eng.get_value(pos[0], pos[1]) if pos else ""
+            target_eng, inner_coord = self._resolve_target_engine(coord_str)
+            pos = parse_cell_ref(inner_coord)
+            old_raw = target_eng.get_raw(pos[0], pos[1]) if (target_eng is not None and pos) else ""
+            p_eng = preview_clones.get(id(target_eng)) if target_eng is not None else None
+            comp_val = p_eng.get_value(pos[0], pos[1]) if (p_eng is not None and pos) else ""
             comp_str = format_cell_display(
-                comp_val, preview_eng.cell_styles.get(pos, {}) if pos else None
+                comp_val, p_eng.cell_styles.get(pos, {}) if (p_eng is not None and pos) else None
             )
 
             chk_item = QTableWidgetItem()
@@ -993,6 +1060,18 @@ class _SpreadsheetTableView(QTableView):
 # =============================================================================
 
 
+@dataclass
+class _WorksheetState:
+    name: str
+    engine: FormulaEngine
+    meta: Dict[str, Any] = field(default_factory=dict)
+    rows: int = 200
+    cols: int = 26
+    undo_stack: List[Dict[str, Any]] = field(default_factory=list)
+    redo_stack: List[Dict[str, Any]] = field(default_factory=list)
+    last_cursor: Tuple[int, int] = (0, 0)
+
+
 class QtSpreadsheetTab(QWidget):
     """Standalone PySide6 spreadsheet editor tab backed by ``FormulaEngine``."""
 
@@ -1000,6 +1079,7 @@ class QtSpreadsheetTab(QWidget):
     selectionInfoChanged = Signal(str)
     selectionStateChanged = Signal(dict)
     aiReferSelectionRequested = Signal(str, str)
+    activeSheetChanged = Signal(str)
 
     DEFAULT_COL_WIDTH = 92
     DEFAULT_ROW_HEIGHT = 24
@@ -1036,6 +1116,24 @@ class QtSpreadsheetTab(QWidget):
         self.model = FormulaTableModel(rows=200, cols=26, parent=self)
         self.model.sheetModified.connect(self._on_model_modified)
         self.model.dataChanged.connect(self._on_model_data_changed)
+
+        self._xsheet_eval_stack: Set[Tuple[int, int, int]] = set()
+        self._sheets: List[_WorksheetState] = [
+            _WorksheetState(
+                name="Sheet1",
+                engine=self.model.engine,
+                meta=self.meta,
+                rows=self.model.rowCount(),
+                cols=self.model.columnCount(),
+                undo_stack=self.model._undo_stack,
+                redo_stack=self.model._redo_stack,
+            )
+        ]
+        self._active_sheet_idx: int = 0
+        self.meta["sheet_name"] = "Sheet1"
+        self.model.engine.set_workbook_context(
+            self._resolve_sheet_engine, self._xsheet_eval_stack
+        )
 
         self._setup_ui()
         self._setup_shortcuts()
@@ -1225,6 +1323,42 @@ class QtSpreadsheetTab(QWidget):
         self.table_view.pasteRequested.connect(self._paste_clipboard)
 
         root.addWidget(self.table_view, 1)
+
+        # ---- Bottom Worksheet Tab Bar ----------------------------------
+        self.sheet_bar_widget = QWidget(self)
+        self.sheet_bar_widget.setFixedHeight(28)
+        sheet_bar_layout = QHBoxLayout(self.sheet_bar_widget)
+        sheet_bar_layout.setContentsMargins(2, 2, 6, 2)
+        sheet_bar_layout.setSpacing(4)
+
+        self.add_sheet_btn = QToolButton(self.sheet_bar_widget)
+        self.add_sheet_btn.setText("+")
+        self.add_sheet_btn.setToolTip("Insert new worksheet")
+        self.add_sheet_btn.setAutoRaise(True)
+        self.add_sheet_btn.setFixedSize(22, 22)
+        self.add_sheet_btn.clicked.connect(lambda: self.add_sheet())
+        sheet_bar_layout.addWidget(self.add_sheet_btn)
+
+        self.sheet_tab_bar = QTabBar(self.sheet_bar_widget)
+        self.sheet_tab_bar.setShape(QTabBar.Shape.RoundedSouth)
+        self.sheet_tab_bar.setDrawBase(False)
+        self.sheet_tab_bar.setExpanding(False)
+        self.sheet_tab_bar.setMovable(True)
+        self.sheet_tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.sheet_tab_bar.setUsesScrollButtons(True)
+        self.sheet_tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sheet_tab_bar.currentChanged.connect(self.switch_to_sheet)
+        self.sheet_tab_bar.tabMoved.connect(self._on_sheet_tab_moved)
+        self.sheet_tab_bar.tabBarDoubleClicked.connect(self._prompt_rename_sheet)
+        self.sheet_tab_bar.customContextMenuRequested.connect(self._show_sheet_tab_context_menu)
+        sheet_bar_layout.addWidget(self.sheet_tab_bar, 1)
+
+        self._sheet_count_label = QLabel("1 sheet", self.sheet_bar_widget)
+        sheet_bar_layout.addWidget(self._sheet_count_label)
+
+        self._rebuild_sheet_tab_bar()
+        root.addWidget(self.sheet_bar_widget)
+
         self.apply_theme(self._is_dark, force=True)
 
     def set_inline_toolbar_visible(self, visible: bool) -> None:
@@ -1298,6 +1432,418 @@ class QtSpreadsheetTab(QWidget):
         )
         for sep in self._separators:
             sep.setStyleSheet(sep_style)
+        self._refresh_sheet_bar_theme()
+
+    def _refresh_sheet_bar_theme(self) -> None:
+        """Apply light/dark and accent styling to the bottom worksheet tab bar."""
+        acc = self._accent
+        has_valid_acc = bool(acc and QColor(acc).isValid())
+        if self._is_dark:
+            tab_acc = acc if has_valid_acc else "#3b82f6"
+            self.sheet_bar_widget.setStyleSheet(
+                "QWidget { background: #0f172a; border-top: 1px solid #334155; }"
+            )
+            self.add_sheet_btn.setStyleSheet(
+                "QToolButton { color: #cbd5e1; background: transparent; border: 1px solid transparent; "
+                "border-radius: 3px; font-weight: bold; } "
+                "QToolButton:hover { background: #1e293b; border-color: #334155; color: #f8fafc; }"
+            )
+            self.sheet_tab_bar.setStyleSheet(
+                "QTabBar { background: transparent; border: none; } "
+                "QTabBar::tab { background: #1e293b; color: #94a3b8; border: 1px solid #334155; "
+                "border-top: none; padding: 3px 10px; margin-right: 2px; "
+                "border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; } "
+                "QTabBar::tab:hover { background: #334155; color: #e2e8f0; } "
+                f"QTabBar::tab:selected {{ background: #0f172a; color: #f8fafc; font-weight: bold; "
+                f"border: 1px solid {tab_acc}; border-bottom: 2px solid {tab_acc}; }}"
+            )
+            self._sheet_count_label.setStyleSheet(
+                "color: #94a3b8; font-size: 11px; border: none; background: transparent;"
+            )
+        else:
+            tab_acc = acc if has_valid_acc else "#2563eb"
+            self.sheet_bar_widget.setStyleSheet(
+                "QWidget { background: #f1f5f9; border-top: 1px solid #cbd5e1; }"
+            )
+            self.add_sheet_btn.setStyleSheet(
+                "QToolButton { color: #475569; background: transparent; border: 1px solid transparent; "
+                "border-radius: 3px; font-weight: bold; } "
+                "QToolButton:hover { background: #e2e8f0; border-color: #cbd5e1; color: #0f172a; }"
+            )
+            self.sheet_tab_bar.setStyleSheet(
+                "QTabBar { background: transparent; border: none; } "
+                "QTabBar::tab { background: #e2e8f0; color: #475569; border: 1px solid #cbd5e1; "
+                "border-top: none; padding: 3px 10px; margin-right: 2px; "
+                "border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; } "
+                "QTabBar::tab:hover { background: #f8fafc; color: #0f172a; } "
+                f"QTabBar::tab:selected {{ background: #ffffff; color: #0f172a; font-weight: bold; "
+                f"border: 1px solid {tab_acc}; border-bottom: 2px solid {tab_acc}; }}"
+            )
+            self._sheet_count_label.setStyleSheet(
+                "color: #64748b; font-size: 11px; border: none; background: transparent;"
+            )
+
+    # --------------------------------------------------------- Multi-Sheet Workbook
+
+    def _resolve_sheet_engine(self, sheet_name: str) -> Optional[FormulaEngine]:
+        """Resolve a worksheet name (case-insensitive) to its ``FormulaEngine``."""
+        key = (sheet_name or "").strip().lower()
+        if not key:
+            return None
+        for ws in self._sheets:
+            if ws.name.strip().lower() == key:
+                return ws.engine
+        return None
+
+    def _relink_all_sheets(self) -> None:
+        """Attach the workbook cross-sheet resolver and eval stack to all worksheets."""
+        for ws in self._sheets:
+            ws.engine.set_workbook_context(self._resolve_sheet_engine, self._xsheet_eval_stack)
+
+    def _rebuild_sheet_tab_bar(self) -> None:
+        """Rebuild ``sheet_tab_bar`` tabs and update the sheet count label."""
+        self.sheet_tab_bar.blockSignals(True)
+        try:
+            while self.sheet_tab_bar.count() > 0:
+                self.sheet_tab_bar.removeTab(0)
+            for ws in self._sheets:
+                self.sheet_tab_bar.addTab(ws.name)
+            if 0 <= self._active_sheet_idx < len(self._sheets):
+                self.sheet_tab_bar.setCurrentIndex(self._active_sheet_idx)
+        finally:
+            self.sheet_tab_bar.blockSignals(False)
+        cnt = len(self._sheets)
+        self._sheet_count_label.setText(f"{cnt} sheet" if cnt == 1 else f"{cnt} sheets")
+
+    def _snapshot_current_sheet_state(self) -> None:
+        """Persist active model dimensions, cursor, and header sizes into ``_sheets``."""
+        if not (0 <= self._active_sheet_idx < len(self._sheets)):
+            return
+        ws = self._sheets[self._active_sheet_idx]
+        ws.engine = self.model.engine
+        ws.rows = self.model.rowCount()
+        ws.cols = self.model.columnCount()
+        ws.undo_stack = self.model._undo_stack
+        ws.redo_stack = self.model._redo_stack
+        ws.meta = self.meta
+        ws.meta["sheet_name"] = ws.name
+
+        cur = self.table_view.currentIndex()
+        if cur.isValid():
+            ws.last_cursor = (cur.row(), cur.column())
+
+        h_hdr = self.table_view.horizontalHeader()
+        v_hdr = self.table_view.verticalHeader()
+        col_widths: Dict[int, int] = {}
+        for c in range(ws.cols):
+            w = h_hdr.sectionSize(c)
+            if w != h_hdr.defaultSectionSize():
+                col_widths[c] = w
+        row_heights: Dict[int, int] = {}
+        for r in range(ws.rows):
+            h = v_hdr.sectionSize(r)
+            if h != v_hdr.defaultSectionSize():
+                row_heights[r] = h
+        ws.meta["col_widths"] = col_widths
+        ws.meta["row_heights"] = row_heights
+
+    def _apply_sheet_header_sizes(self, meta: Dict[str, Any]) -> None:
+        """Reset headers and apply saved column widths and row heights from ``meta``."""
+        self._reset_header_sizes()
+        h_hdr = self.table_view.horizontalHeader()
+        v_hdr = self.table_view.verticalHeader()
+        cols = self.model.columnCount()
+        rows = self.model.rowCount()
+        self.table_view.setUpdatesEnabled(False)
+        h_hdr.setUpdatesEnabled(False)
+        v_hdr.setUpdatesEnabled(False)
+        try:
+            for c_idx, px in ((meta or {}).get("col_widths") or {}).items():
+                try:
+                    ci = int(c_idx)
+                    if 0 <= ci < cols and int(px) > 10:
+                        h_hdr.resizeSection(ci, int(px))
+                except (TypeError, ValueError):
+                    pass
+            for r_idx, px in ((meta or {}).get("row_heights") or {}).items():
+                try:
+                    ri = int(r_idx)
+                    if 0 <= ri < rows and int(px) > 10:
+                        v_hdr.resizeSection(ri, int(px))
+                except (TypeError, ValueError):
+                    pass
+        finally:
+            v_hdr.setUpdatesEnabled(True)
+            h_hdr.setUpdatesEnabled(True)
+            self.table_view.setUpdatesEnabled(True)
+
+    def _unique_sheet_name(self, base_name: Optional[str] = None) -> str:
+        """Return a unique Excel-safe worksheet name (<= 31 chars)."""
+        existing = {ws.name.strip().lower() for ws in self._sheets}
+        if base_name is None:
+            n = len(self._sheets) + 1
+            while True:
+                candidate = f"Sheet{n}"
+                if candidate.lower() not in existing:
+                    return candidate
+                n += 1
+        cleaned = re.sub(r"[:\\/?*\[\]]", "_", str(base_name)).strip()[:31]
+        if not cleaned:
+            cleaned = "Sheet"
+        if cleaned.lower() not in existing:
+            return cleaned
+        n = 2
+        while True:
+            suffix = f" ({n})"
+            candidate = f"{cleaned[: 31 - len(suffix)].rstrip()}{suffix}"
+            if candidate.lower() not in existing:
+                return candidate
+            n += 1
+
+    def sheet_names(self) -> List[str]:
+        """Return worksheet names in tab order."""
+        return [ws.name for ws in self._sheets]
+
+    def active_sheet_name(self) -> str:
+        """Return the currently active worksheet name."""
+        if 0 <= self._active_sheet_idx < len(self._sheets):
+            return self._sheets[self._active_sheet_idx].name
+        return "Sheet1"
+
+    def sheet_count(self) -> int:
+        """Return the number of worksheets in the workbook."""
+        return len(self._sheets)
+
+    def switch_to_sheet(self, index: int) -> bool:
+        """Switch the active table view to worksheet ``index``."""
+        if not (0 <= index < len(self._sheets)) or index == self._active_sheet_idx:
+            return False
+        self._snapshot_current_sheet_state()
+        self._active_sheet_idx = index
+        target = self._sheets[index]
+        self.meta = target.meta
+        self._cached_ai_ctx_chars = None
+
+        self.sheet_tab_bar.blockSignals(True)
+        try:
+            if self.sheet_tab_bar.currentIndex() != index:
+                self.sheet_tab_bar.setCurrentIndex(index)
+        finally:
+            self.sheet_tab_bar.blockSignals(False)
+
+        if target.engine.has_cross_sheet_formulas():
+            self._xsheet_eval_stack.clear()
+            target.engine.invalidate_cross_sheet_formulas()
+
+        self.model.swap_worksheet(
+            target.engine,
+            target.rows,
+            target.cols,
+            target.undo_stack,
+            target.redo_stack,
+        )
+        self._apply_sheet_header_sizes(target.meta)
+        self._restore_current_cell(target.last_cursor[0], target.last_cursor[1])
+        self._flush_selection_info()
+        self.activeSheetChanged.emit(target.name)
+        return True
+
+    def add_sheet(self, name: Optional[str] = None, switch: bool = True) -> str:
+        """Insert a new empty worksheet and optionally switch to it."""
+        unique_name = self._unique_sheet_name(name)
+        ws = _WorksheetState(
+            name=unique_name,
+            engine=FormulaEngine(),
+            meta={"sheet_name": unique_name},
+            rows=200,
+            cols=26,
+        )
+        self._sheets.append(ws)
+        self._relink_all_sheets()
+        self._rebuild_sheet_tab_bar()
+        self._cached_ai_ctx_chars = None
+        if not self._modified:
+            self._modified = True
+            self.modifiedChanged.emit(True)
+        if switch:
+            self.switch_to_sheet(len(self._sheets) - 1)
+        return unique_name
+
+    def rename_sheet(self, index: int, new_name: str) -> bool:
+        """Rename worksheet ``index`` after validating Excel sheet-name rules."""
+        if not (0 <= index < len(self._sheets)):
+            return False
+        cleaned = (new_name or "").strip()
+        if not cleaned or len(cleaned) > 31 or re.search(r"[:\\/?*\[\]]", cleaned):
+            return False
+        lowered = cleaned.lower()
+        for i, ws in enumerate(self._sheets):
+            if i != index and ws.name.strip().lower() == lowered:
+                return False
+
+        ws = self._sheets[index]
+        if ws.name == cleaned:
+            return True
+        ws.name = cleaned
+        ws.meta["sheet_name"] = cleaned
+        self.sheet_tab_bar.setTabText(index, cleaned)
+        self._cached_ai_ctx_chars = None
+        if not self._modified:
+            self._modified = True
+            self.modifiedChanged.emit(True)
+        if index == self._active_sheet_idx:
+            self.activeSheetChanged.emit(cleaned)
+        return True
+
+    def _prompt_rename_sheet(self, index: int) -> None:
+        if not (0 <= index < len(self._sheets)):
+            return
+        cur_name = self._sheets[index].name
+        new_name, ok = QInputDialog.getText(
+            self, "Rename Worksheet", "Worksheet name:", text=cur_name
+        )
+        if not ok:
+            return
+        if not self.rename_sheet(index, new_name):
+            QMessageBox.warning(
+                self,
+                "Invalid Worksheet Name",
+                "Worksheet names must be 1-31 characters, unique, and cannot contain : \\ / ? * [ ].",
+            )
+
+    def duplicate_sheet(self, index: int) -> str:
+        """Duplicate worksheet ``index`` right after itself and switch to the copy."""
+        if not (0 <= index < len(self._sheets)):
+            return ""
+        if index == self._active_sheet_idx:
+            self._snapshot_current_sheet_state()
+        src = self._sheets[index]
+        existing = {ws.name.strip().lower() for ws in self._sheets}
+        n = 2
+        while True:
+            suffix = f" ({n})"
+            candidate = f"{src.name[: 31 - len(suffix)].rstrip()}{suffix}"
+            if candidate.lower() not in existing:
+                break
+            n += 1
+
+        new_eng = FormulaEngine()
+        new_eng.raw_cells = dict(src.engine.raw_cells)
+        new_eng.cell_styles = copy.deepcopy(src.engine.cell_styles)
+        new_meta = copy.deepcopy(src.meta)
+        new_meta["sheet_name"] = candidate
+        new_ws = _WorksheetState(
+            name=candidate,
+            engine=new_eng,
+            meta=new_meta,
+            rows=src.rows,
+            cols=src.cols,
+            last_cursor=src.last_cursor,
+        )
+        insert_idx = index + 1
+        self._sheets.insert(insert_idx, new_ws)
+        if insert_idx <= self._active_sheet_idx:
+            self._active_sheet_idx += 1
+        self._relink_all_sheets()
+        if new_eng.raw_cells:
+            new_eng.recalculate_all()
+        self._rebuild_sheet_tab_bar()
+        self._cached_ai_ctx_chars = None
+        if not self._modified:
+            self._modified = True
+            self.modifiedChanged.emit(True)
+        self.switch_to_sheet(insert_idx)
+        return candidate
+
+    def delete_sheet(self, index: int) -> bool:
+        """Delete worksheet ``index`` if more than one sheet exists."""
+        if len(self._sheets) <= 1 or not (0 <= index < len(self._sheets)):
+            return False
+        if index == self._active_sheet_idx:
+            target_idx = index if index < len(self._sheets) - 1 else index - 1
+            self._sheets.pop(index)
+            self._active_sheet_idx = target_idx
+        else:
+            self._snapshot_current_sheet_state()
+            self._sheets.pop(index)
+            if index < self._active_sheet_idx:
+                self._active_sheet_idx -= 1
+
+        self._relink_all_sheets()
+        self._rebuild_sheet_tab_bar()
+
+        active_ws = self._sheets[self._active_sheet_idx]
+        self.meta = active_ws.meta
+        self._cached_ai_ctx_chars = None
+        if active_ws.engine.has_cross_sheet_formulas():
+            self._xsheet_eval_stack.clear()
+            active_ws.engine.invalidate_cross_sheet_formulas()
+
+        self.model.swap_worksheet(
+            active_ws.engine,
+            active_ws.rows,
+            active_ws.cols,
+            active_ws.undo_stack,
+            active_ws.redo_stack,
+        )
+        self._apply_sheet_header_sizes(active_ws.meta)
+        self._restore_current_cell(active_ws.last_cursor[0], active_ws.last_cursor[1])
+        self._flush_selection_info()
+        if not self._modified:
+            self._modified = True
+            self.modifiedChanged.emit(True)
+        self.activeSheetChanged.emit(active_ws.name)
+        return True
+
+    def _move_sheet(self, from_idx: int, to_idx: int) -> None:
+        if (
+            from_idx == to_idx
+            or not (0 <= from_idx < len(self._sheets))
+            or not (0 <= to_idx < len(self._sheets))
+        ):
+            return
+        active_ws = self._sheets[self._active_sheet_idx]
+        moved = self._sheets.pop(from_idx)
+        self._sheets.insert(to_idx, moved)
+        self._active_sheet_idx = self._sheets.index(active_ws)
+        self._rebuild_sheet_tab_bar()
+        self._cached_ai_ctx_chars = None
+        if not self._modified:
+            self._modified = True
+            self.modifiedChanged.emit(True)
+
+    def _on_sheet_tab_moved(self, from_idx: int, to_idx: int) -> None:
+        if (
+            from_idx == to_idx
+            or not (0 <= from_idx < len(self._sheets))
+            or not (0 <= to_idx < len(self._sheets))
+        ):
+            return
+        active_ws = self._sheets[self._active_sheet_idx]
+        moved = self._sheets.pop(from_idx)
+        self._sheets.insert(to_idx, moved)
+        self._active_sheet_idx = self._sheets.index(active_ws)
+        self._cached_ai_ctx_chars = None
+        if not self._modified:
+            self._modified = True
+            self.modifiedChanged.emit(True)
+
+    def _show_sheet_tab_context_menu(self, pos) -> None:
+        idx = self.sheet_tab_bar.tabAt(pos)
+        if idx < 0:
+            idx = self._active_sheet_idx
+        menu = QMenu(self)
+        menu.addAction("Rename Sheet...", lambda: self._prompt_rename_sheet(idx))
+        menu.addAction("Duplicate Sheet", lambda: self.duplicate_sheet(idx))
+        menu.addAction("Insert Sheet", lambda: self.add_sheet())
+        move_left_act = menu.addAction("Move Left", lambda: self._move_sheet(idx, idx - 1))
+        move_left_act.setEnabled(idx > 0)
+        move_right_act = menu.addAction("Move Right", lambda: self._move_sheet(idx, idx + 1))
+        move_right_act.setEnabled(idx < len(self._sheets) - 1)
+        menu.addSeparator()
+        del_act = menu.addAction("Delete Sheet", lambda: self.delete_sheet(idx))
+        del_act.setEnabled(self.sheet_count() > 1)
+        menu.exec(self.sheet_tab_bar.mapToGlobal(pos))
 
     def _add_vsep(self, layout: QHBoxLayout) -> None:
         sep = QLabel("|", self)
@@ -2092,65 +2638,82 @@ class QtSpreadsheetTab(QWidget):
     # --------------------------------------------------------- Public File & AI API
 
     def load_file(self, filepath: str) -> bool:
-        """Load ``.xlsx/.csv/.tsv/.mdsheet`` into the model."""
+        """Load ``.xlsx/.csv/.tsv/.mdsheet`` workbook into the model."""
         try:
-            engine, meta = load_spreadsheet_to_engine(filepath)
+            loaded_sheets, active_idx = load_workbook_to_engines(filepath)
         except Exception as exc:
             QMessageBox.critical(self, "Load Spreadsheet Failed", str(exc))
             return False
 
-        _, _, max_r, max_c = engine.get_bounding_box()
-        rows = max(200, max_r + 25)
-        cols = max(26, max_c + 6)
-        self.meta = dict(meta or {})
-        self.file_path = filepath
-        self._cached_ai_ctx_chars = None
-        self.model.reset_sheet(engine, rows=rows, cols=cols)
-        self._reset_header_sizes()
+        self._xsheet_eval_stack.clear()
+        new_sheets: List[_WorksheetState] = []
+        for sheet_name, eng, s_meta in loaded_sheets:
+            _, _, max_r, max_c = eng.get_bounding_box()
+            rows = max(200, max_r + 25)
+            cols = max(26, max_c + 6)
+            meta_copy = dict(s_meta or {})
+            meta_copy["sheet_name"] = sheet_name
+            new_sheets.append(
+                _WorksheetState(
+                    name=sheet_name,
+                    engine=eng,
+                    meta=meta_copy,
+                    rows=rows,
+                    cols=cols,
+                )
+            )
+        if not new_sheets:
+            new_sheets.append(
+                _WorksheetState(
+                    name="Sheet1",
+                    engine=FormulaEngine(),
+                    meta={"sheet_name": "Sheet1"},
+                    rows=200,
+                    cols=26,
+                )
+            )
+            active_idx = 0
 
-        # Apply saved column widths / row heights
-        h_hdr = self.table_view.horizontalHeader()
-        for c_idx, px in (self.meta.get("col_widths") or {}).items():
-            try:
-                ci = int(c_idx)
-                if 0 <= ci < cols and int(px) > 10:
-                    h_hdr.resizeSection(ci, int(px))
-            except (TypeError, ValueError):
-                pass
-        v_hdr = self.table_view.verticalHeader()
-        for r_idx, px in (self.meta.get("row_heights") or {}).items():
-            try:
-                ri = int(r_idx)
-                if 0 <= ri < rows and int(px) > 10:
-                    v_hdr.resizeSection(ri, int(px))
-            except (TypeError, ValueError):
-                pass
+        if not (0 <= active_idx < len(new_sheets)):
+            active_idx = 0
+
+        self._sheets = new_sheets
+        self._relink_all_sheets()
+        self.file_path = filepath
+        self._active_sheet_idx = active_idx
+        target = self._sheets[active_idx]
+        self.meta = target.meta
+        self._cached_ai_ctx_chars = None
+
+        if target.engine.has_cross_sheet_formulas():
+            self._xsheet_eval_stack.clear()
+            target.engine.invalidate_cross_sheet_formulas()
+
+        self._rebuild_sheet_tab_bar()
+        self.model.swap_worksheet(
+            target.engine,
+            target.rows,
+            target.cols,
+            target.undo_stack,
+            target.redo_stack,
+        )
+        self._apply_sheet_header_sizes(target.meta)
 
         self._modified = False
         self.modifiedChanged.emit(False)
         self._select_initial_cell()
+        self.activeSheetChanged.emit(target.name)
         return True
 
     def save_file(self, filepath: str) -> bool:
-        """Save the spreadsheet model to ``.xlsx/.csv/.tsv/.mdsheet``."""
-        h_hdr = self.table_view.horizontalHeader()
-        v_hdr = self.table_view.verticalHeader()
-        col_widths = {}
-        for c in range(self.model.columnCount()):
-            w = h_hdr.sectionSize(c)
-            if w != h_hdr.defaultSectionSize():
-                col_widths[c] = w
-        row_heights = {}
-        for r in range(self.model.rowCount()):
-            h = v_hdr.sectionSize(r)
-            if h != v_hdr.defaultSectionSize():
-                row_heights[r] = h
-
-        self.meta["col_widths"] = col_widths
-        self.meta["row_heights"] = row_heights
-
+        """Save the workbook sheets to ``.xlsx/.csv/.tsv/.mdsheet``."""
+        self._snapshot_current_sheet_state()
         try:
-            ok = save_engine_to_spreadsheet(self.engine, filepath, self.meta)
+            ok = save_workbook_to_spreadsheet(
+                [(s.name, s.engine, s.meta) for s in self._sheets],
+                filepath,
+                active_index=self._active_sheet_idx,
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Save Spreadsheet Failed", str(exc))
             return False
@@ -2162,16 +2725,36 @@ class QtSpreadsheetTab(QWidget):
         return bool(ok)
 
     def new_empty(self, rows: int = 100, cols: int = 26) -> None:
-        """Reset to an empty spreadsheet of size ``rows`` x ``cols``."""
+        """Reset to an empty single-sheet workbook of size ``rows`` x ``cols``."""
         self.file_path = None
-        self.meta = {}
+        self.meta = {"sheet_name": "Sheet1"}
         self._cached_ai_ctx_chars = None
-        self.model.reset_sheet(FormulaEngine(), rows=rows, cols=cols)
-        self._reset_header_sizes()
+        self._xsheet_eval_stack.clear()
+        fresh_engine = FormulaEngine()
+        ws = _WorksheetState(
+            name="Sheet1",
+            engine=fresh_engine,
+            meta=self.meta,
+            rows=rows,
+            cols=cols,
+        )
+        self._sheets = [ws]
+        self._active_sheet_idx = 0
+        self._relink_all_sheets()
+        self._rebuild_sheet_tab_bar()
+        self.model.swap_worksheet(
+            fresh_engine,
+            rows,
+            cols,
+            ws.undo_stack,
+            ws.redo_stack,
+        )
+        self._apply_sheet_header_sizes({})
         self.find_status_label.setText("")
         self._modified = False
         self.modifiedChanged.emit(False)
         self._select_initial_cell()
+        self.activeSheetChanged.emit("Sheet1")
 
     def get_cached_context_char_count(self) -> int:
         """Return a cached O(len(raw_cells)) character estimate of AI sheet context."""
@@ -2192,6 +2775,17 @@ class QtSpreadsheetTab(QWidget):
         """Serialize active spreadsheet cells, formulas, and selection for AI context."""
         name = os.path.basename(self.file_path) if self.file_path else "Untitled Sheet"
         lines = [f"# Spreadsheet: {name}"]
+
+        if len(self._sheets) > 1:
+            sheet_parts: List[str] = []
+            for i, ws in enumerate(self._sheets):
+                r_cnt = self.model.rowCount() if i == self._active_sheet_idx else ws.rows
+                c_cnt = self.model.columnCount() if i == self._active_sheet_idx else ws.cols
+                if i == self._active_sheet_idx:
+                    sheet_parts.append(f"{ws.name} (active, {r_cnt}x{c_cnt})")
+                else:
+                    sheet_parts.append(f"{ws.name} ({r_cnt}x{c_cnt})")
+            lines.append(f"Workbook Sheets ({len(self._sheets)}): " + ", ".join(sheet_parts))
 
         sel_info = self.get_selection_info_dict()
         (sel_min_r, sel_min_c), (sel_max_r, sel_max_c) = sel_info["bounds"]
@@ -2308,6 +2902,10 @@ class QtSpreadsheetTab(QWidget):
         lines.append("- Range formula fill: `RANGE: =FORMULA` (e.g. `D2:D10: =B2*C2`)")
         lines.append("- Range list fill: `RANGE: [v1, v2, ...]` (e.g. `A2:A4: [10, 20, 30]`)")
         lines.append("- Clear cell(s): `CLEAR CELL` (e.g. `CLEAR E5` or `CLEAR E5:E10`)")
+        if len(self._sheets) > 1:
+            lines.append(
+                "- Other sheets: prefix with `SheetName!` (e.g. `'Q1 Sales'!B2: 100`)"
+            )
         lines.append("```spreadsheet-edits")
         lines.append("C3: 0.8")
         lines.append("D2:D10: =B2*C2")
@@ -2322,7 +2920,13 @@ class QtSpreadsheetTab(QWidget):
         if not patches:
             return 0, "No spreadsheet cell edits found in AI reply."
 
-        dlg = _SpreadsheetDiffQtDialog(self, self.engine, patches, dark=self._is_dark)
+        dlg = _SpreadsheetDiffQtDialog(
+            self,
+            self.engine,
+            patches,
+            dark=self._is_dark,
+            sheet_resolver=self._resolve_sheet_engine,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return 0, "Cancelled."
 
@@ -2330,30 +2934,82 @@ class QtSpreadsheetTab(QWidget):
         if not selected:
             return 0, "No edits selected."
 
-        updates: Dict[Tuple[int, int], str] = {}
+        name_to_idx = {ws.name.strip().lower(): i for i, ws in enumerate(self._sheets)}
+        per_sheet_updates: Dict[int, Dict[Tuple[int, int], str]] = {}
         for coord, val in selected.items():
-            pos = parse_cell_ref(coord)
-            if pos is not None:
-                updates[pos] = val
+            sheet_name, inner_coord = SpreadsheetPatchParser.split_sheet_qualified_ref(coord)
+            pos = parse_cell_ref(inner_coord)
+            if pos is None:
+                continue
+            if sheet_name is None:
+                target_idx = self._active_sheet_idx
+            else:
+                target_idx = name_to_idx.get(sheet_name.strip().lower())
+                if target_idx is None:
+                    continue
+            per_sheet_updates.setdefault(target_idx, {})[pos] = val
 
-        if not updates:
+        if not per_sheet_updates:
             return 0, "No valid cell coordinates selected."
 
-        applied = self.model.set_cells_batch(updates)
-        if applied > 0:
-            min_r = min(r for r, _ in updates)
-            max_r = max(r for r, _ in updates)
-            min_c = min(c for _, c in updates)
-            max_c = max(c for _, c in updates)
-            tl = self.model.index(min_r, min_c)
-            br = self.model.index(max_r, max_c)
-            self.table_view.setCurrentIndex(tl)
-            sel_model = self.table_view.selectionModel()
-            if sel_model is not None:
-                sel_model.select(
-                    QItemSelection(tl, br), QItemSelectionModel.SelectionFlag.ClearAndSelect
+        total_applied = 0
+        other_touched = False
+        for target_idx, updates in per_sheet_updates.items():
+            if target_idx == self._active_sheet_idx:
+                continue
+            ws = self._sheets[target_idx]
+            actual_updates: Dict[Tuple[int, int], str] = {}
+            for (r, c), v in updates.items():
+                new_raw = str(v) if v is not None else ""
+                if ws.engine.get_raw(r, c) != new_raw:
+                    actual_updates[(r, c)] = new_raw
+            if actual_updates:
+                max_r = max(r for r, _ in actual_updates)
+                max_c = max(c for _, c in actual_updates)
+                ws.rows = max(ws.rows, max_r + 1)
+                ws.cols = max(ws.cols, max_c + 1)
+                ws.engine.set_cells_incremental(actual_updates)
+                total_applied += len(actual_updates)
+                other_touched = True
+
+        active_updates = per_sheet_updates.get(self._active_sheet_idx)
+        if active_updates:
+            total_applied += self.model.set_cells_batch(active_updates)
+
+        if other_touched:
+            if self.engine.has_cross_sheet_formulas():
+                self._xsheet_eval_stack.clear()
+                dirty = self.engine.invalidate_cross_sheet_formulas()
+                if dirty:
+                    self.model._invalidate_cache_coords(dirty)
+                    self.model._emit_dirty_coords(dirty)
+            self._cached_ai_ctx_chars = None
+            if not self._modified:
+                self._modified = True
+                self.modifiedChanged.emit(True)
+
+        if total_applied > 0:
+            focus_updates = active_updates
+            if not active_updates and other_touched:
+                first_other_idx = next(
+                    idx for idx in per_sheet_updates if idx != self._active_sheet_idx
                 )
-            self.table_view.scrollTo(tl)
+                self.switch_to_sheet(first_other_idx)
+                focus_updates = per_sheet_updates[first_other_idx]
+            if focus_updates:
+                min_r = min(r for r, _ in focus_updates)
+                max_r = max(r for r, _ in focus_updates)
+                min_c = min(c for _, c in focus_updates)
+                max_c = max(c for _, c in focus_updates)
+                tl = self.model.index(min_r, min_c)
+                br = self.model.index(max_r, max_c)
+                self.table_view.setCurrentIndex(tl)
+                sel_model = self.table_view.selectionModel()
+                if sel_model is not None:
+                    sel_model.select(
+                        QItemSelection(tl, br), QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    )
+                self.table_view.scrollTo(tl)
             self._sync_formula_bar_from_current()
             self._flush_selection_info()
-        return applied, f"Applied {applied} cell edit(s)."
+        return total_applied, f"Applied {total_applied} cell edit(s)."

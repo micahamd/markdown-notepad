@@ -39,14 +39,18 @@ try:
         DEFAULT_PRESET_VOICES,
         LANGUAGE_SAMPLES,
         REVERB_TTS_AVAILABLE,
+        SOUNDDEVICE_AVAILABLE,
+        SOUNDFILE_AVAILABLE,
         SUPPORTED_LANGUAGES,
         SUPPORTED_VARIANTS,
         VARIANT_LABELS,
         VOICES_DIR,
+        WHISPER_AVAILABLE,
         ReverbTTSManager,
         TTSSettings,
         _sanitize_voice_id,
         format_preset_label,
+        get_audio_duration,
         get_tts_manager,
         language_to_label,
         label_to_language,
@@ -59,6 +63,9 @@ except Exception as _tts_imp_err:  # pragma: no cover - guarded fallback
     TTS_MANAGER_AVAILABLE = False
     _TTS_IMPORT_ERROR = str(_tts_imp_err)
     REVERB_TTS_AVAILABLE = False
+    SOUNDDEVICE_AVAILABLE = False
+    SOUNDFILE_AVAILABLE = False
+    WHISPER_AVAILABLE = False
     SUPPORTED_VARIANTS = ("int8", "int4", "fp16", "fp32")
     VARIANT_LABELS = {
         "int8": "int8 (307 MB — Recommended)",
@@ -74,6 +81,9 @@ except Exception as _tts_imp_err:  # pragma: no cover - guarded fallback
     ReverbTTSManager = None  # type: ignore[assignment,misc]
 
     def get_tts_manager() -> Any:
+        return None
+
+    def get_audio_duration(_p: str) -> Optional[float]:
         return None
 
     def format_preset_label(voice_name: str) -> str:
@@ -105,6 +115,10 @@ class DictationPropertiesQtDialog(QDialog):
     _statusSignal = Signal(str)
     _speakingSignal = Signal(bool)
     _trainFinishedSignal = Signal(object, str)
+    _modelLoadedSignal = Signal(bool, str)
+    _recordProgressSignal = Signal(float)
+    _recordFinishedSignal = Signal(str, str)
+    _transcribeFinishedSignal = Signal(str, str)
 
     def __init__(
         self,
@@ -114,14 +128,19 @@ class DictationPropertiesQtDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Dictation Properties — Reverb-TTS")
-        self.resize(660, 610)
-        self.setMinimumSize(560, 520)
+        self.resize(680, 660)
+        self.setMinimumSize(580, 560)
 
         self.manager = manager if manager is not None else (get_tts_manager() if TTS_MANAGER_AVAILABLE else None)
         self.on_save = on_save
         self.result: Optional[Any] = None
         self._saved_committed = False
         self._busy_training = False
+        self._loading_model = False
+        self._busy_transcribing = False
+        self._recording = False
+        self._record_cancel: Optional[threading.Event] = None
+        self._record_abort: Optional[threading.Event] = None
         self._closing = False
 
         self._initial_snapshot: Dict[str, Any] = {}
@@ -135,6 +154,10 @@ class DictationPropertiesQtDialog(QDialog):
         self._statusSignal.connect(self._on_status_ui)
         self._speakingSignal.connect(self._on_speaking_ui)
         self._trainFinishedSignal.connect(self._on_train_finished_ui)
+        self._modelLoadedSignal.connect(self._on_model_loaded_ui)
+        self._recordProgressSignal.connect(self._on_record_progress_ui)
+        self._recordFinishedSignal.connect(self._on_record_finished_ui)
+        self._transcribeFinishedSignal.connect(self._on_transcribe_finished_ui)
 
         self._build_ui()
         self._load_settings_into_ui()
@@ -142,6 +165,24 @@ class DictationPropertiesQtDialog(QDialog):
         if self.manager is not None:
             self.manager.add_status_listener(self._emit_status_threadsafe)
             self.manager.add_state_listener(self._emit_speaking_threadsafe)
+
+    def _manager_is_speaking(self) -> bool:
+        if self.manager is None:
+            return False
+        attr = getattr(self.manager, "is_speaking", False)
+        try:
+            return bool(attr() if callable(attr) else attr)
+        except Exception:
+            return False
+
+    def _manager_is_loading(self) -> bool:
+        if self.manager is None:
+            return False
+        attr = getattr(self.manager, "is_loading", False)
+        try:
+            return bool(attr() if callable(attr) else attr)
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------ Thread-safe bridges
 
@@ -163,10 +204,41 @@ class DictationPropertiesQtDialog(QDialog):
 
     def _on_status_ui(self, msg: str) -> None:
         self._status_lbl.setText(msg)
+        self._refresh_engine_badge()
 
     def _on_speaking_ui(self, speaking: bool) -> None:
         self._test_btn.setEnabled((not speaking) and self.manager is not None)
         self._stop_btn.setEnabled(speaking and self.manager is not None)
+        self._refresh_engine_badge()
+
+    def _refresh_engine_badge(self) -> None:
+        if not hasattr(self, "_engine_badge"):
+            return
+        is_dark = self.palette().color(self.backgroundRole()).lightness() < 128
+        if not REVERB_TTS_AVAILABLE:
+            text = "reverb-tts missing"
+            bg, fg, border = ("#451a1a", "#fca5a5", "#7f1d1d") if is_dark else ("#fef2f2", "#b91c1c", "#fecaca")
+        elif self._loading_model or self._manager_is_loading():
+            text = "Loading model..."
+            bg, fg, border = ("#422006", "#fde68a", "#854d0e") if is_dark else ("#fffbeb", "#b45309", "#fde68a")
+        elif self._manager_is_speaking():
+            text = "Speaking..."
+            bg, fg, border = ("#052e16", "#86efac", "#166534") if is_dark else ("#f0fdf4", "#15803d", "#bbf7d0")
+        else:
+            info = getattr(self.manager, "loaded_info", None) if self.manager is not None else None
+            if info is not None:
+                text = f"{info[0]} · {str(info[1]).upper()}"
+                bg, fg, border = ("#052e16", "#86efac", "#166534") if is_dark else ("#f0fdf4", "#15803d", "#bbf7d0")
+            else:
+                variant = str(self._variant_cb.currentData() or "int8") if hasattr(self, "_variant_cb") else "int8"
+                text = f"{variant} · Standby"
+                bg, fg, border = ("#1e293b", "#cbd5e1", "#334155") if is_dark else ("#f1f5f9", "#475569", "#cbd5e1")
+
+        self._engine_badge.setText(text)
+        self._engine_badge.setStyleSheet(
+            f"QLabel {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }}"
+        )
 
     # ------------------------------------------------------------------ UI Construction
 
@@ -176,13 +248,20 @@ class DictationPropertiesQtDialog(QDialog):
         root.setSpacing(10)
 
         # Header banner
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
         banner = QLabel(
             "<b>Local Neural Dictation (Reverb-TTS)</b> — Select model precision, speaker voice, "
             "cloned .npz profile, speed, and compute device.",
             self,
         )
         banner.setWordWrap(True)
-        root.addWidget(banner)
+        header_row.addWidget(banner, 1)
+
+        self._engine_badge = QLabel("Standby", self)
+        self._engine_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header_row.addWidget(self._engine_badge, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(header_row)
 
         is_dark = self.palette().color(self.backgroundRole()).lightness() < 128
         if not TTS_MANAGER_AVAILABLE:
@@ -244,12 +323,21 @@ class DictationPropertiesQtDialog(QDialog):
         self._variant_cb = QComboBox(grp_engine)
         for code in SUPPORTED_VARIANTS:
             self._variant_cb.addItem(variant_to_label(code), code)
+        self._variant_cb.currentIndexChanged.connect(lambda _idx: self._refresh_engine_badge())
         eng_form.addRow("Model Variant:", self._variant_cb)
 
+        dev_row = QHBoxLayout()
         self._device_cb = QComboBox(grp_engine)
         for dev, label in (("auto", "Auto (CUDA if available, else CPU)"), ("cuda", "CUDA (GPU)"), ("cpu", "CPU")):
             self._device_cb.addItem(label, dev)
-        eng_form.addRow("Compute Device:", self._device_cb)
+        dev_row.addWidget(self._device_cb, 1)
+
+        self._load_model_btn = QPushButton("Load / Refresh Model", grp_engine)
+        self._load_model_btn.setToolTip("Download or reload the selected Reverb-TTS model variant now")
+        self._load_model_btn.setEnabled(bool(TTS_MANAGER_AVAILABLE and REVERB_TTS_AVAILABLE and self.manager is not None))
+        self._load_model_btn.clicked.connect(self._load_or_refresh_model)
+        dev_row.addWidget(self._load_model_btn)
+        eng_form.addRow("Compute Device:", dev_row)
 
         self._lang_cb = QComboBox(grp_engine)
         for code in SUPPORTED_LANGUAGES:
@@ -335,8 +423,34 @@ class DictationPropertiesQtDialog(QDialog):
         self._steps_spin = QSpinBox(grp_params)
         self._steps_spin.setRange(4, 16)
         adv_row.addWidget(self._steps_spin)
+
+        adv_row.addWidget(QLabel("Seed:", grp_params))
+        self._seed_edit = QLineEdit(grp_params)
+        self._seed_edit.setFixedWidth(72)
+        self._seed_edit.setPlaceholderText("Auto")
+        self._seed_edit.setToolTip("Optional integer seed for reproducible speech; leave blank for random variation.")
+        adv_row.addWidget(self._seed_edit)
         adv_row.addStretch(1)
         p_form.addRow("Pace & Quality:", adv_row)
+
+        chunk_row = QHBoxLayout()
+        chunk_row.addWidget(QLabel("Chunk Length:", grp_params))
+        self._chunk_spin = QSpinBox(grp_params)
+        self._chunk_spin.setRange(100, 2000)
+        self._chunk_spin.setSingleStep(40)
+        self._chunk_spin.setSuffix(" chars")
+        self._chunk_spin.setToolTip("Maximum characters synthesized per streaming audio chunk.")
+        chunk_row.addWidget(self._chunk_spin)
+
+        chunk_row.addWidget(QLabel("Max Input:", grp_params))
+        self._max_input_spin = QSpinBox(grp_params)
+        self._max_input_spin.setRange(0, 100000)
+        self._max_input_spin.setSingleStep(500)
+        self._max_input_spin.setSpecialValueText("Unlimited")
+        self._max_input_spin.setToolTip("Maximum total characters to dictate per request (0 = Unlimited).")
+        chunk_row.addWidget(self._max_input_spin)
+        chunk_row.addStretch(1)
+        p_form.addRow("Chunking:", chunk_row)
 
         self._skip_code_chk = QCheckBox("Skip fenced code blocks while reading documents", grp_params)
         self._auto_read_ai_chk = QCheckBox("Automatically read AI replies aloud", grp_params)
@@ -349,10 +463,10 @@ class DictationPropertiesQtDialog(QDialog):
         grp_test = QGroupBox("Audition", tab)
         t_row = QHBoxLayout(grp_test)
         self._test_edit = QLineEdit(LANGUAGE_SAMPLES.get("en", ""), grp_test)
-        self._test_btn = QPushButton("▶ Test Voice", grp_test)
+        self._test_btn = QPushButton("Test Voice", grp_test)
         self._test_btn.clicked.connect(self._test_voice)
-        self._stop_btn = QPushButton("⏹ Stop", grp_test)
-        self._stop_btn.setEnabled(bool(self.manager is not None and self.manager.is_speaking()))
+        self._stop_btn = QPushButton("Stop", grp_test)
+        self._stop_btn.setEnabled(self._manager_is_speaking())
         self._stop_btn.clicked.connect(self._stop_voice)
         t_row.addWidget(self._test_edit, 1)
         t_row.addWidget(self._test_btn)
@@ -373,15 +487,19 @@ class DictationPropertiesQtDialog(QDialog):
         s_lay = QVBoxLayout(grp_saved)
         self._voices_list = QListWidget(grp_saved)
         self._voices_list.setMinimumHeight(110)
+        self._voices_list.itemDoubleClicked.connect(self._activate_selected_custom_voice)
         s_lay.addWidget(self._voices_list)
 
         s_btns = QHBoxLayout()
-        btn_use = QPushButton("Set Active", grp_saved)
-        btn_use.clicked.connect(self._activate_selected_custom_voice)
-        btn_del = QPushButton("Delete Selected", grp_saved)
-        btn_del.clicked.connect(self._delete_selected_custom_voice)
-        s_btns.addWidget(btn_use)
-        s_btns.addWidget(btn_del)
+        self._use_selected_btn = QPushButton("Set Active", grp_saved)
+        self._use_selected_btn.clicked.connect(self._activate_selected_custom_voice)
+        self._test_custom_btn = QPushButton("Test Selected", grp_saved)
+        self._test_custom_btn.clicked.connect(self._test_selected_custom_voice)
+        self._del_custom_btn = QPushButton("Delete Selected", grp_saved)
+        self._del_custom_btn.clicked.connect(self._delete_selected_custom_voice)
+        s_btns.addWidget(self._use_selected_btn)
+        s_btns.addWidget(self._test_custom_btn)
+        s_btns.addWidget(self._del_custom_btn)
         s_btns.addStretch(1)
         s_lay.addLayout(s_btns)
         lay.addWidget(grp_saved)
@@ -398,11 +516,24 @@ class DictationPropertiesQtDialog(QDialog):
         aud_row = QHBoxLayout()
         self._clone_audio_edit = QLineEdit(grp_train)
         self._clone_audio_edit.setPlaceholderText("Select 3–10 second clean speech WAV/MP3/FLAC/M4A...")
+        self._clone_audio_edit.textChanged.connect(self._update_audio_duration_hint)
         btn_browse_aud = QPushButton("Browse Audio...", grp_train)
         btn_browse_aud.clicked.connect(self._browse_reference_audio)
+        self._record_btn = QPushButton("Record 8s (Mic)", grp_train)
+        if TTS_MANAGER_AVAILABLE and SOUNDDEVICE_AVAILABLE and SOUNDFILE_AVAILABLE and self.manager is not None:
+            self._record_btn.setToolTip("Record 3–8 seconds of microphone speech directly for zero-shot voice cloning")
+        else:
+            self._record_btn.setEnabled(False)
+            self._record_btn.setToolTip("Requires sounddevice and soundfile")
+        self._record_btn.clicked.connect(self._toggle_record_mic)
         aud_row.addWidget(self._clone_audio_edit, 1)
         aud_row.addWidget(btn_browse_aud)
+        aud_row.addWidget(self._record_btn)
         t_form.addRow("Reference Audio:", aud_row)
+
+        self._audio_info_lbl = QLabel("Recommended: 3–10 seconds of clean single-speaker speech.", grp_train)
+        self._audio_info_lbl.setWordWrap(True)
+        t_form.addRow("", self._audio_info_lbl)
 
         self._clone_lang_cb = QComboBox(grp_train)
         for code in SUPPORTED_LANGUAGES:
@@ -414,9 +545,21 @@ class DictationPropertiesQtDialog(QDialog):
         self._clone_transcript.setFixedHeight(74)
         t_form.addRow("Transcript:", self._clone_transcript)
 
+        clone_btns = QHBoxLayout()
+        self._auto_tx_btn = QPushButton("Auto-Transcribe (Whisper)", grp_train)
+        self._auto_tx_btn.setEnabled(bool(TTS_MANAGER_AVAILABLE and WHISPER_AVAILABLE and self.manager is not None))
+        if not (TTS_MANAGER_AVAILABLE and WHISPER_AVAILABLE):
+            self._auto_tx_btn.setToolTip("Requires local Whisper (openai-whisper) package")
+        else:
+            self._auto_tx_btn.setToolTip("Transcribe the selected reference audio using local Whisper")
+        self._auto_tx_btn.clicked.connect(self._auto_transcribe_audio)
+        clone_btns.addWidget(self._auto_tx_btn)
+        clone_btns.addStretch(1)
+
         self._train_btn = QPushButton("Encode && Save .npz Voice", grp_train)
         self._train_btn.clicked.connect(self._train_custom_voice)
-        t_form.addRow("", self._train_btn)
+        clone_btns.addWidget(self._train_btn)
+        t_form.addRow("", clone_btns)
 
         lay.addWidget(grp_train)
         lay.addStretch(1)
@@ -453,6 +596,9 @@ class DictationPropertiesQtDialog(QDialog):
         if idx_pace >= 0:
             self._pace_cb.setCurrentIndex(idx_pace)
         self._steps_spin.setValue(int(s.steps))
+        self._seed_edit.setText("" if getattr(s, "seed", None) is None else str(s.seed))
+        self._chunk_spin.setValue(int(getattr(s, "max_chars_per_chunk", 320)))
+        self._max_input_spin.setValue(int(getattr(s, "max_input_chars", 0)))
         self._skip_code_chk.setChecked(bool(s.skip_code_blocks))
         self._auto_read_ai_chk.setChecked(bool(s.auto_read_ai_replies))
 
@@ -463,6 +609,10 @@ class DictationPropertiesQtDialog(QDialog):
         else:
             self._preset_radio.setChecked(True)
         self._on_voice_mode_toggled()
+        speaking = self._manager_is_speaking()
+        self._test_btn.setEnabled((not speaking) and self.manager is not None)
+        self._stop_btn.setEnabled(speaking and self.manager is not None)
+        self._refresh_engine_badge()
 
     def _refresh_custom_voices_ui(self, selected_id: Optional[str] = None) -> None:
         self._custom_cb.clear()
@@ -491,6 +641,14 @@ class DictationPropertiesQtDialog(QDialog):
     def _collect_settings(self) -> Any:
         if TTSSettings is None:
             return None
+        seed_raw = self._seed_edit.text().strip()
+        seed_val: Optional[int] = None
+        if seed_raw:
+            try:
+                seed_val = int(seed_raw)
+            except ValueError as exc:
+                raise ValueError("Seed must be an integer or left blank.") from exc
+
         current_customs = [dict(v) for v in self.manager.settings.custom_voices] if self.manager is not None else []
         is_custom = self._custom_radio.isChecked() and self._custom_cb.count() > 0
         voice_type = "custom" if is_custom else "preset"
@@ -509,9 +667,9 @@ class DictationPropertiesQtDialog(QDialog):
             speed=float(self._speed_spin.value()),
             pace=str(self._pace_cb.currentData() or "speech"),
             steps=base_steps,
-            seed=self.manager.settings.seed if self.manager is not None else None,
-            max_chars_per_chunk=self.manager.settings.max_chars_per_chunk if self.manager is not None else 320,
-            max_input_chars=self.manager.settings.max_input_chars if self.manager is not None else 0,
+            seed=seed_val,
+            max_chars_per_chunk=int(self._chunk_spin.value()),
+            max_input_chars=int(self._max_input_spin.value()),
             skip_code_blocks=bool(self._skip_code_chk.isChecked()),
             auto_read_ai_replies=bool(self._auto_read_ai_chk.isChecked()),
             custom_voices=current_customs,
@@ -520,7 +678,11 @@ class DictationPropertiesQtDialog(QDialog):
         return settings_obj
 
     def _apply_to_manager(self) -> Any:
-        new_settings = self._collect_settings()
+        try:
+            new_settings = self._collect_settings()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Parameter", str(exc))
+            return None
         if new_settings is None:
             return None
         if self.manager is not None:
@@ -596,6 +758,64 @@ class DictationPropertiesQtDialog(QDialog):
         self._on_voice_mode_toggled()
         self._status_lbl.setText(f"Loaded custom .npz voice '{record['name']}' ({dest_name}).")
 
+    def _load_or_refresh_model(self) -> None:
+        if self.manager is None or not TTS_MANAGER_AVAILABLE or not REVERB_TTS_AVAILABLE:
+            return
+        if self._loading_model or self._manager_is_loading():
+            return
+        if self._apply_to_manager() is None:
+            return
+
+        self._loading_model = True
+        self._load_model_btn.setEnabled(False)
+        self._status_lbl.setText("Loading Reverb-TTS model...")
+        self._refresh_engine_badge()
+
+        def _worker() -> None:
+            ok = False
+            msg = ""
+            try:
+                self.manager.ensure_model_loaded(force_reload=True)
+                ok = True
+                info = getattr(self.manager, "loaded_info", None)
+                if info is not None:
+                    msg = f"Loaded Reverb-TTS model ({info[0]} on {str(info[1]).upper()})."
+                else:
+                    msg = "Reverb-TTS model loaded."
+            except Exception as exc:
+                ok = False
+                msg = str(exc)
+            if not self._closing:
+                try:
+                    self._modelLoadedSignal.emit(ok, msg)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_model_loaded_ui(self, ok: bool, msg: str) -> None:
+        self._loading_model = False
+        if self._closing:
+            return
+        self._load_model_btn.setEnabled(bool(TTS_MANAGER_AVAILABLE and REVERB_TTS_AVAILABLE and self.manager is not None))
+        if self.manager is not None:
+            cur_vid = self._preset_cb.currentData()
+            self._preset_cb.blockSignals(True)
+            try:
+                self._preset_cb.clear()
+                for p in self.manager.list_preset_voices():
+                    self._preset_cb.addItem(format_preset_label(p), p)
+                if cur_vid:
+                    idx = self._preset_cb.findData(cur_vid)
+                    if idx >= 0:
+                        self._preset_cb.setCurrentIndex(idx)
+            finally:
+                self._preset_cb.blockSignals(False)
+        self._status_lbl.setText(msg if ok else f"Model load failed: {msg}")
+        self._refresh_engine_badge()
+        if not ok:
+            QMessageBox.warning(self, "Model Load Error", msg)
+
     def _browse_reference_audio(self) -> None:
         fp, _ = QFileDialog.getOpenFileName(
             self,
@@ -607,6 +827,153 @@ class DictationPropertiesQtDialog(QDialog):
             self._clone_audio_edit.setText(fp)
             if not self._clone_name_edit.text().strip():
                 self._clone_name_edit.setText(Path(fp).stem.replace("_", " ").title())
+
+    def _update_audio_duration_hint(self) -> None:
+        if not hasattr(self, "_audio_info_lbl"):
+            return
+        path = self._clone_audio_edit.text().strip()
+        is_dark = self.palette().color(self.backgroundRole()).lightness() < 128
+        muted_col = "#9ca3af" if is_dark else "#6b7280"
+        if not path:
+            self._audio_info_lbl.setText("Recommended: 3–10 seconds of clean single-speaker speech.")
+            self._audio_info_lbl.setStyleSheet(f"color: {muted_col};")
+            return
+        dur = get_audio_duration(path)
+        if dur is None:
+            self._audio_info_lbl.setText("Ready (duration will be verified during encoding).")
+            self._audio_info_lbl.setStyleSheet(f"color: {muted_col};")
+        elif dur < 2.5:
+            err_col = "#f87171" if is_dark else "#dc2626"
+            self._audio_info_lbl.setText(f"Duration: {dur:.1f}s (Too short — 3 to 10s works best).")
+            self._audio_info_lbl.setStyleSheet(f"color: {err_col};")
+        elif dur > 15.0:
+            warn_col = "#fbbf24" if is_dark else "#d97706"
+            self._audio_info_lbl.setText(f"Duration: {dur:.1f}s (>15s can degrade voice similarity).")
+            self._audio_info_lbl.setStyleSheet(f"color: {warn_col};")
+        else:
+            ok_col = "#4ade80" if is_dark else "#059669"
+            self._audio_info_lbl.setText(f"Duration: {dur:.1f}s (Optimal 3–10s range).")
+            self._audio_info_lbl.setStyleSheet(f"color: {ok_col};")
+
+    def _toggle_record_mic(self) -> None:
+        if self.manager is None:
+            return
+        if self._recording:
+            if self._record_cancel is not None:
+                self._record_cancel.set()
+            return
+        if not (TTS_MANAGER_AVAILABLE and SOUNDDEVICE_AVAILABLE and SOUNDFILE_AVAILABLE):
+            QMessageBox.warning(
+                self,
+                "Microphone Unavailable",
+                "Recording requires 'sounddevice' and 'soundfile'.",
+            )
+            return
+
+        self._recording = True
+        self._record_cancel = threading.Event()
+        self._record_abort = threading.Event()
+        rec_cancel = self._record_cancel
+        rec_abort = self._record_abort
+        self._record_btn.setText("Stop Recording")
+        self._status_lbl.setText("Recording microphone reference (speak clearly for 3–8 seconds)...")
+
+        def _prog(elapsed: float) -> None:
+            if not self._closing and not rec_abort.is_set():
+                try:
+                    self._recordProgressSignal.emit(float(elapsed))
+                except RuntimeError:
+                    pass
+
+        def _worker() -> None:
+            saved_path = ""
+            err = ""
+            try:
+                wav_path = self.manager.record_microphone_sample(
+                    duration_sec=8.0,
+                    cancel_event=rec_cancel,
+                    abort_event=rec_abort,
+                    progress_cb=_prog,
+                )
+                if wav_path is not None:
+                    saved_path = str(wav_path)
+            except Exception as exc:
+                err = str(exc)
+            if not self._closing:
+                try:
+                    self._recordFinishedSignal.emit("" if rec_abort.is_set() else saved_path, "" if rec_abort.is_set() else err)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_record_progress_ui(self, elapsed: float) -> None:
+        if self._closing or not self._recording:
+            return
+        self._record_btn.setText(f"Stop Recording ({elapsed:.1f}s)")
+
+    def _on_record_finished_ui(self, saved_path: str, err: str) -> None:
+        self._recording = False
+        self._record_cancel = None
+        self._record_abort = None
+        if self._closing:
+            return
+        self._record_btn.setText("Record 8s (Mic)")
+        if err:
+            self._status_lbl.setText(f"Recording failed: {err}")
+            QMessageBox.critical(self, "Recording Error", err)
+        elif saved_path:
+            self._clone_audio_edit.setText(saved_path)
+            if not self._clone_name_edit.text().strip():
+                self._clone_name_edit.setText("My Voice")
+            self._status_lbl.setText(f"Captured microphone clip: {Path(saved_path).name}")
+
+    def _auto_transcribe_audio(self) -> None:
+        if self.manager is None or self._busy_transcribing:
+            return
+        if not (TTS_MANAGER_AVAILABLE and WHISPER_AVAILABLE):
+            QMessageBox.warning(
+                self,
+                "Whisper Unavailable",
+                "Auto-transcription requires local Whisper ('openai-whisper').",
+            )
+            return
+        audio_path = self._clone_audio_edit.text().strip()
+        if not audio_path or not Path(audio_path).is_file():
+            QMessageBox.warning(self, "No Audio", "Please choose or record a reference audio file first.")
+            return
+
+        lang = str(self._clone_lang_cb.currentData() or "en")
+        self._busy_transcribing = True
+        self._auto_tx_btn.setEnabled(False)
+        self._status_lbl.setText("Transcribing reference audio with local Whisper...")
+
+        def _worker() -> None:
+            transcript = ""
+            err = ""
+            try:
+                transcript = self.manager.transcribe_audio_whisper(audio_path, language=lang)
+            except Exception as exc:
+                err = str(exc)
+            if not self._closing:
+                try:
+                    self._transcribeFinishedSignal.emit(transcript, err)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_transcribe_finished_ui(self, transcript: str, err: str) -> None:
+        self._busy_transcribing = False
+        if self._closing:
+            return
+        self._auto_tx_btn.setEnabled(bool(TTS_MANAGER_AVAILABLE and WHISPER_AVAILABLE and self.manager is not None))
+        if err:
+            self._status_lbl.setText("Transcription failed.")
+            QMessageBox.critical(self, "Transcription Error", err)
+        else:
+            self._clone_transcript.setPlainText(transcript)
+            self._status_lbl.setText("Transcript filled automatically.")
 
     def _train_custom_voice(self) -> None:
         if self.manager is None or self._busy_training:
@@ -624,7 +991,8 @@ class DictationPropertiesQtDialog(QDialog):
             )
             return
 
-        self._apply_to_manager()
+        if self._apply_to_manager() is None:
+            return
         self._busy_training = True
         self._train_btn.setEnabled(False)
         self._status_lbl.setText(f"Encoding custom voice '{name}'...")
@@ -671,19 +1039,19 @@ class DictationPropertiesQtDialog(QDialog):
             self._on_voice_mode_toggled()
             self._status_lbl.setText(f"Encoded and saved custom voice '{record.get('name', vid)}'.")
 
-    def _activate_selected_custom_voice(self) -> None:
+    def _activate_selected_custom_voice(self, _item: Any = None) -> Optional[Dict[str, Any]]:
         if self.manager is None:
-            return
+            return None
         item = self._voices_list.currentItem()
         if item is None:
-            return
+            return None
         vid = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not vid:
-            return
+            return None
         with self.manager._settings_lock:
             rec = self.manager.settings.get_custom_voice(vid)
             if not rec:
-                return
+                return None
             self.manager.settings.voice_type = "custom"
             self.manager.settings.voice_id = vid
             self.manager.settings.save(self.manager.settings_file)
@@ -691,6 +1059,23 @@ class DictationPropertiesQtDialog(QDialog):
         self._custom_radio.setChecked(True)
         self._on_voice_mode_toggled()
         self._status_lbl.setText(f"Active voice set to '{rec.get('name', vid)}'.")
+        return dict(rec)
+
+    def _test_selected_custom_voice(self) -> None:
+        if self.manager is None:
+            return
+        rec = self._activate_selected_custom_voice()
+        if not rec:
+            return
+        lang = str(rec.get("language") or "")
+        if lang in SUPPORTED_LANGUAGES:
+            idx_l = self._lang_cb.findData(lang)
+            if idx_l >= 0:
+                self._lang_cb.setCurrentIndex(idx_l)
+        if self._apply_to_manager() is None:
+            return
+        sample = self._test_edit.text().strip() or LANGUAGE_SAMPLES.get(lang, LANGUAGE_SAMPLES.get("en", ""))
+        self.manager.speak_preview(sample_text=sample)
 
     def _delete_selected_custom_voice(self) -> None:
         if self.manager is None:
@@ -721,7 +1106,8 @@ class DictationPropertiesQtDialog(QDialog):
     def _test_voice(self) -> None:
         if self.manager is None:
             return
-        self._apply_to_manager()
+        if self._apply_to_manager() is None and TTSSettings is not None:
+            return
         sample = self._test_edit.text().strip()
         if not self.manager.speak_preview(sample_text=sample):
             QMessageBox.information(self, "Audition", "Enter sample text to test voice.")
@@ -743,6 +1129,8 @@ class DictationPropertiesQtDialog(QDialog):
 
     def _save_and_close(self) -> None:
         saved = self._apply_to_manager()
+        if saved is None and TTSSettings is not None:
+            return
         self._saved_committed = True
         self.result = saved
         self.settingsSaved.emit(saved)
@@ -755,6 +1143,16 @@ class DictationPropertiesQtDialog(QDialog):
 
     def _cleanup(self) -> None:
         self._closing = True
+        if self._record_abort is not None:
+            try:
+                self._record_abort.set()
+            except Exception:
+                pass
+        if self._record_cancel is not None:
+            try:
+                self._record_cancel.set()
+            except Exception:
+                pass
         if self.manager is not None:
             try:
                 self.manager.remove_status_listener(self._emit_status_threadsafe)

@@ -671,12 +671,47 @@ def _wrap_unary_minus_before_pow(chunk: str) -> str:
 
 
 def preprocess_excel_formula(expr: str) -> str:
-    """Transform Excel formula syntax ($A$1, $E:$E, $1:$5, <>, =, ^, %, ranges) to AST-evaluable Python."""
+    """Transform Excel formula syntax ($A$1, $E:$E, $1:$5, <>, =, ^, %, ranges, cross-sheet refs) to AST-evaluable Python."""
     cleaned = expr.strip()
     if not cleaned:
         return ""
 
-    def _process_chunk(chunk: str) -> str:
+    _ref_body = (
+        r"(?:\$?([A-Za-z]{1,3})\$?([1-9][0-9]*):\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)"
+        r"|\$?([A-Za-z]{1,3}):\$?([A-Za-z]{1,3})"
+        r"|\$?([1-9][0-9]*):\$?([1-9][0-9]*)"
+        r"|\$?([A-Za-z]{1,3})\$?([1-9][0-9]*))(?![A-Za-z0-9_(])"
+    )
+    xsheet_pat = re.compile(
+        r'("(?:\\.|[^"\\])*")'
+        + r"|'((?:''|[^'])+)'!" + _ref_body
+        + r"|('(?:\\.|[^'\\])*')"
+        + r"|(?<![A-Za-z0-9_'])([A-Za-z_][A-Za-z0-9_.]*)!" + _ref_body
+    )
+
+    def _format_xsheet(sheet_name: str, offset: int, m: re.Match) -> str:
+        s_json = json.dumps(sheet_name)
+        if m.group(offset) is not None:
+            r1 = f"{m.group(offset)}{m.group(offset + 1)}"
+            r2 = f"{m.group(offset + 2)}{m.group(offset + 3)}"
+            return f'_XSHEET_RANGE_({s_json}, {json.dumps(r1)}, {json.dumps(r2)})'
+        if m.group(offset + 4) is not None:
+            return f'_XSHEET_COLRANGE_({s_json}, {json.dumps(m.group(offset + 4))}, {json.dumps(m.group(offset + 5))})'
+        if m.group(offset + 6) is not None:
+            return f'_XSHEET_ROWRANGE_({s_json}, {int(m.group(offset + 6))}, {int(m.group(offset + 7))})'
+        ref = f"{m.group(offset + 8)}{m.group(offset + 9)}"
+        return f'_XSHEET_CELL_({s_json}, {json.dumps(ref)})'
+
+    def _xsheet_repl(m: re.Match) -> str:
+        if m.group(1) is not None:
+            return m.group(1)
+        if m.group(2) is not None:
+            return _format_xsheet(m.group(2).replace("''", "'"), 3, m)
+        if m.group(13) is not None:
+            return m.group(13)
+        return _format_xsheet(m.group(14), 15, m)
+
+    def _process_refs_and_errors(chunk: str) -> str:
         # 1a. Bounded cell ranges $A$1:$B$10 -> _RANGE_('A1', 'B10')
         range_pat = re.compile(r"(?<![A-Za-z0-9_])(\$?[A-Za-z]{1,3}\$?[1-9][0-9]*):(\$?[A-Za-z]{1,3}\$?[1-9][0-9]*)(?![A-Za-z0-9_(])")
         def _range_repl(m):
@@ -705,13 +740,9 @@ def preprocess_excel_formula(expr: str) -> str:
         chunk = chunk.replace("#CIRC!", "__EXCEL_CIRC_ERR__")
         chunk = chunk.replace("#N/A", "__EXCEL_NA_ERR__")
         chunk = chunk.replace("#ERROR!", "__EXCEL_GENERIC_ERR__")
+        return chunk
 
-        # 4. Rewrite trailing percentage operators (50%, A1%, (...)%) -> (/100)
-        chunk = _rewrite_trailing_percents(chunk)
-
-        # 5. Preserve Excel unary-minus precedence before '^' (-2^2 -> (-2)**2)
-        chunk = _wrap_unary_minus_before_pow(chunk)
-
+    def _process_ops(chunk: str) -> str:
         # 6. Caret ^ -> **
         chunk = chunk.replace("^", "**")
 
@@ -720,18 +751,28 @@ def preprocess_excel_formula(expr: str) -> str:
 
         # 8. Standalone = -> == (while preserving <=, >=, !=, ==)
         chunk = re.sub(r'(?<![<>!=])=(?![=])', '==', chunk)
-
         return chunk
 
-    # Tokenize to avoid altering inside quotes
-    parts = []
-    last_end = 0
-    for m in re.finditer(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', cleaned):
-        parts.append(_process_chunk(cleaned[last_end:m.start()]))
-        parts.append(m.group(0))
-        last_end = m.end()
-    parts.append(_process_chunk(cleaned[last_end:]))
-    return "".join(parts)
+    quote_pat = re.compile(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')')
+
+    def _map_unquoted(text: str, fn: Callable[[str], str]) -> str:
+        parts = []
+        last_end = 0
+        for m in quote_pat.finditer(text):
+            parts.append(fn(text[last_end:m.start()]))
+            parts.append(m.group(0))
+            last_end = m.end()
+        parts.append(fn(text[last_end:]))
+        return "".join(parts)
+
+    # Step 0: Rewrite cross-sheet references outside quotes into double-quoted _XSHEET_* calls
+    step0 = xsheet_pat.sub(_xsheet_repl, cleaned)
+    # Steps 1-3: Rewrite local ranges, single refs, and error tokens outside quotes
+    step1_3 = _map_unquoted(step0, _process_refs_and_errors)
+    # Steps 4-5: Rewrite trailing % and unary minus before ^ (helpers skip quoted literals internally)
+    step4_5 = _wrap_unary_minus_before_pow(_rewrite_trailing_percents(step1_3))
+    # Steps 6-8: Rewrite operators outside quotes
+    return _map_unquoted(step4_5, _process_ops)
 
 
 class ToolTip:
@@ -818,7 +859,7 @@ class ToolTip:
 class _CircularReferenceError(BaseException):
     """Internal control-flow signal raised when evaluating a circular cell reference."""
 
-    def __init__(self, target_coord: Tuple[int, int]):
+    def __init__(self, target_coord: Tuple[int, ...]):
         self.target_coord = target_coord
         super().__init__(f"Circular reference at {target_coord}")
 
@@ -858,11 +899,11 @@ class FormulaEngine:
     MAX_EXPONENT = 1000
     MAX_RANGE_CELLS = 50000
 
-    _AST_CACHE: Dict[str, Tuple[Optional[ast.Expression], Optional[str], Set[Tuple[int, int]], List[Tuple[int, int, int, int]], List[Tuple[int, int]], List[Tuple[int, int]]]] = {}
+    _AST_CACHE: Dict[str, Tuple[Optional[ast.Expression], Optional[str], Set[Tuple[int, int]], List[Tuple[int, int, int, int]], List[Tuple[int, int]], List[Tuple[int, int]], bool]] = {}
     _MAX_AST_CACHE = 4096
 
     @classmethod
-    def _compile_formula(cls, cleaned_expr: str) -> Tuple[Optional[ast.Expression], Optional[str], Set[Tuple[int, int]], List[Tuple[int, int, int, int]], List[Tuple[int, int]], List[Tuple[int, int]]]:
+    def _compile_formula(cls, cleaned_expr: str) -> Tuple[Optional[ast.Expression], Optional[str], Set[Tuple[int, int]], List[Tuple[int, int, int, int]], List[Tuple[int, int]], List[Tuple[int, int]], bool]:
         """Compile a cleaned formula expression into an AST and dependency metadata, with bounded caching."""
         cached = cls._AST_CACHE.get(cleaned_expr)
         if cached is not None:
@@ -872,8 +913,8 @@ class FormulaEngine:
         try:
             tree = ast.parse(processed_expr, mode="eval")
         except SyntaxError:
-            res: Tuple[Optional[ast.Expression], Optional[str], Set[Tuple[int, int]], List[Tuple[int, int, int, int]], List[Tuple[int, int]], List[Tuple[int, int]]] = (
-                None, cls.ERROR_VALUE, set(), [], [], []
+            res: Tuple[Optional[ast.Expression], Optional[str], Set[Tuple[int, int]], List[Tuple[int, int, int, int]], List[Tuple[int, int]], List[Tuple[int, int]], bool] = (
+                None, cls.ERROR_VALUE, set(), [], [], [], False
             )
             if len(cls._AST_CACHE) >= cls._MAX_AST_CACHE:
                 cls._AST_CACHE.pop(next(iter(cls._AST_CACHE)))
@@ -881,7 +922,7 @@ class FormulaEngine:
             return res
 
         if sum(1 for _ in ast.walk(tree)) > cls.MAX_AST_NODES:
-            res = (None, cls.ERROR_VALUE, set(), [], [], [])
+            res = (None, cls.ERROR_VALUE, set(), [], [], [], False)
             if len(cls._AST_CACHE) >= cls._MAX_AST_CACHE:
                 cls._AST_CACHE.pop(next(iter(cls._AST_CACHE)))
             cls._AST_CACHE[cleaned_expr] = res
@@ -891,6 +932,7 @@ class FormulaEngine:
         range_refs: List[Tuple[int, int, int, int]] = []
         col_refs: List[Tuple[int, int]] = []
         row_refs: List[Tuple[int, int]] = []
+        has_xsheet: bool = False
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -901,7 +943,9 @@ class FormulaEngine:
                         single_refs.add(parsed)
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 fname = node.func.id
-                if fname == "_RANGE_" and len(node.args) >= 2:
+                if fname.upper() in ("_XSHEET_CELL_", "_XSHEET_RANGE_", "_XSHEET_COLRANGE_", "_XSHEET_ROWRANGE_"):
+                    has_xsheet = True
+                elif fname == "_RANGE_" and len(node.args) >= 2:
                     a0, a1 = node.args[0], node.args[1]
                     if (
                         isinstance(a0, ast.Constant) and isinstance(a0.value, str)
@@ -935,7 +979,7 @@ class FormulaEngine:
 
         if len(cls._AST_CACHE) >= cls._MAX_AST_CACHE:
             cls._AST_CACHE.pop(next(iter(cls._AST_CACHE)))
-        res = (tree, None, single_refs, range_refs, col_refs, row_refs)
+        res = (tree, None, single_refs, range_refs, col_refs, row_refs, has_xsheet)
         cls._AST_CACHE[cleaned_expr] = res
         return res
 
@@ -944,6 +988,9 @@ class FormulaEngine:
         self.computed_values: Dict[Tuple[int, int], Any] = {}
         self.cell_styles: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self._eval_stack: Set[Tuple[int, int]] = set()
+        self._workbook_resolver: Optional[Callable[[str], Optional["FormulaEngine"]]] = None
+        self._shared_eval_stack: Optional[Set[Tuple[int, int, int]]] = None
+        self._xsheet_formulas: Set[Tuple[int, int]] = set()
         self._deps_valid: bool = False
         self._tracked_raw_id: int = id(self.raw_cells)
         self._single_deps: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
@@ -1785,6 +1832,31 @@ class FormulaEngine:
     # Evaluation Core
     # -------------------------------------------------------------------------
 
+    def set_workbook_context(
+        self,
+        resolver: Optional[Callable[[str], Optional["FormulaEngine"]]],
+        shared_stack: Optional[Set[Tuple[int, int, int]]] = None,
+    ) -> None:
+        """Attach workbook sheet resolver and optional shared cycle-detection stack."""
+        self._workbook_resolver = resolver
+        self._shared_eval_stack = shared_stack
+
+    def has_cross_sheet_formulas(self) -> bool:
+        """Return True if any formula on this sheet references another sheet."""
+        return bool(self._xsheet_formulas)
+
+    def invalidate_cross_sheet_formulas(self) -> Set[Tuple[int, int]]:
+        """Re-evaluate formulas referencing other sheets and their local dependents."""
+        if not self._xsheet_formulas:
+            return set()
+        dirty = self._collect_dependents(self._xsheet_formulas)
+        for d in dirty:
+            self.computed_values.pop(d, None)
+        for d in dirty:
+            if d in self.raw_cells:
+                self.evaluate_cell(d[0], d[1])
+        return dirty
+
     def _unregister_formula_deps(self, coord: Tuple[int, int]) -> None:
         """Remove previously registered forward and reverse dependencies for coord."""
         old_refs = self._single_deps.pop(coord, None)
@@ -1798,12 +1870,13 @@ class FormulaEngine:
         self._range_deps.pop(coord, None)
         self._col_deps.pop(coord, None)
         self._row_deps.pop(coord, None)
+        self._xsheet_formulas.discard(coord)
 
     def _register_formula_deps(self, coord: Tuple[int, int], raw_str: str) -> None:
         """Register formula dependencies for coord if raw_str is a non-empty formula."""
         self._unregister_formula_deps(coord)
         if isinstance(raw_str, str) and raw_str.startswith("=") and raw_str[1:].strip():
-            _, _, srefs, rrefs, crefs, rowrefs = self._compile_formula(raw_str[1:].strip())
+            _, _, srefs, rrefs, crefs, rowrefs, has_xsheet = self._compile_formula(raw_str[1:].strip())
             if srefs:
                 self._single_deps[coord] = set(srefs)
                 for ref in srefs:
@@ -1814,6 +1887,8 @@ class FormulaEngine:
                 self._col_deps[coord] = list(crefs)
             if rowrefs:
                 self._row_deps[coord] = list(rowrefs)
+            if has_xsheet:
+                self._xsheet_formulas.add(coord)
 
     def _collect_dependents(self, seed_coords) -> Set[Tuple[int, int]]:
         """Return seed_coords plus all transitive dependent formula coordinates via BFS."""
@@ -1906,9 +1981,11 @@ class FormulaEngine:
 
     def evaluate_cell(self, row: int, col: int) -> Any:
         """Recursively evaluate cell, detecting circular references and memoizing results."""
+        stack: Set[Any] = self._shared_eval_stack if self._shared_eval_stack is not None else self._eval_stack
+        key: Tuple[int, ...] = (id(self), row, col) if self._shared_eval_stack is not None else (row, col)
         # Circular reference check MUST precede cache lookup
-        if (row, col) in self._eval_stack:
-            raise _CircularReferenceError((row, col))
+        if key in stack:
+            raise _CircularReferenceError(key)
 
         if (row, col) in self.computed_values:
             return self.computed_values[(row, col)]
@@ -1942,19 +2019,19 @@ class FormulaEngine:
             self.computed_values[(row, col)] = val
             return val
 
-        self._eval_stack.add((row, col))
+        stack.add(key)
         try:
             computed = self._eval_formula(raw_str[1:], row, col)
         except _CircularReferenceError as exc:
             self.computed_values[(row, col)] = self.ERROR_CIRC
-            if exc.target_coord == (row, col):
+            if exc.target_coord == key:
                 computed = self.ERROR_CIRC
             else:
                 raise
         except Exception:
             computed = self.ERROR_GENERIC
         finally:
-            self._eval_stack.discard((row, col))
+            stack.discard(key)
 
         if computed is _BLANK:
             computed = ""
@@ -1968,6 +2045,7 @@ class FormulaEngine:
         self._range_deps.clear()
         self._col_deps.clear()
         self._row_deps.clear()
+        self._xsheet_formulas.clear()
         for coord, raw in list(self.raw_cells.items()):
             raw_str = str(raw) if raw is not None else ""
             if raw_str.startswith("=") and raw_str[1:].strip():
@@ -2230,6 +2308,87 @@ class FormulaEngine:
                         return self.ERROR_REF
                     max_c = max((c for (r, c) in self.raw_cells.keys() if min_r <= r <= max_r), default=0)
                     return self._build_cell_range(min_r, max_r, 0, max_c)
+
+                if func_name == "_XSHEET_CELL_":
+                    if len(node.args) < 2 or self._workbook_resolver is None:
+                        return self.ERROR_REF
+                    sheet_name = self._eval_ast_node(node.args[0], cur_r, cur_c)
+                    if isinstance(sheet_name, str) and sheet_name in self._ALL_ERRORS:
+                        return sheet_name
+                    ref_str = self._eval_ast_node(node.args[1], cur_r, cur_c)
+                    if isinstance(ref_str, str) and ref_str in self._ALL_ERRORS:
+                        return ref_str
+                    target_eng = self._workbook_resolver(str(sheet_name))
+                    if target_eng is None:
+                        return self.ERROR_REF
+                    cell_pos = parse_cell_ref(str(ref_str))
+                    if cell_pos is None:
+                        return self.ERROR_REF
+                    if cell_pos not in target_eng.raw_cells:
+                        return _BLANK
+                    return target_eng.evaluate_cell(cell_pos[0], cell_pos[1])
+
+                if func_name == "_XSHEET_RANGE_":
+                    if len(node.args) < 3 or self._workbook_resolver is None:
+                        return self.ERROR_REF
+                    sheet_name = self._eval_ast_node(node.args[0], cur_r, cur_c)
+                    if isinstance(sheet_name, str) and sheet_name in self._ALL_ERRORS:
+                        return sheet_name
+                    r1_str = self._eval_ast_node(node.args[1], cur_r, cur_c)
+                    r2_str = self._eval_ast_node(node.args[2], cur_r, cur_c)
+                    target_eng = self._workbook_resolver(str(sheet_name))
+                    if target_eng is None:
+                        return self.ERROR_REF
+                    p1 = parse_cell_ref(str(r1_str))
+                    p2 = parse_cell_ref(str(r2_str))
+                    if p1 is None or p2 is None:
+                        return self.ERROR_REF
+                    return target_eng._build_cell_range(
+                        min(p1[0], p2[0]), max(p1[0], p2[0]),
+                        min(p1[1], p2[1]), max(p1[1], p2[1]),
+                    )
+
+                if func_name == "_XSHEET_COLRANGE_":
+                    if len(node.args) < 3 or self._workbook_resolver is None:
+                        return self.ERROR_REF
+                    sheet_name = self._eval_ast_node(node.args[0], cur_r, cur_c)
+                    if isinstance(sheet_name, str) and sheet_name in self._ALL_ERRORS:
+                        return sheet_name
+                    c1_str = str(self._eval_ast_node(node.args[1], cur_r, cur_c))
+                    c2_str = str(self._eval_ast_node(node.args[2], cur_r, cur_c))
+                    target_eng = self._workbook_resolver(str(sheet_name))
+                    if target_eng is None:
+                        return self.ERROR_REF
+                    try:
+                        c1 = col_letter_to_index(c1_str)
+                        c2 = col_letter_to_index(c2_str)
+                    except Exception:
+                        return self.ERROR_REF
+                    min_c, max_c = min(c1, c2), max(c1, c2)
+                    if min_c < 0 or max_c >= MAX_SHEET_COLS:
+                        return self.ERROR_REF
+                    max_r = max((r for (r, c) in target_eng.raw_cells.keys() if min_c <= c <= max_c), default=0)
+                    return target_eng._build_cell_range(0, max_r, min_c, max_c)
+
+                if func_name == "_XSHEET_ROWRANGE_":
+                    if len(node.args) < 3 or self._workbook_resolver is None:
+                        return self.ERROR_REF
+                    sheet_name = self._eval_ast_node(node.args[0], cur_r, cur_c)
+                    if isinstance(sheet_name, str) and sheet_name in self._ALL_ERRORS:
+                        return sheet_name
+                    try:
+                        r1 = int(self._eval_ast_node(node.args[1], cur_r, cur_c)) - 1
+                        r2 = int(self._eval_ast_node(node.args[2], cur_r, cur_c)) - 1
+                    except Exception:
+                        return self.ERROR_REF
+                    target_eng = self._workbook_resolver(str(sheet_name))
+                    if target_eng is None:
+                        return self.ERROR_REF
+                    min_r, max_r = min(r1, r2), max(r1, r2)
+                    if min_r < 0 or max_r >= MAX_SHEET_ROWS:
+                        return self.ERROR_REF
+                    max_c = max((c for (r, c) in target_eng.raw_cells.keys() if min_r <= r <= max_r), default=0)
+                    return target_eng._build_cell_range(min_r, max_r, 0, max_c)
 
                 # Short-circuit control flow & type inspection functions
                 if func_name == "IF":
@@ -6667,9 +6826,19 @@ class SpreadsheetPatchParser:
         r"```(?:csv|tsv|markdown|table|json)?[^\n]*\r?\n(.*?)(?:\r?\n[ \t]*```|```$)",
         re.DOTALL | re.IGNORECASE
     )
-    _CLEAR_LINE_RE = re.compile(r"^\s*(?:[-*\u2022]\s+)?CLEAR\s+([A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?)\s*$", re.IGNORECASE)
-    _RANGE_LINE_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:SET\s+)?([A-Za-z]{1,3}[1-9][0-9]*):([A-Za-z]{1,3}[1-9][0-9]*)\s*[:=]\s*(.+)$", re.IGNORECASE)
-    _LINE_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:SET\s+)?([A-Za-z]{1,3}[1-9][0-9]*)\s*[:=]\s*(.+)$", re.IGNORECASE)
+    _CLEAR_LINE_RE = re.compile(r"^\s*(?:[-*\u2022]\s+)?CLEAR\s+((?:(?:'(?:''|[^'])+'|[A-Za-z0-9_.-]+)!)?[A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?)\s*$", re.IGNORECASE)
+    _RANGE_LINE_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:SET\s+)?((?:(?:'(?:''|[^'])+'|[A-Za-z0-9_.-]+)!)?[A-Za-z]{1,3}[1-9][0-9]*):([A-Za-z]{1,3}[1-9][0-9]*)\s*[:=]\s*(.+)$", re.IGNORECASE)
+    _LINE_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:SET\s+)?((?:(?:'(?:''|[^'])+'|[A-Za-z0-9_.-]+)!)?[A-Za-z]{1,3}[1-9][0-9]*)\s*[:=]\s*(.+)$", re.IGNORECASE)
+    _SHEET_QUAL_REF_RE = re.compile(r"^\s*(?:'((?:''|[^'])+)'|([A-Za-z0-9_.-]+))!(.+?)\s*$")
+
+    @staticmethod
+    def split_sheet_qualified_ref(ref_str: str) -> Tuple[Optional[str], str]:
+        """Split optional 'Sheet!Ref' into (sheet_name_or_None, uppercased_ref)."""
+        m = SpreadsheetPatchParser._SHEET_QUAL_REF_RE.match(ref_str)
+        if m:
+            sheet = m.group(1).replace("''", "'") if m.group(1) is not None else m.group(2)
+            return sheet, m.group(3).upper()
+        return None, ref_str.strip().upper()
     _NUMERIC_LIKE_RE = re.compile(
         r"^[+-]?\$?(?:\d{1,3}(?:,\d{3})+|\d+|\.\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?%?$"
     )
@@ -6799,11 +6968,14 @@ class SpreadsheetPatchParser:
                     json_patches: Dict[str, str] = {}
                     for k, v in obj.items():
                         k_str = str(k).strip()
-                        parsed_ref = parse_cell_ref(k_str)
+                        sheet, inner_ref = cls.split_sheet_qualified_ref(k_str)
+                        parsed_ref = parse_cell_ref(inner_ref)
                         if parsed_ref is not None:
-                            json_patches[cell_to_ref(parsed_ref[0], parsed_ref[1])] = cls._clean_patch_value("" if v is None else str(v))
+                            ref_out = cell_to_ref(parsed_ref[0], parsed_ref[1])
+                            key_out = f"{sheet}!{ref_out}" if sheet is not None else ref_out
+                            json_patches[key_out] = cls._clean_patch_value("" if v is None else str(v))
                         else:
-                            rng = parse_range_ref(k_str)
+                            rng = parse_range_ref(inner_ref)
                             if rng and isinstance(v, list):
                                 (min_r, min_c), (max_r, max_c) = rng
                                 num_cells = (max_r - min_r + 1) * (max_c - min_c + 1)
@@ -6813,7 +6985,9 @@ class SpreadsheetPatchParser:
                                         for c in range(min_c, max_c + 1):
                                             item = v[idx]
                                             idx += 1
-                                            json_patches[cell_to_ref(r, c)] = cls._clean_patch_value("" if item is None else str(item))
+                                            ref_out = cell_to_ref(r, c)
+                                            key_out = f"{sheet}!{ref_out}" if sheet is not None else ref_out
+                                            json_patches[key_out] = cls._clean_patch_value("" if item is None else str(item))
                     if json_patches:
                         patches.update(json_patches)
                         continue
@@ -6839,24 +7013,28 @@ class SpreadsheetPatchParser:
                 m_clear = cls._CLEAR_LINE_RE.match(line)
                 if m_clear:
                     last_single_coord = None
-                    target = m_clear.group(1).upper()
+                    sheet, target = cls.split_sheet_qualified_ref(m_clear.group(1))
                     if ":" in target:
                         rng = parse_range_ref(target)
                         if rng:
                             (min_r, min_c), (max_r, max_c) = rng
                             for r in range(min_r, max_r + 1):
                                 for c in range(min_c, max_c + 1):
-                                    block_line_patches[cell_to_ref(r, c)] = ""
+                                    ref_out = cell_to_ref(r, c)
+                                    key_out = f"{sheet}!{ref_out}" if sheet is not None else ref_out
+                                    block_line_patches[key_out] = ""
                     else:
                         parsed = parse_cell_ref(target)
                         if parsed:
-                            block_line_patches[cell_to_ref(parsed[0], parsed[1])] = ""
+                            ref_out = cell_to_ref(parsed[0], parsed[1])
+                            key_out = f"{sheet}!{ref_out}" if sheet is not None else ref_out
+                            block_line_patches[key_out] = ""
                     continue
 
                 m_range = cls._RANGE_LINE_RE.match(line)
                 if m_range:
                     last_single_coord = None
-                    c1_str = m_range.group(1).upper()
+                    sheet, c1_str = cls.split_sheet_qualified_ref(m_range.group(1))
                     c2_str = m_range.group(2).upper()
                     rhs = m_range.group(3).strip()
                     p1 = parse_cell_ref(c1_str)
@@ -6878,7 +7056,9 @@ class SpreadsheetPatchParser:
                                     for c in range(min_c, max_c + 1):
                                         item = arr[idx]
                                         idx += 1
-                                        block_line_patches[cell_to_ref(r, c)] = cls._clean_patch_value("" if item is None else str(item))
+                                        ref_out = cell_to_ref(r, c)
+                                        key_out = f"{sheet}!{ref_out}" if sheet is not None else ref_out
+                                        block_line_patches[key_out] = cls._clean_patch_value("" if item is None else str(item))
                                 filled_list = True
                         if not filled_list:
                             val = cls._clean_patch_value(rhs)
@@ -6887,14 +7067,19 @@ class SpreadsheetPatchParser:
                                     dr = r - p1[0]
                                     dc = c - p1[1]
                                     shifted = shift_formula_references(val, dr, dc) if val.startswith("=") else val
-                                    block_line_patches[cell_to_ref(r, c)] = shifted
+                                    ref_out = cell_to_ref(r, c)
+                                    key_out = f"{sheet}!{ref_out}" if sheet is not None else ref_out
+                                    block_line_patches[key_out] = shifted
                     continue
 
                 m = cls._LINE_RE.match(line)
                 if m:
-                    coord = m.group(1).upper()
+                    sheet, inner_coord = cls.split_sheet_qualified_ref(m.group(1))
                     raw_val = m.group(2).strip()
-                    if parse_cell_ref(coord):
+                    parsed = parse_cell_ref(inner_coord)
+                    if parsed:
+                        norm_ref = cell_to_ref(parsed[0], parsed[1])
+                        coord = f"{sheet}!{norm_ref}" if sheet is not None else norm_ref
                         block_line_patches[coord] = raw_val
                         last_single_coord = coord
                     else:
