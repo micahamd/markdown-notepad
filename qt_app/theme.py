@@ -430,6 +430,13 @@ QLabel#RibbonGroupCaption {{
     background: transparent;
 }}
 
+QFrame#RibbonGroupDivider {{
+    color: {border};
+    background-color: {border};
+    max-width: 1px;
+    margin: 4px 2px;
+}}
+
 QToolButton {{
     background-color: transparent;
     color: {fg};
@@ -458,6 +465,32 @@ QToolButton:checked {{
 
 QToolButton:disabled {{
     color: {muted_fg};
+}}
+
+QToolButton[ribbonSize="large"] {{
+    padding: 4px 7px 2px 7px;
+    min-width: 48px;
+    min-height: 54px;
+    font-size: 8.5pt;
+    spacing: 2px;
+}}
+
+QToolButton[ribbonSize="large"][popupMode="2"] {{
+    padding-right: 12px;
+}}
+
+QToolButton[ribbonSize="compact"] {{
+    padding: 2px 6px;
+    min-height: 22px;
+    font-size: 8.5pt;
+    spacing: 4px;
+}}
+
+QToolButton[ribbonSize="icon"] {{
+    padding: 3px;
+    min-width: 24px;
+    min-height: 22px;
+    spacing: 0px;
 }}
 
 QToolButton::menu-indicator {{

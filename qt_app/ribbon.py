@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMenu,
     QSizePolicy,
     QTabWidget,
@@ -27,6 +28,11 @@ try:
     from qt_app.theme import THEME_PALETTES
 except ImportError:
     from .theme import THEME_PALETTES
+
+try:
+    from qt_app.ribbon_icons import get_ribbon_icon, make_color_bar_icon
+except ImportError:
+    from .ribbon_icons import get_ribbon_icon, make_color_bar_icon
 
 
 _COMMON_WORD_FONTS = [
@@ -63,18 +69,6 @@ _TABLE_STYLES = (
     ("Banded / Striped", "striped"),
     ("Theme Accent Header", "accent-header"),
 )
-
-
-def _color_swatch_icon(hex_color: str, size: int = 14) -> QIcon:
-    pix = QPixmap(size, size)
-    pix.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pix)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setPen(QColor("#64748b"))
-    painter.setBrush(QColor(hex_color))
-    painter.drawRoundedRect(1, 1, size - 2, size - 2, 2, 2)
-    painter.end()
-    return QIcon(pix)
 
 
 _QA_READ_TOOLTIP = (
@@ -171,20 +165,35 @@ class _TableGridPicker(QWidget):
 class _RibbonGroup(QWidget):
     """Labeled vertical group box inside a Ribbon tab with bottom caption and right divider."""
 
-    def __init__(self, title: str, parent: Optional[QWidget] = None, show_divider: bool = True):
+    def __init__(
+        self,
+        title: str,
+        parent: Optional[QWidget] = None,
+        show_divider: bool = True,
+        horizontal: bool = False,
+    ):
         super().__init__(parent)
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(1, 2, 1, 2)
+        outer.setContentsMargins(1, 1, 1, 1)
         outer.setSpacing(2)
 
         col = QVBoxLayout()
-        col.setContentsMargins(4, 2, 4, 2)
-        col.setSpacing(4)
+        col.setContentsMargins(4, 2, 4, 1)
+        col.setSpacing(2)
 
         self.body = QWidget(self)
-        self.body_layout = QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(0, 0, 0, 0)
-        self.body_layout.setSpacing(4)
+        self.body_layout: QLayout
+        if horizontal:
+            hlay = QHBoxLayout(self.body)
+            hlay.setContentsMargins(0, 0, 0, 0)
+            hlay.setSpacing(5)
+            hlay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            self.body_layout = hlay
+        else:
+            vlay = QVBoxLayout(self.body)
+            vlay.setContentsMargins(0, 0, 0, 0)
+            vlay.setSpacing(3)
+            self.body_layout = vlay
         col.addWidget(self.body, 1)
 
         caption = QLabel(title, self)
@@ -196,14 +205,15 @@ class _RibbonGroup(QWidget):
 
         if show_divider:
             div = QFrame(self)
+            div.setObjectName("RibbonGroupDivider")
             div.setFrameShape(QFrame.Shape.VLine)
             div.setFrameShadow(QFrame.Shadow.Plain)
-            div.setStyleSheet("color: rgba(148, 163, 184, 0.35);")
+            div.setFixedWidth(1)
             outer.addWidget(div)
 
 
 class WordRibbon(QWidget):
-    """Microsoft Word-style tabbed Ribbon with Quick Access bar and live state sync."""
+    """Microsoft Word-style consolidated Ribbon with Quick Access bar, vector icons, and live state sync."""
 
     commandTriggered = Signal(str, object)
     actionTriggered = Signal(str, object)
@@ -212,9 +222,13 @@ class WordRibbon(QWidget):
         super().__init__(parent)
         self.setObjectName("RibbonHost")
         self._collapsed = False
+        self._is_dark = False
+        self._theme_accent = THEME_PALETTES["Royal Purple"]["accent"]
+        self._theme_fg = THEME_PALETTES["Royal Purple"]["visual_fg"]
         self._current_font_color = "#dc2626"
         self._current_highlight_color = "#fef08a"
-        self._expanded_tab_height = 136
+        self._expanded_tab_height = 138
+        self._icon_bindings: List[Tuple[QToolButton, str, int]] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -231,23 +245,76 @@ class WordRibbon(QWidget):
 
         # Right-side collapse toggle button in tab corner
         self._collapse_btn = QToolButton(self.tabs)
-        self._collapse_btn.setText("▲")
+        self._collapse_btn.setText("Collapse Ribbon")
+        self._collapse_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._collapse_btn.setIconSize(QSize(14, 14))
+        self._collapse_btn.setFixedSize(26, 22)
+        self._collapse_btn.setProperty("ribbonSize", "icon")
         self._collapse_btn.setToolTip("Collapse / Expand Ribbon")
         self._collapse_btn.setCheckable(True)
+        self._collapse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._collapse_btn.clicked.connect(self.toggle_collapsed)
         self.tabs.setCornerWidget(self._collapse_btn, Qt.Corner.TopRightCorner)
 
         self._build_home_tab()
         self._build_insert_tab()
-        self._build_layout_tab()
-        self._build_review_tab()
-        self._build_view_tab()
-        self._build_ai_dictation_tab()
+        self._build_layout_view_tab()
+        self._build_review_ai_tab()
 
+        self._refresh_icons()
         self.tabs.setFixedHeight(self._expanded_tab_height)
         root.addWidget(self.tabs)
 
     # ------------------------------------------------------------------ Helpers
+
+    def _register_icon(self, btn: QToolButton, icon_name: str, size: int = 16) -> None:
+        self._icon_bindings.append((btn, icon_name, int(size)))
+        btn.setIcon(
+            get_ribbon_icon(
+                icon_name,
+                size=size,
+                fg=self._theme_fg,
+                accent=self._theme_accent,
+                is_dark=self._is_dark,
+            )
+        )
+
+    def _refresh_icons(self) -> None:
+        for btn, icon_name, size in self._icon_bindings:
+            btn.setIcon(
+                get_ribbon_icon(
+                    icon_name,
+                    size=size,
+                    fg=self._theme_fg,
+                    accent=self._theme_accent,
+                    is_dark=self._is_dark,
+                )
+            )
+        collapse_name = "collapse_down" if self._collapsed else "collapse_up"
+        self._collapse_btn.setIcon(
+            get_ribbon_icon(
+                collapse_name,
+                size=14,
+                fg=self._theme_fg,
+                accent=self._theme_accent,
+                is_dark=self._is_dark,
+            )
+        )
+        if hasattr(self, "_color_btn"):
+            self._color_btn.setIcon(
+                make_color_bar_icon(self._current_font_color, fg=self._theme_fg, size=14, mode="swatch")
+            )
+        if hasattr(self, "_highlight_btn"):
+            self._highlight_btn.setIcon(
+                make_color_bar_icon(self._current_highlight_color, fg=self._theme_fg, size=14, mode="highlight")
+            )
+
+    def _apply_tooltip(self, btn: QToolButton, tooltip: str, shortcut: str = "") -> None:
+        if tooltip:
+            if shortcut and f"({shortcut})" not in tooltip:
+                btn.setToolTip(f"{tooltip} ({shortcut})")
+            else:
+                btn.setToolTip(tooltip)
 
     def _make_btn(
         self,
@@ -267,11 +334,7 @@ class WordRibbon(QWidget):
         btn.setAutoRaise(False)
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setMinimumHeight(24)
-        if tooltip:
-            if shortcut and f"({shortcut})" not in tooltip:
-                btn.setToolTip(f"{tooltip} ({shortcut})")
-            else:
-                btn.setToolTip(tooltip)
+        self._apply_tooltip(btn, tooltip, shortcut)
         if min_width > 0:
             btn.setMinimumWidth(min_width)
         font = btn.font()
@@ -282,19 +345,92 @@ class WordRibbon(QWidget):
         btn.setFont(font)
         return btn
 
+    def _make_large_btn(
+        self,
+        text: str,
+        icon_name: str,
+        tooltip: str = "",
+        checkable: bool = False,
+        shortcut: str = "",
+        popup_mode: Optional[QToolButton.ToolButtonPopupMode] = None,
+    ) -> QToolButton:
+        btn = QToolButton(self)
+        btn.setText(text)
+        btn.setCheckable(checkable)
+        btn.setAutoRaise(False)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        btn.setIconSize(QSize(24, 24))
+        btn.setFixedHeight(60)
+        btn.setMinimumWidth(52)
+        btn.setProperty("ribbonSize", "large")
+        if popup_mode is not None:
+            btn.setPopupMode(popup_mode)
+        self._apply_tooltip(btn, tooltip, shortcut)
+        self._register_icon(btn, icon_name, size=24)
+        return btn
+
+    def _make_compact_btn(
+        self,
+        text: str,
+        icon_name: str = "",
+        tooltip: str = "",
+        checkable: bool = False,
+        shortcut: str = "",
+        popup_mode: Optional[QToolButton.ToolButtonPopupMode] = None,
+    ) -> QToolButton:
+        btn = QToolButton(self)
+        btn.setText(text)
+        btn.setCheckable(checkable)
+        btn.setAutoRaise(False)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setFixedHeight(26)
+        btn.setProperty("ribbonSize", "compact")
+        if icon_name:
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            btn.setIconSize(QSize(16, 16))
+            self._register_icon(btn, icon_name, size=16)
+        if popup_mode is not None:
+            btn.setPopupMode(popup_mode)
+        self._apply_tooltip(btn, tooltip, shortcut)
+        return btn
+
+    def _make_icon_btn(
+        self,
+        accessible_text: str,
+        icon_name: str,
+        tooltip: str = "",
+        checkable: bool = False,
+        shortcut: str = "",
+        size: Tuple[int, int] = (28, 26),
+    ) -> QToolButton:
+        btn = QToolButton(self)
+        btn.setText(accessible_text)
+        btn.setCheckable(checkable)
+        btn.setAutoRaise(False)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        btn.setIconSize(QSize(16, 16))
+        btn.setFixedSize(size[0], size[1])
+        btn.setProperty("ribbonSize", "icon")
+        self._apply_tooltip(btn, tooltip, shortcut)
+        self._register_icon(btn, icon_name, size=16)
+        return btn
+
     def _wrap_tab_page(self) -> tuple[QWidget, QHBoxLayout]:
         page = QWidget(self.tabs)
         layout = QHBoxLayout(page)
-        layout.setContentsMargins(4, 3, 4, 3)
-        layout.setSpacing(2)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(4)
         return page, layout
 
     def _make_section_break_btn(self) -> QToolButton:
-        btn = self._make_btn(
-            "▭ Section Break ▾",
+        btn = self._make_compact_btn(
+            "Section Break ▾",
+            "section_break",
             "Insert Next-Page Section Break — starts a new section with Portrait or Landscape orientation",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
         )
-        btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(btn)
         menu.setToolTipsVisible(True)
         menu.addAction(
@@ -308,6 +444,20 @@ class WordRibbon(QWidget):
         btn.setMenu(menu)
         return btn
 
+    def _make_two_row_stack(self, top_widget: QWidget | QLayout, bot_widget: QWidget | QLayout) -> QVBoxLayout:
+        stack = QVBoxLayout()
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(4)
+        if isinstance(top_widget, QLayout):
+            stack.addLayout(top_widget)
+        else:
+            stack.addWidget(top_widget)
+        if isinstance(bot_widget, QLayout):
+            stack.addLayout(bot_widget)
+        else:
+            stack.addWidget(bot_widget)
+        return stack
+
     # ------------------------------------------------------------------ Quick Access Bar
 
     def _build_quick_access_bar(self) -> QWidget:
@@ -315,26 +465,30 @@ class WordRibbon(QWidget):
         bar.setObjectName("QuickAccessBar")
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(8, 3, 8, 3)
-        lay.setSpacing(4)
+        lay.setSpacing(3)
 
-        btn_new = self._make_btn("New Doc", "New Document (Ctrl+N)", shortcut="Ctrl+N")
+        btn_new = self._make_icon_btn("New Doc", "new_doc", "New Document", shortcut="Ctrl+N")
         btn_new.clicked.connect(lambda: self.actionTriggered.emit("new_doc", None))
         lay.addWidget(btn_new)
 
-        btn_sheet = self._make_btn("New Sheet", "New Spreadsheet Tab", shortcut="Ctrl+Shift+N")
+        btn_sheet = self._make_icon_btn("New Sheet", "new_sheet", "New Spreadsheet Tab", shortcut="Ctrl+Shift+N")
         btn_sheet.clicked.connect(lambda: self.actionTriggered.emit("new_sheet", None))
         lay.addWidget(btn_sheet)
 
-        btn_open = self._make_btn("Open", "Open File (Ctrl+O)", shortcut="Ctrl+O")
+        btn_open = self._make_icon_btn("Open", "open_folder", "Open File", shortcut="Ctrl+O")
         btn_open.clicked.connect(lambda: self.actionTriggered.emit("open", None))
         lay.addWidget(btn_open)
 
-        btn_save = self._make_btn("Save", "Save Document (Ctrl+S)", shortcut="Ctrl+S")
+        btn_save = self._make_icon_btn("Save", "save", "Save Document", shortcut="Ctrl+S")
         btn_save.clicked.connect(lambda: self.actionTriggered.emit("save", None))
         lay.addWidget(btn_save)
 
-        btn_export = self._make_btn("Save As / Export ▾", "Save As DOCX/MD or Export PDF/HTML")
-        btn_export.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        btn_export = self._make_compact_btn(
+            "Export ▾",
+            "export_doc",
+            "Save As DOCX/MD or Export PDF/HTML",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
+        )
         export_menu = QMenu(btn_export)
         export_menu.setToolTipsVisible(True)
         export_menu.addAction("Save As Word (.docx)...", lambda: self.actionTriggered.emit("save_as_docx", None))
@@ -346,28 +500,35 @@ class WordRibbon(QWidget):
         lay.addWidget(btn_export)
 
         sep = QFrame(bar)
+        sep.setObjectName("RibbonGroupDivider")
         sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("color: rgba(148, 163, 184, 0.4);")
+        sep.setFixedWidth(1)
         lay.addWidget(sep)
 
-        self._qa_undo_btn = self._make_btn("↶ Undo", "Undo", shortcut="Ctrl+Z")
+        self._qa_undo_btn = self._make_icon_btn("Undo", "undo", "Undo", shortcut="Ctrl+Z")
         self._qa_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("undo", None))
         lay.addWidget(self._qa_undo_btn)
 
-        self._qa_redo_btn = self._make_btn("↷ Redo", "Redo", shortcut="Ctrl+Y")
+        self._qa_redo_btn = self._make_icon_btn("Redo", "redo", "Redo", shortcut="Ctrl+Y")
         self._qa_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("redo", None))
         lay.addWidget(self._qa_redo_btn)
 
         lay.addStretch(1)
 
-        self._qa_ai_btn = self._make_btn("💬 AI Chat", "Toggle AI Assistant Sidebar", checkable=True)
+        self._qa_ai_btn = self._make_compact_btn(
+            "AI Chat", "ai_chat", "Toggle AI Assistant Sidebar", checkable=True
+        )
         self._qa_ai_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_ai_dock", bool(checked))
         )
         lay.addWidget(self._qa_ai_btn)
 
-        btn_qa_read = self._make_btn("🔊 Read", _QA_READ_TOOLTIP)
-        btn_qa_read.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        btn_qa_read = self._make_compact_btn(
+            "Read",
+            "read_aloud",
+            _QA_READ_TOOLTIP,
+            popup_mode=QToolButton.ToolButtonPopupMode.MenuButtonPopup,
+        )
         btn_qa_read.clicked.connect(lambda: self.actionTriggered.emit("tts_read_selection", None))
         qa_read_menu = QMenu(btn_qa_read)
         qa_read_menu.setToolTipsVisible(True)
@@ -380,16 +541,17 @@ class WordRibbon(QWidget):
         lay.addWidget(btn_qa_read)
         self._qa_read_btn = btn_qa_read
 
-        btn_qa_stop = self._make_btn("⏹ Stop", "Stop active voice dictation")
+        btn_qa_stop = self._make_icon_btn("Stop", "stop", "Stop active voice dictation")
         btn_qa_stop.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
         lay.addWidget(btn_qa_stop)
         self._qa_stop_btn = btn_qa_stop
 
-        self._qa_theme_btn = self._make_btn(
+        self._qa_theme_btn = self._make_compact_btn(
             "Theme: Light",
+            "theme_mode",
             "Toggle Light / Dark Theme — click to toggle mode, or click arrow for presets & customizer",
+            popup_mode=QToolButton.ToolButtonPopupMode.MenuButtonPopup,
         )
-        self._qa_theme_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self._qa_theme_btn.clicked.connect(lambda: self.actionTriggered.emit("toggle_theme", None))
         theme_menu = QMenu(self._qa_theme_btn)
         theme_menu.setToolTipsVisible(True)
@@ -403,13 +565,17 @@ class WordRibbon(QWidget):
         self._qa_theme_btn.setMenu(theme_menu)
         lay.addWidget(self._qa_theme_btn)
 
-        btn_find = self._make_btn("Find", "Find & Replace (Ctrl+F)", shortcut="Ctrl+F")
+        btn_find = self._make_icon_btn("Find", "find", "Find & Replace", shortcut="Ctrl+F")
         btn_find.clicked.connect(lambda: self.actionTriggered.emit("find_replace", None))
         lay.addWidget(btn_find)
 
+        btn_cmds = self._make_icon_btn("Commands", "commands", "Open Command Palette", shortcut="Ctrl+K")
+        btn_cmds.clicked.connect(lambda: self.actionTriggered.emit("open_command_palette", None))
+        lay.addWidget(btn_cmds)
+
         return bar
 
-    # ------------------------------------------------------------------ Home Tab
+    # ------------------------------------------------------------------ Tab 1: Home
 
     def _build_home_tab(self) -> None:
         page, lay = self._wrap_tab_page()
@@ -417,16 +583,18 @@ class WordRibbon(QWidget):
         # Group 1: History / Clipboard
         grp_hist = _RibbonGroup("History", page)
         row_h = QHBoxLayout()
-        row_h.setSpacing(2)
-        self._home_undo_btn = self._make_btn("↶ Undo", "Undo (Ctrl+Z)")
+        row_h.setSpacing(3)
+        self._home_undo_btn = self._make_icon_btn("Undo", "undo", "Undo", shortcut="Ctrl+Z", size=(30, 26))
         self._home_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("undo", None))
-        self._home_redo_btn = self._make_btn("↷ Redo", "Redo (Ctrl+Y)")
+        self._home_redo_btn = self._make_icon_btn("Redo", "redo", "Redo", shortcut="Ctrl+Y", size=(30, 26))
         self._home_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("redo", None))
         row_h.addWidget(self._home_undo_btn)
         row_h.addWidget(self._home_redo_btn)
         grp_hist.body_layout.addLayout(row_h)
 
-        self._clear_fmt_btn = self._make_btn("Clear Format", "Clear all formatting on selection")
+        self._clear_fmt_btn = self._make_compact_btn(
+            "Clear", "clear_format", "Clear all formatting on selection"
+        )
         self._clear_fmt_btn.clicked.connect(lambda: self.commandTriggered.emit("clearFormatting", None))
         grp_hist.body_layout.addWidget(self._clear_fmt_btn)
         lay.addWidget(grp_hist)
@@ -434,7 +602,7 @@ class WordRibbon(QWidget):
         # Group 2: Font
         grp_font = _RibbonGroup("Font", page)
         font_top = QHBoxLayout()
-        font_top.setSpacing(2)
+        font_top.setSpacing(3)
 
         self._font_family_cb = QComboBox(page)
         self._font_family_cb.setEditable(True)
@@ -499,13 +667,16 @@ class WordRibbon(QWidget):
             self._sub_btn,
             self._sup_btn,
         ):
-            fmt_btn.setFixedSize(22, 24)
+            fmt_btn.setFixedSize(22, 26)
+            fmt_btn.setProperty("ribbonSize", "icon")
 
         self._color_btn = self._make_btn(
             "A",
             "Font Color — click to choose color, or click arrow to reset",
         )
-        self._color_btn.setIcon(_color_swatch_icon(self._current_font_color))
+        self._color_btn.setFixedHeight(26)
+        self._color_btn.setIcon(make_color_bar_icon(self._current_font_color, fg=self._theme_fg, size=14, mode="swatch"))
+        self._color_btn.setIconSize(QSize(14, 14))
         self._color_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._color_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self._color_btn.clicked.connect(self._pick_font_color)
@@ -519,7 +690,11 @@ class WordRibbon(QWidget):
             "Highlight",
             "Text Highlight Color — click to apply active swatch, or click arrow for colors",
         )
-        self._highlight_btn.setIcon(_color_swatch_icon(self._current_highlight_color))
+        self._highlight_btn.setFixedHeight(26)
+        self._highlight_btn.setIcon(
+            make_color_bar_icon(self._current_highlight_color, fg=self._theme_fg, size=14, mode="highlight")
+        )
+        self._highlight_btn.setIconSize(QSize(14, 14))
         self._highlight_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._highlight_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self._highlight_btn.clicked.connect(
@@ -527,7 +702,7 @@ class WordRibbon(QWidget):
         )
         hl_menu = QMenu(self._highlight_btn)
         for name, hex_c in _HIGHLIGHT_SWATCHES:
-            act = QAction(_color_swatch_icon(hex_c), name, hl_menu)
+            act = QAction(make_color_bar_icon(hex_c, size=14, mode="swatch"), name, hl_menu)
             act.triggered.connect(lambda _chk=False, col=hex_c: self._apply_highlight(col))
             hl_menu.addAction(act)
         hl_menu.addSeparator()
@@ -542,21 +717,22 @@ class WordRibbon(QWidget):
         # Group 3: Paragraph & Lists
         grp_para = _RibbonGroup("Paragraph", page)
         para_top = QHBoxLayout()
-        para_top.setSpacing(2)
+        para_top.setSpacing(3)
 
-        self._bullet_btn = self._make_btn("• List", "Bulleted List", checkable=True)
+        self._bullet_btn = self._make_icon_btn("Bullets", "bullet_list", "Bulleted List", checkable=True)
         self._bullet_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleBulletList", None))
         para_top.addWidget(self._bullet_btn)
 
-        self._ordered_btn = self._make_btn("1. List", "Numbered List", checkable=True)
+        self._ordered_btn = self._make_icon_btn("Numbered", "ordered_list", "Numbered List", checkable=True)
         self._ordered_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleOrderedList", None))
         para_top.addWidget(self._ordered_btn)
 
-        self._task_btn = self._make_btn("☑ List", "Checklist", checkable=True)
+        self._task_btn = self._make_icon_btn("Checklist", "task_list", "Checklist", checkable=True)
         self._task_btn.clicked.connect(lambda: self.commandTriggered.emit("toggleTaskList", None))
         para_top.addWidget(self._task_btn)
 
-        lbl_spacing = QLabel("↕ Spacing:", page)
+        para_top.addSpacing(4)
+        lbl_spacing = QLabel("Spacing:", page)
         lbl_spacing.setToolTip("Paragraph Line Spacing (1.0 = Single, 1.15 = Default, 1.5, 2.0 = Double)")
         para_top.addWidget(lbl_spacing)
 
@@ -571,22 +747,23 @@ class WordRibbon(QWidget):
         grp_para.body_layout.addLayout(para_top)
 
         para_bot = QHBoxLayout()
-        para_bot.setSpacing(2)
+        para_bot.setSpacing(3)
         self._align_group = QButtonGroup(self)
         self._align_group.setExclusive(True)
         self._align_buttons: Dict[str, QToolButton] = {}
-        for key, label, tip in (
-            ("left", "Left", "Align Left"),
-            ("center", "Center", "Center"),
-            ("right", "Right", "Align Right"),
-            ("justify", "Justify", "Justify"),
+        for key, label, icon_name, tip in (
+            ("left", "Left", "align_left", "Align Left"),
+            ("center", "Center", "align_center", "Center"),
+            ("right", "Right", "align_right", "Align Right"),
+            ("justify", "Justify", "align_justify", "Justify"),
         ):
-            abtn = self._make_btn(label, tip, checkable=True)
+            abtn = self._make_icon_btn(label, icon_name, tip, checkable=True, size=(30, 26))
             abtn.clicked.connect(lambda _chk=False, al=key: self.commandTriggered.emit("setTextAlign", {"align": al}))
             self._align_group.addButton(abtn)
             self._align_buttons[key] = abtn
             para_bot.addWidget(abtn)
         self._align_buttons["left"].setChecked(True)
+        para_bot.addStretch(1)
 
         grp_para.body_layout.addLayout(para_bot)
         lay.addWidget(grp_para)
@@ -594,7 +771,7 @@ class WordRibbon(QWidget):
         # Group 4: Styles
         grp_styles = _RibbonGroup("Styles", page, show_divider=True)
         style_top = QHBoxLayout()
-        style_top.setSpacing(2)
+        style_top.setSpacing(3)
         lbl_style = QLabel("Style:", page)
         lbl_style.setToolTip("Paragraph / Heading Style")
         style_top.addWidget(lbl_style)
@@ -611,85 +788,86 @@ class WordRibbon(QWidget):
         quick_styles.setSpacing(2)
         for lvl in (1, 2, 3):
             hb = self._make_btn(f"H{lvl}", f"Toggle Heading {lvl}")
+            hb.setFixedHeight(26)
+            hb.setProperty("ribbonSize", "compact")
             hb.clicked.connect(lambda _chk=False, lv=lvl: self.commandTriggered.emit("setHeading", {"level": lv}))
             quick_styles.addWidget(hb)
         nb = self._make_btn("Normal", "Set Normal Paragraph")
+        nb.setFixedHeight(26)
+        nb.setProperty("ribbonSize", "compact")
         nb.clicked.connect(lambda: self.commandTriggered.emit("setParagraph", None))
         quick_styles.addWidget(nb)
         grp_styles.body_layout.addLayout(quick_styles)
         lay.addWidget(grp_styles)
 
-        # Group 5: Review
-        grp_review = _RibbonGroup("Review", page)
-        self._home_tc_btn = self._make_btn("Track Changes", "Toggle Track Changes recording", checkable=True)
+        # Group 5: Quick Review
+        grp_review = _RibbonGroup("Review", page, horizontal=True)
+        self._home_tc_btn = self._make_large_btn(
+            "Track\nChanges", "track_changes", "Toggle Track Changes recording", checkable=True
+        )
         self._home_tc_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_track_changes", bool(checked))
         )
         grp_review.body_layout.addWidget(self._home_tc_btn)
 
-        rev_bot = QHBoxLayout()
-        rev_bot.setSpacing(2)
-        btn_home_comment = self._make_btn("💬 Comment", "Add Comment on Selection")
+        btn_home_comment = self._make_compact_btn("Comment", "comment_add", "Add Comment on Selection")
         btn_home_comment.clicked.connect(lambda: self.actionTriggered.emit("add_comment", None))
-        rev_bot.addWidget(btn_home_comment)
 
-        self._home_comments_btn = self._make_btn(
-            "Reviews", "Toggle Comments & Track Changes Sidebar", checkable=True
+        self._home_comments_btn = self._make_compact_btn(
+            "Reviews", "comments_panel", "Toggle Comments & Track Changes Sidebar", checkable=True
         )
         self._home_comments_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_comments_dock", bool(checked))
         )
-        rev_bot.addWidget(self._home_comments_btn)
-        grp_review.body_layout.addLayout(rev_bot)
+        grp_review.body_layout.addLayout(self._make_two_row_stack(btn_home_comment, self._home_comments_btn))
         lay.addWidget(grp_review)
 
         # Group 6: AI & Voice
-        grp_ai_voice = _RibbonGroup("AI & Voice", page, show_divider=False)
-        ai_top = QHBoxLayout()
-        ai_top.setSpacing(2)
-        self._home_ai_btn = self._make_btn("💬 AI Chat", "Show / Hide AI Assistant Sidebar", checkable=True)
+        grp_ai_voice = _RibbonGroup("AI & Voice", page, show_divider=False, horizontal=True)
+        self._home_ai_btn = self._make_large_btn(
+            "AI Chat", "ai_chat", "Show / Hide AI Assistant Sidebar", checkable=True
+        )
         self._home_ai_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_ai_dock", bool(checked))
         )
-        ai_top.addWidget(self._home_ai_btn)
+        grp_ai_voice.body_layout.addWidget(self._home_ai_btn)
 
-        btn_home_rewrite = self._make_btn("✍ Rewrite", "Suggest AI rewrite as Track Changes")
+        btn_home_rewrite = self._make_compact_btn(
+            "Rewrite", "ai_rewrite", "Suggest AI rewrite as Track Changes"
+        )
         btn_home_rewrite.clicked.connect(lambda: self.actionTriggered.emit("ai_suggest_rewrite", None))
-        ai_top.addWidget(btn_home_rewrite)
-        grp_ai_voice.body_layout.addLayout(ai_top)
 
-        ai_bot = QHBoxLayout()
-        ai_bot.setSpacing(2)
-        btn_home_read = self._make_btn("🔊 Read", "Read selected text aloud")
+        ai_voice_bot = QHBoxLayout()
+        ai_voice_bot.setSpacing(2)
+        btn_home_read = self._make_compact_btn("Read", "read_aloud", "Read selected text aloud")
         btn_home_read.clicked.connect(lambda: self.actionTriggered.emit("tts_read_selection", None))
-        ai_bot.addWidget(btn_home_read)
+        ai_voice_bot.addWidget(btn_home_read)
         self._home_read_btn = btn_home_read
 
-        btn_home_stop = self._make_btn("⏹ Stop", "Stop active dictation")
+        btn_home_stop = self._make_icon_btn("Stop", "stop", "Stop active dictation")
         btn_home_stop.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
-        ai_bot.addWidget(btn_home_stop)
+        ai_voice_bot.addWidget(btn_home_stop)
         self._home_stop_btn = btn_home_stop
-        grp_ai_voice.body_layout.addLayout(ai_bot)
+
+        grp_ai_voice.body_layout.addLayout(self._make_two_row_stack(btn_home_rewrite, ai_voice_bot))
         lay.addWidget(grp_ai_voice)
 
         lay.addStretch(1)
         self.tabs.addTab(page, "Home")
 
-    # ------------------------------------------------------------------ Insert Tab
+    # ------------------------------------------------------------------ Tab 2: Insert
 
     def _build_insert_tab(self) -> None:
         page, lay = self._wrap_tab_page()
 
-        # Tables
-        grp_tbl = _RibbonGroup("Tables", page)
-        tbl_row = QHBoxLayout()
-        tbl_row.setSpacing(4)
-
-        btn_table = self._make_btn(
-            "⊞ Insert Table ▾",
+        # Group 1: Tables
+        grp_tbl = _RibbonGroup("Tables", page, horizontal=True)
+        btn_table = self._make_large_btn(
+            "Insert\nTable ▾",
+            "table",
             "Insert Table — pick grid dimensions or specify a custom table size",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
         )
-        btn_table.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tbl_menu = QMenu(btn_table)
         tbl_menu.setToolTipsVisible(True)
         picker = _TableGridPicker(8, 8, tbl_menu)
@@ -703,7 +881,7 @@ class WordRibbon(QWidget):
         tbl_menu.addSeparator()
         tbl_menu.addAction("Custom Table Size...", lambda: self.actionTriggered.emit("insert_table", None))
         btn_table.setMenu(tbl_menu)
-        tbl_row.addWidget(btn_table)
+        grp_tbl.body_layout.addWidget(btn_table)
 
         self._table_style_group = QActionGroup(self)
         self._table_style_group.setExclusive(True)
@@ -719,11 +897,12 @@ class WordRibbon(QWidget):
             self._table_style_group.addAction(act)
             self._table_style_actions[style_key] = act
 
-        btn_tbl_edit = self._make_btn(
+        btn_tbl_edit = self._make_compact_btn(
             "Table Tools ▾",
+            "table_tools",
             "Table Tools — insert or delete rows/columns, merge/split cells, toggle header row, or set table style",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
         )
-        btn_tbl_edit.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tedit_menu = QMenu(btn_tbl_edit)
         tedit_menu.setToolTipsVisible(True)
         tedit_menu.addAction("Add Row Below", lambda: self.commandTriggered.emit("tableAddRowAfter", None))
@@ -743,313 +922,185 @@ class WordRibbon(QWidget):
         for _, style_key in _TABLE_STYLES:
             style_sub.addAction(self._table_style_actions[style_key])
         btn_tbl_edit.setMenu(tedit_menu)
-        tbl_row.addWidget(btn_tbl_edit)
 
-        self._table_style_btn = self._make_btn(
+        self._table_style_btn = self._make_compact_btn(
             "Table Style ▾",
+            "table_style",
             "Table Style — apply a Word-compatible table visual preset (Modern, APA, Grid, Striped, Accent)",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
         )
-        self._table_style_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tstyle_menu = QMenu(self._table_style_btn)
         tstyle_menu.setToolTipsVisible(True)
         for _, style_key in _TABLE_STYLES:
             tstyle_menu.addAction(self._table_style_actions[style_key])
         self._table_style_btn.setMenu(tstyle_menu)
-        tbl_row.addWidget(self._table_style_btn)
 
-        grp_tbl.body_layout.addLayout(tbl_row)
+        grp_tbl.body_layout.addLayout(self._make_two_row_stack(btn_tbl_edit, self._table_style_btn))
         lay.addWidget(grp_tbl)
 
-        # Illustrations & Pages
-        grp_media = _RibbonGroup("Illustrations & Breaks", page)
-        media_row = QHBoxLayout()
-        media_row.setSpacing(4)
-
-        btn_img = self._make_btn("🖼 Picture", "Insert Picture — embed an image file into the document")
-        btn_img.clicked.connect(lambda: self.actionTriggered.emit("insert_image", None))
-        media_row.addWidget(btn_img)
-
-        btn_pb = self._make_btn("📄 Page Break", "Insert Page Break — starts a new page in the current section")
+        # Group 2: Pages & Breaks
+        grp_breaks = _RibbonGroup("Pages & Breaks", page, horizontal=True)
+        btn_pb = self._make_large_btn(
+            "Page\nBreak",
+            "page_break",
+            "Insert Page Break — starts a new page in the current section",
+        )
         btn_pb.clicked.connect(lambda: self.actionTriggered.emit("insert_page_break", None))
-        media_row.addWidget(btn_pb)
+        grp_breaks.body_layout.addWidget(btn_pb)
 
         btn_sb = self._make_section_break_btn()
-        media_row.addWidget(btn_sb)
-
-        btn_hr = self._make_btn("― Horizontal Rule", "Insert Horizontal Rule — adds a full-width horizontal divider line")
-        btn_hr.clicked.connect(lambda: self.commandTriggered.emit("setHorizontalRule", None))
-        media_row.addWidget(btn_hr)
-
-        grp_media.body_layout.addLayout(media_row)
-        lay.addWidget(grp_media)
-
-        # Links, Math & Comments
-        grp_extra = _RibbonGroup("Links, Equations & Notes", page)
-        extra_row = QHBoxLayout()
-        extra_row.setSpacing(4)
-
-        btn_link = self._make_btn("🔗 Hyperlink", "Insert or Edit Hyperlink (Ctrl+K)", shortcut="Ctrl+K")
-        btn_link.clicked.connect(lambda: self.actionTriggered.emit("insert_link", None))
-        extra_row.addWidget(btn_link)
-
-        btn_math = self._make_btn(
-            "∑ Equation",
-            "Insert KaTeX Math Equation — click for inline ($...$), or click arrow for display block ($$...$$)",
+        btn_hr = self._make_compact_btn(
+            "Horizontal Rule",
+            "horizontal_rule",
+            "Insert Horizontal Rule — adds a full-width horizontal divider line",
         )
-        btn_math.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        btn_hr.clicked.connect(lambda: self.commandTriggered.emit("setHorizontalRule", None))
+        grp_breaks.body_layout.addLayout(self._make_two_row_stack(btn_sb, btn_hr))
+        lay.addWidget(grp_breaks)
+
+        # Group 3: Media & Links
+        grp_media = _RibbonGroup("Media & Links", page, horizontal=True)
+        btn_img = self._make_large_btn(
+            "Picture",
+            "picture",
+            "Insert Picture — embed an image file into the document",
+        )
+        btn_img.clicked.connect(lambda: self.actionTriggered.emit("insert_image", None))
+        grp_media.body_layout.addWidget(btn_img)
+
+        btn_link = self._make_compact_btn(
+            "Hyperlink",
+            "hyperlink",
+            "Insert or Edit Hyperlink",
+        )
+        btn_link.clicked.connect(lambda: self.actionTriggered.emit("insert_link", None))
+
+        btn_math = self._make_compact_btn(
+            "Equation",
+            "equation",
+            "Insert KaTeX Math Equation — click for inline ($...$), or click arrow for display block ($$...$$)",
+            popup_mode=QToolButton.ToolButtonPopupMode.MenuButtonPopup,
+        )
         btn_math.clicked.connect(lambda: self.actionTriggered.emit("insert_math", {"block": False}))
         math_menu = QMenu(btn_math)
         math_menu.setToolTipsVisible(True)
         math_menu.addAction("Inline Equation ($...$)", lambda: self.actionTriggered.emit("insert_math", {"block": False}))
         math_menu.addAction("Display Block Equation ($$...$$)", lambda: self.actionTriggered.emit("insert_math", {"block": True}))
         btn_math.setMenu(math_menu)
-        extra_row.addWidget(btn_math)
 
-        btn_comment = self._make_btn(
-            "💬 + Comment",
-            "Add Comment on Selection — start a new comment thread anchored to selected text",
-        )
-        btn_comment.clicked.connect(lambda: self.actionTriggered.emit("add_comment", None))
-        extra_row.addWidget(btn_comment)
+        grp_media.body_layout.addLayout(self._make_two_row_stack(btn_link, btn_math))
+        lay.addWidget(grp_media)
 
-        grp_extra.body_layout.addLayout(extra_row)
-        lay.addWidget(grp_extra)
-
-        # Captions & Cross-References
-        grp_refs = _RibbonGroup("References", page, show_divider=False)
-        refs_row = QHBoxLayout()
-        refs_row.setSpacing(4)
-
-        btn_caption = self._make_btn(
-            "🏷 Caption",
+        # Group 4: References & Notes
+        grp_refs = _RibbonGroup("References & Notes", page, show_divider=False, horizontal=True)
+        btn_caption = self._make_large_btn(
+            "Caption",
+            "caption",
             "Insert Caption — add a numbered Figure, Table, or Equation caption",
         )
         btn_caption.clicked.connect(lambda: self.actionTriggered.emit("insert_caption", None))
-        refs_row.addWidget(btn_caption)
+        grp_refs.body_layout.addWidget(btn_caption)
 
-        btn_xref = self._make_btn(
-            "↗ Cross-Ref",
+        btn_xref = self._make_compact_btn(
+            "Cross-Ref",
+            "cross_ref",
             "Insert Cross-Reference — link dynamically to an existing Figure, Table, or Equation caption",
         )
         btn_xref.clicked.connect(lambda: self.actionTriggered.emit("insert_cross_ref", None))
-        refs_row.addWidget(btn_xref)
 
-        grp_refs.body_layout.addLayout(refs_row)
+        btn_comment = self._make_compact_btn(
+            "New Comment",
+            "comment_add",
+            "Add Comment on Selection — start a new comment thread anchored to selected text",
+        )
+        btn_comment.clicked.connect(lambda: self.actionTriggered.emit("add_comment", None))
+
+        grp_refs.body_layout.addLayout(self._make_two_row_stack(btn_xref, btn_comment))
         lay.addWidget(grp_refs)
 
         lay.addStretch(1)
         self.tabs.addTab(page, "Insert")
 
-    # ------------------------------------------------------------------ Layout Tab
+    # ------------------------------------------------------------------ Tab 3: Layout & View
 
-    def _build_layout_tab(self) -> None:
+    def _build_layout_view_tab(self) -> None:
         page, lay = self._wrap_tab_page()
 
-        grp_setup = _RibbonGroup("Page Setup", page)
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        # Group 1: Page Setup
+        grp_setup = _RibbonGroup("Page Setup", page, horizontal=True)
+        grid_setup = QGridLayout()
+        grid_setup.setContentsMargins(0, 0, 0, 0)
+        grid_setup.setHorizontalSpacing(5)
+        grid_setup.setVerticalSpacing(4)
 
         lbl_size = QLabel("Size:", page)
         lbl_size.setToolTip("Paper Size (Letter, A4, Legal, Executive)")
-        row.addWidget(lbl_size)
         self._page_size_cb = QComboBox(page)
         self._page_size_cb.addItems(["Letter", "A4", "Legal", "Executive"])
         self._page_size_cb.setFixedHeight(26)
+        self._page_size_cb.setFixedWidth(92)
         self._page_size_cb.setToolTip("Paper Size (Letter, A4, Legal, Executive)")
         self._page_size_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_size_changed", val)
         )
-        row.addWidget(self._page_size_cb)
 
         lbl_ori = QLabel("Orientation:", page)
         lbl_ori.setToolTip("Page Orientation (Portrait or Landscape)")
-        row.addWidget(lbl_ori)
         self._orientation_cb = QComboBox(page)
         self._orientation_cb.addItems(["Portrait", "Landscape"])
         self._orientation_cb.setFixedHeight(26)
+        self._orientation_cb.setFixedWidth(100)
         self._orientation_cb.setToolTip("Page Orientation (Portrait or Landscape)")
         self._orientation_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_orientation_changed", val.lower())
         )
-        row.addWidget(self._orientation_cb)
 
         lbl_margin = QLabel("Margins:", page)
         lbl_margin.setToolTip("Page Margins (Normal 1 in, Narrow 0.5 in, Wide 1.5 in)")
-        row.addWidget(lbl_margin)
         self._margin_cb = QComboBox(page)
         self._margin_cb.addItems(["Normal", "Narrow", "Wide"])
         self._margin_cb.setFixedHeight(26)
+        self._margin_cb.setFixedWidth(92)
         self._margin_cb.setToolTip("Page Margins (Normal 1 in, Narrow 0.5 in, Wide 1.5 in)")
         self._margin_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_margin_changed", val)
         )
-        row.addWidget(self._margin_cb)
 
         lbl_cols = QLabel("Columns:", page)
         lbl_cols.setToolTip("Page Text Columns (1, 2, or 3 columns)")
-        row.addWidget(lbl_cols)
         self._columns_cb = QComboBox(page)
         self._columns_cb.addItem("1 Column", 1)
         self._columns_cb.addItem("2 Columns", 2)
         self._columns_cb.addItem("3 Columns", 3)
         self._columns_cb.setFixedHeight(26)
+        self._columns_cb.setFixedWidth(100)
         self._columns_cb.setToolTip("Page Text Columns (1, 2, or 3 columns)")
         self._columns_cb.currentIndexChanged.connect(self._on_columns_selected)
-        row.addWidget(self._columns_cb)
 
-        grp_setup.body_layout.addLayout(row)
+        grid_setup.addWidget(lbl_size, 0, 0)
+        grid_setup.addWidget(self._page_size_cb, 0, 1)
+        grid_setup.addWidget(lbl_ori, 0, 2)
+        grid_setup.addWidget(self._orientation_cb, 0, 3)
+        grid_setup.addWidget(lbl_margin, 1, 0)
+        grid_setup.addWidget(self._margin_cb, 1, 1)
+        grid_setup.addWidget(lbl_cols, 1, 2)
+        grid_setup.addWidget(self._columns_cb, 1, 3)
+        grp_setup.body_layout.addLayout(grid_setup)
+
+        btn_hf = self._make_large_btn(
+            "Header &&\nFooter",
+            "header_footer",
+            "Configure Page Header, Footer, and Page Numbers",
+        )
+        btn_hf.clicked.connect(lambda: self.actionTriggered.emit("header_footer_dialog", None))
+        grp_setup.body_layout.addWidget(btn_hf)
         lay.addWidget(grp_setup)
 
-        grp_hf = _RibbonGroup("Header & Footer", page, show_divider=True)
-        btn_hf = self._make_btn("Header / Footer && Page Numbers...", "Configure Page Header, Footer, and Page Numbers")
-        btn_hf.clicked.connect(lambda: self.actionTriggered.emit("header_footer_dialog", None))
-        grp_hf.body_layout.addWidget(btn_hf)
-        lay.addWidget(grp_hf)
-
-        grp_bv = _RibbonGroup("Breaks & View", page, show_divider=False)
-        bv_row = QHBoxLayout()
-        bv_row.setSpacing(4)
-
-        btn_l_pb = self._make_btn("📄 Page Break", "Insert Page Break — starts a new page in the current section")
-        btn_l_pb.clicked.connect(lambda: self.actionTriggered.emit("insert_page_break", None))
-        bv_row.addWidget(btn_l_pb)
-
-        bv_row.addWidget(self._make_section_break_btn())
-
-        lbl_view = QLabel("View:", page)
-        lbl_view.setToolTip("Document View Mode — Paginated Print Layout or Continuous scroll")
-        bv_row.addWidget(lbl_view)
-
-        self._layout_view_mode_cb = QComboBox(page)
-        self._layout_view_mode_cb.addItems(["Print Layout", "Continuous"])
-        self._layout_view_mode_cb.setFixedHeight(26)
-        self._layout_view_mode_cb.setToolTip("Document View Mode — Paginated Print Layout or Continuous scroll")
-        self._layout_view_mode_cb.textActivated.connect(
-            lambda val: self.actionTriggered.emit(
-                "view_mode_changed", "print" if val == "Print Layout" else "continuous"
-            )
-        )
-        bv_row.addWidget(self._layout_view_mode_cb)
-
-        grp_bv.body_layout.addLayout(bv_row)
-        lay.addWidget(grp_bv)
-
-        lay.addStretch(1)
-        self.tabs.addTab(page, "Layout")
-
-    # ------------------------------------------------------------------ Review Tab
-
-    def _build_review_tab(self) -> None:
-        page, lay = self._wrap_tab_page()
-
-        grp_tc = _RibbonGroup("Tracking", page)
-        tc_row = QHBoxLayout()
-        tc_row.setSpacing(4)
-
-        self._track_changes_btn = self._make_btn("Track Changes", "Toggle Track Changes recording", checkable=True)
-        self._track_changes_btn.clicked.connect(
-            lambda checked: self.actionTriggered.emit("toggle_track_changes", bool(checked))
-        )
-        tc_row.addWidget(self._track_changes_btn)
-
-        btn_acc_one = self._make_btn("✓ Accept", "Accept current tracked change")
-        btn_acc_one.clicked.connect(lambda: self.actionTriggered.emit("accept_change", None))
-        tc_row.addWidget(btn_acc_one)
-
-        btn_rej_one = self._make_btn("✕ Reject", "Reject current tracked change")
-        btn_rej_one.clicked.connect(lambda: self.actionTriggered.emit("reject_change", None))
-        tc_row.addWidget(btn_rej_one)
-
-        btn_acc_all = self._make_btn("✓ Accept All", "Accept all tracked changes")
-        btn_acc_all.clicked.connect(lambda: self.actionTriggered.emit("accept_all_changes", None))
-        tc_row.addWidget(btn_acc_all)
-
-        btn_rej_all = self._make_btn("✕ Reject All", "Reject all tracked changes")
-        btn_rej_all.clicked.connect(lambda: self.actionTriggered.emit("reject_all_changes", None))
-        tc_row.addWidget(btn_rej_all)
-
-        grp_tc.body_layout.addLayout(tc_row)
-        lay.addWidget(grp_tc)
-
-        grp_comm = _RibbonGroup("Comments & Revisions", page)
-        comm_row = QHBoxLayout()
-        comm_row.setSpacing(4)
-
-        btn_new_c = self._make_btn("💬 + New Comment", "Add Comment on Selection")
-        btn_new_c.clicked.connect(lambda: self.actionTriggered.emit("add_comment", None))
-        comm_row.addWidget(btn_new_c)
-
-        self._comments_dock_btn = self._make_btn(
-            "Show Comments && Changes", "Toggle Comments & Track Changes Sidebar", checkable=True
-        )
-        self._comments_dock_btn.clicked.connect(
-            lambda checked: self.actionTriggered.emit("toggle_comments_dock", bool(checked))
-        )
-        comm_row.addWidget(self._comments_dock_btn)
-
-        btn_prev_c = self._make_btn("◀ Prev Comment", "Jump to previous comment thread in document")
-        btn_prev_c.clicked.connect(lambda: self.actionTriggered.emit("prev_comment", None))
-        comm_row.addWidget(btn_prev_c)
-
-        btn_next_c = self._make_btn("Next Comment ▶", "Jump to next comment thread in document")
-        btn_next_c.clicked.connect(lambda: self.actionTriggered.emit("next_comment", None))
-        comm_row.addWidget(btn_next_c)
-
-        btn_del_c = self._make_btn("🗑 Delete Comment", "Delete the active comment thread")
-        btn_del_c.clicked.connect(lambda: self.actionTriggered.emit("delete_active_comment", None))
-        comm_row.addWidget(btn_del_c)
-
-        grp_comm.body_layout.addLayout(comm_row)
-        lay.addWidget(grp_comm)
-
-        grp_proof = _RibbonGroup("Proofing", page, show_divider=False)
-        self._spellcheck_btn = self._make_btn(
-            "ABC Spellcheck",
-            "Toggle live inline spellchecking and spelling suggestions",
-            checkable=True,
-        )
-        self._spellcheck_btn.setChecked(True)
-        self._spellcheck_btn.clicked.connect(
-            lambda checked: self.actionTriggered.emit("toggle_spellcheck", bool(checked))
-        )
-        grp_proof.body_layout.addWidget(self._spellcheck_btn)
-        lay.addWidget(grp_proof)
-
-        lay.addStretch(1)
-        self.tabs.addTab(page, "Review")
-
-    # ------------------------------------------------------------------ View Tab
-
-    def _build_view_tab(self) -> None:
-        page, lay = self._wrap_tab_page()
-
-        grp_show = _RibbonGroup("Workspace & Theme", page)
-        show_row = QHBoxLayout()
-        show_row.setSpacing(4)
-
-        self._view_theme_btn = self._make_btn("🌗 Light / Dark", "Toggle Light / Dark Theme")
-        self._view_theme_btn.clicked.connect(lambda: self.actionTriggered.emit("toggle_theme", None))
-        show_row.addWidget(self._view_theme_btn)
-
-        self._source_split_btn = self._make_btn(
-            "Source Markdown Split", "Toggle synchronized Markdown source split pane", checkable=True
-        )
-        self._source_split_btn.clicked.connect(
-            lambda checked: self.actionTriggered.emit("toggle_source_split", bool(checked))
-        )
-        show_row.addWidget(self._source_split_btn)
-
-        self._navigator_btn = self._make_btn(
-            "Navigator Pane", "Toggle Document Outline Navigator", checkable=True
-        )
-        self._navigator_btn.setChecked(True)
-        self._navigator_btn.clicked.connect(
-            lambda checked: self.actionTriggered.emit("toggle_navigator_dock", bool(checked))
-        )
-        show_row.addWidget(self._navigator_btn)
-
-        self._view_mode_btn = self._make_btn(
-            "📄 Print Layout",
+        # Group 2: Breaks & View Mode
+        grp_bv = _RibbonGroup("Breaks & Mode", page, horizontal=True)
+        self._view_mode_btn = self._make_large_btn(
+            "Print\nLayout",
+            "print_layout",
             "Toggle between Paginated Print Layout and Continuous View",
             checkable=True,
         )
@@ -1057,10 +1108,49 @@ class WordRibbon(QWidget):
         self._view_mode_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("view_mode_changed", "print" if checked else "continuous")
         )
-        show_row.addWidget(self._view_mode_btn)
+        grp_bv.body_layout.addWidget(self._view_mode_btn)
 
-        self._ruler_btn = self._make_btn(
-            "📏 Ruler",
+        bv_top = QHBoxLayout()
+        bv_top.setSpacing(3)
+        btn_l_pb = self._make_compact_btn(
+            "Page Break",
+            "page_break",
+            "Insert Page Break — starts a new page in the current section",
+        )
+        btn_l_pb.clicked.connect(lambda: self.actionTriggered.emit("insert_page_break", None))
+        bv_top.addWidget(btn_l_pb)
+        bv_top.addWidget(self._make_section_break_btn())
+
+        bv_bot = QHBoxLayout()
+        bv_bot.setSpacing(4)
+        lbl_view = QLabel("View:", page)
+        lbl_view.setToolTip("Document View Mode — Paginated Print Layout or Continuous scroll")
+        bv_bot.addWidget(lbl_view)
+        self._layout_view_mode_cb = QComboBox(page)
+        self._layout_view_mode_cb.addItems(["Print Layout", "Continuous"])
+        self._layout_view_mode_cb.setFixedHeight(26)
+        self._layout_view_mode_cb.setFixedWidth(116)
+        self._layout_view_mode_cb.setToolTip("Document View Mode — Paginated Print Layout or Continuous scroll")
+        self._layout_view_mode_cb.textActivated.connect(
+            lambda val: self.actionTriggered.emit(
+                "view_mode_changed", "print" if val == "Print Layout" else "continuous"
+            )
+        )
+        bv_bot.addWidget(self._layout_view_mode_cb, 1)
+
+        grp_bv.body_layout.addLayout(self._make_two_row_stack(bv_top, bv_bot))
+        lay.addWidget(grp_bv)
+
+        # Group 3: Workspace
+        grp_show = _RibbonGroup("Workspace", page)
+        grid_ws = QGridLayout()
+        grid_ws.setContentsMargins(0, 0, 0, 0)
+        grid_ws.setHorizontalSpacing(3)
+        grid_ws.setVerticalSpacing(4)
+
+        self._ruler_btn = self._make_compact_btn(
+            "Ruler",
+            "ruler",
             "Toggle interactive horizontal page margin ruler",
             checkable=True,
         )
@@ -1068,16 +1158,48 @@ class WordRibbon(QWidget):
         self._ruler_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_ruler", bool(checked))
         )
-        show_row.addWidget(self._ruler_btn)
 
-        grp_show.body_layout.addLayout(show_row)
+        self._navigator_btn = self._make_compact_btn(
+            "Navigator",
+            "navigator",
+            "Toggle Document Outline Navigator",
+            checkable=True,
+        )
+        self._navigator_btn.setChecked(True)
+        self._navigator_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_navigator_dock", bool(checked))
+        )
+
+        self._source_split_btn = self._make_compact_btn(
+            "Source Split",
+            "source_split",
+            "Toggle synchronized Markdown source split pane",
+            checkable=True,
+        )
+        self._source_split_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_source_split", bool(checked))
+        )
+
+        self._view_theme_btn = self._make_compact_btn(
+            "Light / Dark",
+            "theme_mode",
+            "Toggle Light / Dark Theme",
+        )
+        self._view_theme_btn.clicked.connect(lambda: self.actionTriggered.emit("toggle_theme", None))
+
+        grid_ws.addWidget(self._ruler_btn, 0, 0)
+        grid_ws.addWidget(self._navigator_btn, 0, 1)
+        grid_ws.addWidget(self._source_split_btn, 1, 0)
+        grid_ws.addWidget(self._view_theme_btn, 1, 1)
+        grp_show.body_layout.addLayout(grid_ws)
         lay.addWidget(grp_show)
 
-        grp_zoom = _RibbonGroup("Zoom", page)
+        # Group 4: Zoom & Search
+        grp_zoom = _RibbonGroup("Zoom & Commands", page, show_divider=False)
         z_row = QHBoxLayout()
         z_row.setSpacing(3)
 
-        btn_zout = self._make_btn("−", "Zoom Out (-10%)", min_width=24)
+        btn_zout = self._make_icon_btn("Zoom Out", "zoom_out", "Zoom Out (-10%)", size=(26, 26))
         btn_zout.clicked.connect(lambda: self._step_zoom(-10))
         z_row.addWidget(btn_zout)
 
@@ -1094,99 +1216,216 @@ class WordRibbon(QWidget):
             self._zoom_cb.lineEdit().returnPressed.connect(self._on_zoom_selected)
         z_row.addWidget(self._zoom_cb)
 
-        btn_zin = self._make_btn("+", "Zoom In (+10%)", min_width=24)
+        btn_zin = self._make_icon_btn("Zoom In", "zoom_in", "Zoom In (+10%)", size=(26, 26))
         btn_zin.clicked.connect(lambda: self._step_zoom(10))
         z_row.addWidget(btn_zin)
-
         grp_zoom.body_layout.addLayout(z_row)
-        lay.addWidget(grp_zoom)
 
-        grp_find = _RibbonGroup("Search & Commands", page, show_divider=False)
-        find_row = QHBoxLayout()
-        find_row.setSpacing(4)
-        btn_find = self._make_btn(
-            "🔍 Find && Replace",
-            "Find & Replace text in document (Ctrl+F)",
+        cmd_row = QHBoxLayout()
+        cmd_row.setSpacing(3)
+        btn_find = self._make_compact_btn(
+            "Find && Replace",
+            "find",
+            "Find & Replace text in document",
             shortcut="Ctrl+F",
         )
         btn_find.clicked.connect(lambda: self.actionTriggered.emit("find_replace", None))
-        find_row.addWidget(btn_find)
+        cmd_row.addWidget(btn_find)
 
-        btn_commands = self._make_btn(
-            "⌘ Commands",
-            "Open Command Palette (Ctrl+K)",
+        btn_commands = self._make_compact_btn(
+            "Commands",
+            "commands",
+            "Open Command Palette",
             shortcut="Ctrl+K",
         )
         btn_commands.clicked.connect(lambda: self.actionTriggered.emit("open_command_palette", None))
-        find_row.addWidget(btn_commands)
-        grp_find.body_layout.addLayout(find_row)
-        lay.addWidget(grp_find)
+        cmd_row.addWidget(btn_commands)
+        grp_zoom.body_layout.addLayout(cmd_row)
+        lay.addWidget(grp_zoom)
 
         lay.addStretch(1)
-        self.tabs.addTab(page, "View")
+        self.tabs.addTab(page, "Layout && View")
 
-    # ------------------------------------------------------------------ AI & Dictation Tab
+    # ------------------------------------------------------------------ Tab 4: Review & AI
 
-    def _build_ai_dictation_tab(self) -> None:
+    def _build_review_ai_tab(self) -> None:
         page, lay = self._wrap_tab_page()
 
-        grp_ai = _RibbonGroup("AI Assistant", page)
-        ai_row = QHBoxLayout()
-        ai_row.setSpacing(4)
+        # Group 1: Proofing
+        grp_proof = _RibbonGroup("Proofing", page, horizontal=True)
+        self._spellcheck_btn = self._make_large_btn(
+            "Spellcheck",
+            "spellcheck",
+            "Toggle live inline spellchecking and spelling suggestions",
+            checkable=True,
+        )
+        self._spellcheck_btn.setChecked(True)
+        self._spellcheck_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_spellcheck", bool(checked))
+        )
+        grp_proof.body_layout.addWidget(self._spellcheck_btn)
+        lay.addWidget(grp_proof)
 
-        self._ai_dock_btn = self._make_btn("✨ Toggle AI Chat", "Show / Hide AI Assistant Dock", checkable=True)
+        # Group 2: Tracking
+        grp_tc = _RibbonGroup("Tracking", page, horizontal=True)
+        self._track_changes_btn = self._make_large_btn(
+            "Track\nChanges",
+            "track_changes",
+            "Toggle Track Changes recording",
+            checkable=True,
+        )
+        self._track_changes_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_track_changes", bool(checked))
+        )
+        grp_tc.body_layout.addWidget(self._track_changes_btn)
+
+        tc_grid = QGridLayout()
+        tc_grid.setContentsMargins(0, 0, 0, 0)
+        tc_grid.setHorizontalSpacing(3)
+        tc_grid.setVerticalSpacing(4)
+
+        btn_acc_one = self._make_compact_btn("Accept", "accept", "Accept current tracked change")
+        btn_acc_one.clicked.connect(lambda: self.actionTriggered.emit("accept_change", None))
+        btn_rej_one = self._make_compact_btn("Reject", "reject", "Reject current tracked change")
+        btn_rej_one.clicked.connect(lambda: self.actionTriggered.emit("reject_change", None))
+        btn_acc_all = self._make_compact_btn("Accept All", "accept_all", "Accept all tracked changes")
+        btn_acc_all.clicked.connect(lambda: self.actionTriggered.emit("accept_all_changes", None))
+        btn_rej_all = self._make_compact_btn("Reject All", "reject_all", "Reject all tracked changes")
+        btn_rej_all.clicked.connect(lambda: self.actionTriggered.emit("reject_all_changes", None))
+
+        tc_grid.addWidget(btn_acc_one, 0, 0)
+        tc_grid.addWidget(btn_rej_one, 0, 1)
+        tc_grid.addWidget(btn_acc_all, 1, 0)
+        tc_grid.addWidget(btn_rej_all, 1, 1)
+        grp_tc.body_layout.addLayout(tc_grid)
+        lay.addWidget(grp_tc)
+
+        # Group 3: Comments & Revisions
+        grp_comm = _RibbonGroup("Comments", page, horizontal=True)
+        btn_new_c = self._make_large_btn(
+            "New\nComment",
+            "comment_add",
+            "Add Comment on Selection",
+        )
+        btn_new_c.clicked.connect(lambda: self.actionTriggered.emit("add_comment", None))
+        grp_comm.body_layout.addWidget(btn_new_c)
+
+        self._comments_dock_btn = self._make_compact_btn(
+            "Show Reviews",
+            "comments_panel",
+            "Toggle Comments & Track Changes Sidebar",
+            checkable=True,
+        )
+        self._comments_dock_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_comments_dock", bool(checked))
+        )
+
+        comm_nav_row = QHBoxLayout()
+        comm_nav_row.setSpacing(3)
+        btn_prev_c = self._make_icon_btn(
+            "Prev Comment",
+            "comment_prev",
+            "Jump to previous comment thread in document",
+            size=(30, 26),
+        )
+        btn_prev_c.clicked.connect(lambda: self.actionTriggered.emit("prev_comment", None))
+        comm_nav_row.addWidget(btn_prev_c)
+
+        btn_next_c = self._make_icon_btn(
+            "Next Comment",
+            "comment_next",
+            "Jump to next comment thread in document",
+            size=(30, 26),
+        )
+        btn_next_c.clicked.connect(lambda: self.actionTriggered.emit("next_comment", None))
+        comm_nav_row.addWidget(btn_next_c)
+
+        btn_del_c = self._make_icon_btn(
+            "Delete Comment",
+            "comment_delete",
+            "Delete the active comment thread",
+            size=(30, 26),
+        )
+        btn_del_c.clicked.connect(lambda: self.actionTriggered.emit("delete_active_comment", None))
+        comm_nav_row.addWidget(btn_del_c)
+        comm_nav_row.addStretch(1)
+
+        grp_comm.body_layout.addLayout(self._make_two_row_stack(self._comments_dock_btn, comm_nav_row))
+        lay.addWidget(grp_comm)
+
+        # Group 4: AI Assistant
+        grp_ai = _RibbonGroup("AI Assistant", page, horizontal=True)
+        self._ai_dock_btn = self._make_large_btn(
+            "AI Chat",
+            "ai_chat",
+            "Show / Hide AI Assistant Dock",
+            checkable=True,
+        )
         self._ai_dock_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("toggle_ai_dock", bool(checked))
         )
-        ai_row.addWidget(self._ai_dock_btn)
+        grp_ai.body_layout.addWidget(self._ai_dock_btn)
 
-        btn_rewrite = self._make_btn(
-            "✍ Suggest Selection Rewrite",
+        btn_rewrite = self._make_compact_btn(
+            "Suggest Rewrite",
+            "ai_rewrite",
             "Ask AI to suggest a rewrite as Track Changes on selected text",
         )
         btn_rewrite.clicked.connect(lambda: self.actionTriggered.emit("ai_suggest_rewrite", None))
-        ai_row.addWidget(btn_rewrite)
 
-        btn_ai_cfg = self._make_btn("⚙ AI Settings...", "Configure AI provider, model, and prompt settings")
+        btn_ai_cfg = self._make_compact_btn(
+            "AI Settings...",
+            "settings",
+            "Configure AI provider, model, and prompt settings",
+        )
         btn_ai_cfg.clicked.connect(lambda: self.actionTriggered.emit("ai_settings", None))
-        ai_row.addWidget(btn_ai_cfg)
 
-        grp_ai.body_layout.addLayout(ai_row)
+        grp_ai.body_layout.addLayout(self._make_two_row_stack(btn_rewrite, btn_ai_cfg))
         lay.addWidget(grp_ai)
 
-        grp_tts = _RibbonGroup("Voice Dictation (Reverb-TTS)", page, show_divider=False)
-        tts_row = QHBoxLayout()
-        tts_row.setSpacing(4)
-
-        btn_read_sel = self._make_btn("🔊 Read Selection", "Read selected text aloud")
+        # Group 5: Voice Dictation
+        grp_tts = _RibbonGroup("Voice Dictation", page, show_divider=False, horizontal=True)
+        btn_read_sel = self._make_large_btn(
+            "Read\nSelection",
+            "read_aloud",
+            "Read selected text aloud",
+        )
         btn_read_sel.clicked.connect(lambda: self.actionTriggered.emit("tts_read_selection", None))
-        tts_row.addWidget(btn_read_sel)
+        grp_tts.body_layout.addWidget(btn_read_sel)
         self._tts_read_sel_btn = btn_read_sel
 
-        btn_read_doc = self._make_btn("📖 Read Document", "Read entire document aloud")
+        tts_top = QHBoxLayout()
+        tts_top.setSpacing(3)
+        btn_read_doc = self._make_compact_btn("Read Doc", "read_doc", "Read entire document aloud")
         btn_read_doc.clicked.connect(lambda: self.actionTriggered.emit("tts_read_doc", None))
-        tts_row.addWidget(btn_read_doc)
+        tts_top.addWidget(btn_read_doc)
         self._tts_read_doc_btn = btn_read_doc
 
-        btn_read_ai = self._make_btn("💬 Read AI Reply", "Read latest AI reply aloud")
+        btn_read_ai = self._make_compact_btn("Read AI", "read_ai", "Read latest AI reply aloud")
         btn_read_ai.clicked.connect(lambda: self.actionTriggered.emit("tts_read_ai", None))
-        tts_row.addWidget(btn_read_ai)
+        tts_top.addWidget(btn_read_ai)
         self._tts_read_ai_btn = btn_read_ai
 
-        btn_stop = self._make_btn("⏹ Stop", "Stop active voice dictation")
+        tts_bot = QHBoxLayout()
+        tts_bot.setSpacing(3)
+        btn_stop = self._make_compact_btn("Stop", "stop", "Stop active voice dictation")
         btn_stop.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
-        tts_row.addWidget(btn_stop)
+        tts_bot.addWidget(btn_stop)
         self._tts_stop_btn = btn_stop
 
-        btn_props = self._make_btn("⚙ Dictation Properties...", "Configure TTS voice, cloning (.npz), speed, and device")
+        btn_props = self._make_compact_btn(
+            "Properties...",
+            "settings",
+            "Configure TTS voice, cloning (.npz), speed, and device",
+        )
         btn_props.clicked.connect(lambda: self.actionTriggered.emit("tts_properties", None))
-        tts_row.addWidget(btn_props)
+        tts_bot.addWidget(btn_props)
 
-        grp_tts.body_layout.addLayout(tts_row)
+        grp_tts.body_layout.addLayout(self._make_two_row_stack(tts_top, tts_bot))
         lay.addWidget(grp_tts)
 
         lay.addStretch(1)
-        self.tabs.addTab(page, "AI && Dictation")
+        self.tabs.addTab(page, "Review && AI")
 
     # ------------------------------------------------------------------ Internal Slots
 
@@ -1201,7 +1440,16 @@ class WordRibbon(QWidget):
         self._collapsed = bool(collapsed)
         self._collapse_btn.blockSignals(True)
         self._collapse_btn.setChecked(self._collapsed)
-        self._collapse_btn.setText("▼" if self._collapsed else "▲")
+        collapse_name = "collapse_down" if self._collapsed else "collapse_up"
+        self._collapse_btn.setIcon(
+            get_ribbon_icon(
+                collapse_name,
+                size=14,
+                fg=self._theme_fg,
+                accent=self._theme_accent,
+                is_dark=self._is_dark,
+            )
+        )
         self._collapse_btn.blockSignals(False)
 
         if self._collapsed:
@@ -1243,12 +1491,12 @@ class WordRibbon(QWidget):
         if col.isValid():
             hex_c = col.name()
             self._current_font_color = hex_c
-            self._color_btn.setIcon(_color_swatch_icon(hex_c))
+            self._color_btn.setIcon(make_color_bar_icon(hex_c, fg=self._theme_fg, size=14, mode="swatch"))
             self.commandTriggered.emit("setColor", {"color": hex_c})
 
     def _apply_highlight(self, hex_color: str) -> None:
         self._current_highlight_color = hex_color
-        self._highlight_btn.setIcon(_color_swatch_icon(hex_color))
+        self._highlight_btn.setIcon(make_color_bar_icon(hex_color, fg=self._theme_fg, size=14, mode="highlight"))
         self.commandTriggered.emit("setHighlight", {"color": hex_color})
 
     def _pick_highlight_color(self) -> None:
@@ -1386,7 +1634,7 @@ class WordRibbon(QWidget):
             self.syncViewMode(str(state["viewMode"]))
 
     def syncPageSetup(self, setup: Dict[str, Any]) -> None:
-        """Synchronize Layout tab combos from a page_setup dictionary."""
+        """Synchronize Layout & View tab combos from a page_setup dictionary."""
         if not isinstance(setup, dict):
             return
         size = str(setup.get("page_size") or "Letter")
@@ -1414,7 +1662,7 @@ class WordRibbon(QWidget):
             self.syncColumns(cols_val)
 
     def syncColumns(self, cols: int) -> None:
-        """Synchronize Layout tab Columns dropdown without emitting signals."""
+        """Synchronize Layout & View tab Columns dropdown without emitting signals."""
         try:
             norm = int(cols)
         except (TypeError, ValueError):
@@ -1429,7 +1677,7 @@ class WordRibbon(QWidget):
             self._columns_cb.blockSignals(False)
 
     def syncSpellcheck(self, enabled: bool) -> None:
-        """Synchronize Review tab Spellcheck toggle without emitting signals."""
+        """Synchronize Review & AI tab Spellcheck toggle without emitting signals."""
         self._spellcheck_btn.blockSignals(True)
         try:
             self._spellcheck_btn.setChecked(bool(enabled))
@@ -1437,7 +1685,7 @@ class WordRibbon(QWidget):
             self._spellcheck_btn.blockSignals(False)
 
     def syncRuler(self, visible: bool) -> None:
-        """Synchronize View tab Ruler toggle without emitting signals."""
+        """Synchronize Layout & View tab Ruler toggle without emitting signals."""
         self._ruler_btn.blockSignals(True)
         try:
             self._ruler_btn.setChecked(bool(visible))
@@ -1445,7 +1693,7 @@ class WordRibbon(QWidget):
             self._ruler_btn.blockSignals(False)
 
     def syncZoom(self, zoom_pct: int) -> None:
-        """Synchronize the View tab Zoom dropdown."""
+        """Synchronize the Layout & View tab Zoom dropdown."""
         label = f"{int(zoom_pct)}%"
         self._zoom_cb.blockSignals(True)
         try:
@@ -1457,14 +1705,26 @@ class WordRibbon(QWidget):
             self._zoom_cb.blockSignals(False)
 
     def syncTheme(self, is_dark: bool, theme_name: str = "", accent: str = "") -> None:
-        """Update theme toggle button caption and picker accent to match active mode."""
+        """Update theme toggle button caption, table picker accent, and vector icon tinting."""
+        self._is_dark = bool(is_dark)
+        pal = THEME_PALETTES.get(theme_name)
+        if pal is not None:
+            self._theme_fg = pal["visual_fg"]
+        else:
+            self._theme_fg = "#e2e8f0" if self._is_dark else "#1e293b"
+        if accent:
+            self._theme_accent = accent
+        elif pal is not None:
+            self._theme_accent = pal["accent"]
+
         label = theme_name or ("Dark" if is_dark else "Light")
         self._qa_theme_btn.setText(f"Theme: {label}")
         if accent and hasattr(self, "_table_picker"):
             self._table_picker.set_accent(accent)
+        self._refresh_icons()
 
     def syncViewMode(self, mode: str) -> None:
-        """Synchronize Layout and View tab document view mode controls without emitting signals."""
+        """Synchronize document view mode controls without emitting signals."""
         is_print = str(mode or "print").strip().lower() != "continuous"
         self._layout_view_mode_cb.blockSignals(True)
         try:
@@ -1509,14 +1769,16 @@ class WordRibbon(QWidget):
         """Update ribbon dictation indicators, tooltips, and stop-button emphasis."""
         stop_buttons = (self._qa_stop_btn, self._home_stop_btn, self._tts_stop_btn)
         if active:
-            self._qa_read_btn.setText("🔊 Dictating...")
+            self._qa_read_btn.setText("Dictating...")
             if stage_text:
                 for btn in (self._qa_read_btn, self._home_read_btn, self._tts_read_sel_btn):
                     btn.setToolTip(stage_text)
             for stop_btn in stop_buttons:
-                stop_btn.setStyleSheet("QToolButton { color: #dc2626; font-weight: 700; }")
+                stop_btn.setStyleSheet(
+                    "QToolButton { color: #dc2626; font-weight: 700; border-color: #dc2626; }"
+                )
         else:
-            self._qa_read_btn.setText("🔊 Read")
+            self._qa_read_btn.setText("Read")
             self._qa_read_btn.setToolTip(_QA_READ_TOOLTIP)
             self._home_read_btn.setToolTip("Read selected text aloud")
             self._tts_read_sel_btn.setToolTip("Read selected text aloud")

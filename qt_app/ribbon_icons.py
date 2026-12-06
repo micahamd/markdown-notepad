@@ -1,0 +1,823 @@
+"""HiDPI-aware pure-QPainter vector icon library for WordRibbon."""
+
+from __future__ import annotations
+
+from typing import Callable, Dict, Tuple
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+
+_ICON_CACHE: Dict[Tuple[str, int, str, str, bool], QIcon] = {}
+
+_DrawerFn = Callable[[QPainter, QColor, QColor, QColor, QColor, QColor], None]
+
+
+def _pen(color: QColor, width: float = 1.75) -> QPen:
+    pen = QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def _render_icon_pixmap(
+    name: str,
+    size: int,
+    fg_col: QColor,
+    acc_col: QColor,
+    muted_col: QColor,
+    ok_col: QColor,
+    danger_col: QColor,
+    opacity: float = 1.0,
+) -> QPixmap:
+    scale_px = max(16, int(size)) * 2
+    pix = QPixmap(scale_px, scale_px)
+    pix.fill(Qt.GlobalColor.transparent)
+    pix.setDevicePixelRatio(2.0)
+
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    painter.setOpacity(opacity)
+    painter.scale(float(size) / 24.0, float(size) / 24.0)
+
+    drawer = _DRAWERS.get(name, _draw_fallback)
+    drawer(painter, fg_col, acc_col, muted_col, ok_col, danger_col)
+    painter.end()
+    return pix
+
+
+def get_ribbon_icon(
+    name: str,
+    size: int = 16,
+    fg: str = "#1e293b",
+    accent: str = "#5b21b6",
+    is_dark: bool = False,
+) -> QIcon:
+    """Return a crisp, cached, theme-tinted HiDPI vector QIcon on a 24x24 grid."""
+    key = (str(name), int(size), str(fg).lower(), str(accent).lower(), bool(is_dark))
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    fg_col = QColor(fg)
+    if not fg_col.isValid():
+        fg_col = QColor("#e2e8f0" if is_dark else "#1e293b")
+    acc_col = QColor(accent)
+    if not acc_col.isValid():
+        acc_col = QColor("#60a5fa" if is_dark else "#5b21b6")
+    muted_col = QColor("#94a3b8" if is_dark else "#64748b")
+    ok_col = QColor("#4ade80" if is_dark else "#16a34a")
+    danger_col = QColor("#f87171" if is_dark else "#dc2626")
+
+    normal_pix = _render_icon_pixmap(name, size, fg_col, acc_col, muted_col, ok_col, danger_col, opacity=1.0)
+    disabled_pix = _render_icon_pixmap(name, size, fg_col, acc_col, muted_col, ok_col, danger_col, opacity=0.40)
+
+    icon = QIcon()
+    icon.addPixmap(normal_pix, QIcon.Mode.Normal, QIcon.State.Off)
+    icon.addPixmap(normal_pix, QIcon.Mode.Active, QIcon.State.Off)
+    icon.addPixmap(disabled_pix, QIcon.Mode.Disabled, QIcon.State.Off)
+    _ICON_CACHE[key] = icon
+    return icon
+
+
+def make_color_bar_icon(
+    bar_color: str,
+    fg: str = "#1e293b",
+    size: int = 16,
+    mode: str = "swatch",
+) -> QIcon:
+    """Render a crisp font-color, highlight, or square swatch QIcon."""
+    scale_px = max(14, int(size)) * 2
+    pix = QPixmap(scale_px, scale_px)
+    pix.fill(Qt.GlobalColor.transparent)
+    pix.setDevicePixelRatio(2.0)
+
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(float(size) / 24.0, float(size) / 24.0)
+
+    bar_col = QColor(bar_color)
+    if not bar_col.isValid():
+        bar_col = QColor("#dc2626")
+    fg_col = QColor(fg)
+    if not fg_col.isValid():
+        fg_col = QColor("#1e293b")
+
+    if mode == "font_color":
+        # Crisp bar beneath an A-indicator (paired beside text or icon)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bar_col)
+        p.drawRoundedRect(QRectF(3.0, 16.5, 18.0, 4.5), 1.2, 1.2)
+        p.setPen(_pen(fg_col, 1.6))
+        p.drawLine(QPointF(7.0, 13.5), QPointF(12.0, 3.5))
+        p.drawLine(QPointF(12.0, 3.5), QPointF(17.0, 13.5))
+        p.drawLine(QPointF(8.6, 10.2), QPointF(15.4, 10.2))
+    elif mode == "highlight":
+        # Angled highlighter marker body + active highlight bar at bottom
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bar_col)
+        p.drawRoundedRect(QRectF(3.0, 17.0, 18.0, 4.5), 1.2, 1.2)
+        p.setPen(_pen(fg_col, 1.5))
+        p.setBrush(QColor(bar_col.red(), bar_col.green(), bar_col.blue(), 110))
+        marker = QPolygonF([
+            QPointF(7.5, 13.5),
+            QPointF(15.0, 4.0),
+            QPointF(19.0, 7.2),
+            QPointF(11.2, 15.0),
+        ])
+        p.drawPolygon(marker)
+        p.drawLine(QPointF(6.5, 15.2), QPointF(9.5, 15.2))
+    else:
+        p.setPen(QPen(QColor("#64748b"), 1.5))
+        p.setBrush(bar_col)
+        p.drawRoundedRect(QRectF(3.0, 3.0, 18.0, 18.0), 3.0, 3.0)
+
+    p.end()
+    return QIcon(pix)
+
+
+# ---------------------------------------------------------------------- Drawers (24x24 grid)
+
+
+def _draw_fallback(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.8))
+    p.setBrush(acc)
+    p.drawEllipse(QRectF(7.0, 7.0, 10.0, 10.0))
+
+
+def _draw_new_doc(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    path = QPainterPath()
+    path.moveTo(6.0, 3.5)
+    path.lineTo(14.5, 3.5)
+    path.lineTo(18.5, 7.5)
+    path.lineTo(18.5, 20.5)
+    path.lineTo(6.0, 20.5)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.drawLine(QPointF(14.5, 3.5), QPointF(14.5, 7.5))
+    p.drawLine(QPointF(14.5, 7.5), QPointF(18.5, 7.5))
+    p.setPen(_pen(acc, 1.8))
+    p.drawLine(QPointF(12.2, 11.0), QPointF(12.2, 17.0))
+    p.drawLine(QPointF(9.2, 14.0), QPointF(15.2, 14.0))
+
+
+def _draw_new_sheet(p: QPainter, fg: QColor, acc: QColor, _m: QColor, ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 4.0, 17.0, 16.0), 2.0, 2.0)
+    p.setPen(_pen(ok, 1.4))
+    p.drawLine(QPointF(3.5, 9.0), QPointF(20.5, 9.0))
+    p.drawLine(QPointF(9.5, 4.0), QPointF(9.5, 20.0))
+    p.setPen(_pen(fg, 1.3))
+    p.drawLine(QPointF(3.5, 14.5), QPointF(20.5, 14.5))
+    p.drawLine(QPointF(15.0, 9.0), QPointF(15.0, 20.0))
+
+
+def _draw_open_folder(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 40))
+    folder = QPainterPath()
+    folder.moveTo(3.5, 7.0)
+    folder.lineTo(9.0, 7.0)
+    folder.lineTo(11.0, 9.5)
+    folder.lineTo(20.5, 9.5)
+    folder.lineTo(20.5, 19.0)
+    folder.lineTo(3.5, 19.0)
+    folder.closeSubpath()
+    p.drawPath(folder)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(5.5, 12.5), QPointF(19.0, 12.5))
+
+
+def _draw_save(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    path = QPainterPath()
+    path.moveTo(4.0, 4.0)
+    path.lineTo(16.5, 4.0)
+    path.lineTo(20.0, 7.5)
+    path.lineTo(20.0, 20.0)
+    path.lineTo(4.0, 20.0)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 55))
+    p.drawRect(QRectF(7.5, 4.0, 7.5, 5.2))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(7.0, 13.0, 10.0, 7.0), 1.0, 1.0)
+
+
+def _draw_export_doc(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.drawRoundedRect(QRectF(4.0, 4.0, 12.0, 16.0), 1.8, 1.8)
+    p.setPen(_pen(acc, 1.9))
+    p.drawLine(QPointF(11.5, 12.0), QPointF(20.0, 12.0))
+    p.drawLine(QPointF(17.0, 9.0), QPointF(20.2, 12.0))
+    p.drawLine(QPointF(17.0, 15.0), QPointF(20.2, 12.0))
+
+
+def _draw_undo(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.9))
+    path = QPainterPath()
+    path.moveTo(6.0, 9.5)
+    path.lineTo(14.0, 9.5)
+    path.cubicTo(18.5, 9.5, 19.5, 16.5, 14.0, 16.5)
+    path.lineTo(9.0, 16.5)
+    p.drawPath(path)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(9.5, 6.0), QPointF(5.5, 9.5))
+    p.drawLine(QPointF(9.5, 13.0), QPointF(5.5, 9.5))
+
+
+def _draw_redo(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.9))
+    path = QPainterPath()
+    path.moveTo(18.0, 9.5)
+    path.lineTo(10.0, 9.5)
+    path.cubicTo(5.5, 9.5, 4.5, 16.5, 10.0, 16.5)
+    path.lineTo(15.0, 16.5)
+    p.drawPath(path)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(14.5, 6.0), QPointF(18.5, 9.5))
+    p.drawLine(QPointF(14.5, 13.0), QPointF(18.5, 9.5))
+
+
+def _draw_find(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.85))
+    p.drawEllipse(QRectF(4.2, 4.2, 11.2, 11.2))
+    p.setPen(_pen(acc, 2.1))
+    p.drawLine(QPointF(13.8, 13.8), QPointF(19.5, 19.5))
+
+
+def _draw_commands(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.5, 2.5)
+    p.setPen(_pen(acc, 1.9))
+    p.drawLine(QPointF(7.5, 9.0), QPointF(11.0, 12.0))
+    p.drawLine(QPointF(11.0, 12.0), QPointF(7.5, 15.0))
+    p.setPen(_pen(fg, 1.8))
+    p.drawLine(QPointF(12.5, 15.0), QPointF(16.5, 15.0))
+
+
+def _draw_theme_mode(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.drawEllipse(QRectF(4.5, 4.5, 15.0, 15.0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    path = QPainterPath()
+    path.moveTo(12.0, 4.5)
+    path.arcTo(QRectF(4.5, 4.5, 15.0, 15.0), 90.0, 180.0)
+    path.closeSubpath()
+    p.drawPath(path)
+
+
+def _draw_collapse_up(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 2.0))
+    p.drawLine(QPointF(6.5, 14.5), QPointF(12.0, 9.0))
+    p.drawLine(QPointF(12.0, 9.0), QPointF(17.5, 14.5))
+
+
+def _draw_collapse_down(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 2.0))
+    p.drawLine(QPointF(6.5, 9.5), QPointF(12.0, 15.0))
+    p.drawLine(QPointF(12.0, 15.0), QPointF(17.5, 9.5))
+
+
+def _draw_clear_format(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.8))
+    p.drawLine(QPointF(5.5, 5.5), QPointF(15.5, 5.5))
+    p.drawLine(QPointF(10.5, 5.5), QPointF(7.5, 18.0))
+    p.setPen(_pen(danger, 2.0))
+    p.drawLine(QPointF(14.0, 13.0), QPointF(19.5, 18.5))
+    p.drawLine(QPointF(19.5, 13.0), QPointF(14.0, 18.5))
+
+
+def _draw_bullet_list(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    for y in (6.5, 12.0, 17.5):
+        p.drawEllipse(QPointF(5.2, y), 1.6, 1.6)
+    p.setPen(_pen(fg, 1.8))
+    for y in (6.5, 12.0, 17.5):
+        p.drawLine(QPointF(9.5, y), QPointF(19.5, y))
+
+
+def _draw_ordered_list(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(acc)
+    font = QFont("Segoe UI", 7, QFont.Weight.Bold)
+    p.setFont(font)
+    p.drawText(QRectF(2.5, 3.0, 6.0, 6.5), Qt.AlignmentFlag.AlignCenter, "1")
+    p.drawText(QRectF(2.5, 9.0, 6.0, 6.5), Qt.AlignmentFlag.AlignCenter, "2")
+    p.drawText(QRectF(2.5, 15.0, 6.0, 6.5), Qt.AlignmentFlag.AlignCenter, "3")
+    p.setPen(_pen(fg, 1.8))
+    for y in (6.5, 12.0, 17.5):
+        p.drawLine(QPointF(10.0, y), QPointF(19.5, y))
+
+
+def _draw_task_list(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(ok, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 4.5, 5.5, 5.5), 1.0, 1.0)
+    p.drawLine(QPointF(4.8, 7.4), QPointF(6.0, 8.6))
+    p.drawLine(QPointF(6.0, 8.6), QPointF(8.0, 6.0))
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 13.5, 5.5, 5.5), 1.0, 1.0)
+    p.setPen(_pen(fg, 1.8))
+    p.drawLine(QPointF(11.5, 7.2), QPointF(20.0, 7.2))
+    p.drawLine(QPointF(11.5, 16.2), QPointF(20.0, 16.2))
+
+
+def _draw_line_spacing(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(acc, 1.7))
+    p.drawLine(QPointF(6.0, 5.0), QPointF(6.0, 19.0))
+    p.drawLine(QPointF(3.8, 7.5), QPointF(6.0, 4.8))
+    p.drawLine(QPointF(8.2, 7.5), QPointF(6.0, 4.8))
+    p.drawLine(QPointF(3.8, 16.5), QPointF(6.0, 19.2))
+    p.drawLine(QPointF(8.2, 16.5), QPointF(6.0, 19.2))
+    p.setPen(_pen(fg, 1.8))
+    for y in (6.5, 12.0, 17.5):
+        p.drawLine(QPointF(11.0, y), QPointF(20.0, y))
+
+
+def _draw_align_left(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    for idx, (y, x2) in enumerate(((5.5, 19.5), (9.8, 14.5), (14.1, 19.5), (18.4, 15.5))):
+        p.setPen(_pen(acc if idx % 2 == 1 else fg, 1.85))
+        p.drawLine(QPointF(4.0, y), QPointF(x2, y))
+
+
+def _draw_align_center(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    for idx, (y, x1, x2) in enumerate(((5.5, 4.0, 20.0), (9.8, 6.8, 17.2), (14.1, 4.0, 20.0), (18.4, 6.5, 17.5))):
+        p.setPen(_pen(acc if idx % 2 == 1 else fg, 1.85))
+        p.drawLine(QPointF(x1, y), QPointF(x2, y))
+
+
+def _draw_align_right(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    for idx, (y, x1) in enumerate(((5.5, 4.5), (9.8, 9.5), (14.1, 4.5), (18.4, 8.5))):
+        p.setPen(_pen(acc if idx % 2 == 1 else fg, 1.85))
+        p.drawLine(QPointF(x1, y), QPointF(20.0, y))
+
+
+def _draw_align_justify(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.85))
+    for y in (5.5, 9.8, 14.1, 18.4):
+        p.drawLine(QPointF(4.0, y), QPointF(20.0, y))
+
+
+def _draw_table(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 65))
+    p.drawRect(QRectF(4.0, 4.5, 16.0, 4.5))
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(4.0, 4.5, 16.0, 15.0), 1.5, 1.5)
+    p.drawLine(QPointF(4.0, 9.5), QPointF(20.0, 9.5))
+    p.drawLine(QPointF(4.0, 14.5), QPointF(20.0, 14.5))
+    p.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 19.5))
+    p.drawLine(QPointF(14.8, 4.5), QPointF(14.8, 19.5))
+
+
+def _draw_table_tools(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRect(QRectF(4.0, 5.0, 12.0, 12.0))
+    p.drawLine(QPointF(4.0, 10.5), QPointF(16.0, 10.5))
+    p.drawLine(QPointF(10.0, 5.0), QPointF(10.0, 17.0))
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(18.0, 13.0), QPointF(18.0, 20.0))
+    p.drawLine(QPointF(14.5, 16.5), QPointF(21.5, 16.5))
+
+
+def _draw_table_style(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawRect(QRectF(4.0, 4.5, 16.0, 4.2))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 40))
+    p.drawRect(QRectF(4.0, 12.5, 16.0, 3.5))
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(4.0, 4.5, 16.0, 15.0), 1.5, 1.5)
+
+
+def _draw_picture(p: QPainter, fg: QColor, acc: QColor, _m: QColor, ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.0, 2.0)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawEllipse(QPointF(8.2, 9.0), 1.8, 1.8)
+    p.setPen(_pen(ok, 1.7))
+    p.drawLine(QPointF(5.5, 17.0), QPointF(10.5, 12.5))
+    p.drawLine(QPointF(10.5, 12.5), QPointF(13.5, 15.2))
+    p.drawLine(QPointF(13.5, 15.2), QPointF(16.2, 11.2))
+    p.drawLine(QPointF(16.2, 11.2), QPointF(19.0, 17.0))
+
+
+def _draw_page_break(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawPolyline(QPolygonF([QPointF(6.0, 9.5), QPointF(6.0, 4.0), QPointF(18.0, 4.0), QPointF(18.0, 9.5)]))
+    p.drawPolyline(QPolygonF([QPointF(6.0, 14.5), QPointF(6.0, 20.0), QPointF(18.0, 20.0), QPointF(18.0, 14.5)]))
+    dash_pen = QPen(acc, 1.8, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap)
+    p.setPen(dash_pen)
+    p.drawLine(QPointF(3.5, 12.0), QPointF(20.5, 12.0))
+
+
+def _draw_section_break(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.0, 4.0, 8.5, 7.5), 1.0, 1.0)
+    p.setPen(_pen(acc, 1.6))
+    p.drawRoundedRect(QRectF(10.5, 13.0, 9.5, 7.0), 1.0, 1.0)
+    dash_pen = QPen(acc, 1.6, Qt.PenStyle.DashLine)
+    p.setPen(dash_pen)
+    p.drawLine(QPointF(3.5, 12.2), QPointF(20.5, 12.2))
+
+
+def _draw_horizontal_rule(p: QPainter, fg: QColor, acc: QColor, m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(m, 1.5))
+    p.drawLine(QPointF(5.5, 7.0), QPointF(18.5, 7.0))
+    p.drawLine(QPointF(5.5, 17.0), QPointF(18.5, 17.0))
+    p.setPen(_pen(acc, 2.2))
+    p.drawLine(QPointF(3.5, 12.0), QPointF(20.5, 12.0))
+
+
+def _draw_hyperlink(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(acc, 1.9))
+    p.drawRoundedRect(QRectF(3.5, 8.5, 8.5, 6.5), 3.2, 3.2)
+    p.setPen(_pen(fg, 1.9))
+    p.drawRoundedRect(QRectF(12.0, 8.5, 8.5, 6.5), 3.2, 3.2)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(9.5, 11.8), QPointF(14.5, 11.8))
+
+
+def _draw_equation(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(acc, 1.9))
+    path = QPainterPath()
+    path.moveTo(18.0, 6.5)
+    path.lineTo(18.0, 5.0)
+    path.lineTo(6.5, 5.0)
+    path.lineTo(12.8, 12.0)
+    path.lineTo(6.5, 19.0)
+    path.lineTo(18.0, 19.0)
+    path.lineTo(18.0, 17.5)
+    p.drawPath(path)
+
+
+def _draw_caption(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.5, 3.5, 15.0, 11.0), 1.5, 1.5)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(5.5, 18.0), QPointF(18.5, 18.0))
+    p.setPen(_pen(fg, 1.6))
+    p.drawLine(QPointF(7.5, 20.5), QPointF(16.5, 20.5))
+
+
+def _draw_cross_ref(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.0, 6.0, 11.5, 13.5), 1.5, 1.5)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(11.0, 13.0), QPointF(19.5, 4.5))
+    p.drawLine(QPointF(14.5, 4.5), QPointF(19.5, 4.5))
+    p.drawLine(QPointF(19.5, 4.5), QPointF(19.5, 9.5))
+
+
+def _draw_header_footer(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(5.0, 3.5, 14.0, 17.0), 1.6, 1.6)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawRect(QRectF(6.8, 5.2, 10.4, 2.5))
+    p.drawRect(QRectF(6.8, 16.2, 10.4, 2.5))
+
+
+def _draw_print_layout(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 35))
+    p.drawRoundedRect(QRectF(5.5, 3.5, 13.0, 17.0), 1.5, 1.5)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(fg, 1.4))
+    p.drawLine(QPointF(8.2, 8.0), QPointF(15.8, 8.0))
+    p.drawLine(QPointF(8.2, 11.5), QPointF(15.8, 11.5))
+    p.drawLine(QPointF(8.2, 15.0), QPointF(13.5, 15.0))
+
+
+def _draw_ruler(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 35))
+    p.drawRoundedRect(QRectF(3.5, 7.5, 17.0, 9.0), 1.5, 1.5)
+    p.setPen(_pen(acc, 1.5))
+    for x, h in ((6.5, 4.5), (9.2, 3.0), (12.0, 5.0), (14.8, 3.0), (17.5, 4.5)):
+        p.drawLine(QPointF(x, 7.5), QPointF(x, 7.5 + h))
+
+
+def _draw_navigator(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.0, 2.0)
+    p.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 19.5))
+    p.setPen(_pen(acc, 1.6))
+    p.drawLine(QPointF(5.2, 8.5), QPointF(8.0, 8.5))
+    p.drawLine(QPointF(5.2, 12.0), QPointF(8.0, 12.0))
+    p.drawLine(QPointF(5.2, 15.5), QPointF(8.0, 15.5))
+
+
+def _draw_source_split(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.0, 2.0)
+    p.drawLine(QPointF(12.0, 4.5), QPointF(12.0, 19.5))
+    p.setPen(_pen(acc, 1.6))
+    p.drawLine(QPointF(6.8, 10.0), QPointF(5.2, 12.0))
+    p.drawLine(QPointF(5.2, 12.0), QPointF(6.8, 14.0))
+    p.drawLine(QPointF(8.8, 10.0), QPointF(10.2, 12.0))
+    p.drawLine(QPointF(10.2, 12.0), QPointF(8.8, 14.0))
+
+
+def _draw_zoom_out(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.8))
+    p.drawEllipse(QRectF(4.0, 4.0, 11.5, 11.5))
+    p.drawLine(QPointF(13.8, 13.8), QPointF(19.5, 19.5))
+    p.setPen(_pen(acc, 1.8))
+    p.drawLine(QPointF(7.2, 9.8), QPointF(12.4, 9.8))
+
+
+def _draw_zoom_in(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.8))
+    p.drawEllipse(QRectF(4.0, 4.0, 11.5, 11.5))
+    p.drawLine(QPointF(13.8, 13.8), QPointF(19.5, 19.5))
+    p.setPen(_pen(acc, 1.8))
+    p.drawLine(QPointF(7.2, 9.8), QPointF(12.4, 9.8))
+    p.drawLine(QPointF(9.8, 7.2), QPointF(9.8, 12.4))
+
+
+def _draw_spellcheck(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, ok: QColor, _d: QColor) -> None:
+    p.setPen(fg)
+    p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+    p.drawText(QRectF(2.5, 2.5, 19.0, 10.5), Qt.AlignmentFlag.AlignCenter, "ABC")
+    p.setPen(_pen(ok, 2.2))
+    p.drawLine(QPointF(6.5, 15.8), QPointF(10.2, 19.2))
+    p.drawLine(QPointF(10.2, 19.2), QPointF(17.5, 12.5))
+
+
+def _draw_track_changes(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.5, 3.5, 15.0, 17.0), 1.6, 1.6)
+    p.setPen(_pen(danger, 1.7))
+    p.drawLine(QPointF(7.5, 8.2), QPointF(16.5, 8.2))
+    p.setPen(_pen(acc, 1.9))
+    p.drawLine(QPointF(7.5, 12.5), QPointF(15.5, 12.5))
+    p.setPen(_pen(fg, 1.5))
+    p.drawLine(QPointF(7.5, 16.5), QPointF(13.5, 16.5))
+
+
+def _draw_accept(p: QPainter, _fg: QColor, _acc: QColor, _m: QColor, ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(ok, 2.3))
+    p.drawLine(QPointF(5.0, 12.5), QPointF(10.0, 17.5))
+    p.drawLine(QPointF(10.0, 17.5), QPointF(19.0, 6.8))
+
+
+def _draw_reject(p: QPainter, _fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(danger, 2.2))
+    p.drawLine(QPointF(6.2, 6.2), QPointF(17.8, 17.8))
+    p.drawLine(QPointF(17.8, 6.2), QPointF(6.2, 17.8))
+
+
+def _draw_accept_all(p: QPainter, _fg: QColor, _acc: QColor, _m: QColor, ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(ok, 2.0))
+    p.drawLine(QPointF(3.5, 12.5), QPointF(7.8, 17.0))
+    p.drawLine(QPointF(7.8, 17.0), QPointF(15.2, 7.0))
+    p.drawLine(QPointF(10.5, 14.5), QPointF(13.5, 17.2))
+    p.drawLine(QPointF(13.5, 17.2), QPointF(20.5, 7.2))
+
+
+def _draw_reject_all(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.drawRoundedRect(QRectF(4.0, 4.0, 12.0, 12.0), 1.5, 1.5)
+    p.setPen(_pen(danger, 2.0))
+    p.drawLine(QPointF(9.5, 9.5), QPointF(19.5, 19.5))
+    p.drawLine(QPointF(19.5, 9.5), QPointF(9.5, 19.5))
+
+
+def _draw_comment_add(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.65))
+    path = QPainterPath()
+    path.moveTo(4.0, 5.0)
+    path.lineTo(20.0, 5.0)
+    path.lineTo(20.0, 16.0)
+    path.lineTo(10.5, 16.0)
+    path.lineTo(6.5, 19.8)
+    path.lineTo(6.5, 16.0)
+    path.lineTo(4.0, 16.0)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.setPen(_pen(acc, 1.9))
+    p.drawLine(QPointF(12.0, 7.8), QPointF(12.0, 13.2))
+    p.drawLine(QPointF(9.3, 10.5), QPointF(14.7, 10.5))
+
+
+def _draw_comments_panel(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 4.5, 13.5, 10.0), 2.0, 2.0)
+    p.setPen(_pen(acc, 1.6))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 40))
+    p.drawRoundedRect(QRectF(7.5, 10.0, 13.0, 9.5), 2.0, 2.0)
+
+
+def _draw_comment_prev(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.0, 4.5, 16.0, 13.0), 2.0, 2.0)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(14.0, 7.5), QPointF(9.5, 11.0))
+    p.drawLine(QPointF(9.5, 11.0), QPointF(14.0, 14.5))
+
+
+def _draw_comment_next(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.0, 4.5, 16.0, 13.0), 2.0, 2.0)
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(10.0, 7.5), QPointF(14.5, 11.0))
+    p.drawLine(QPointF(14.5, 11.0), QPointF(10.0, 14.5))
+
+
+def _draw_comment_delete(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.65))
+    p.drawLine(QPointF(5.5, 7.0), QPointF(18.5, 7.0))
+    p.drawRoundedRect(QRectF(9.2, 4.2, 5.6, 2.8), 1.0, 1.0)
+    p.drawRoundedRect(QRectF(6.8, 7.0, 10.4, 13.0), 1.6, 1.6)
+    p.setPen(_pen(danger, 1.6))
+    p.drawLine(QPointF(10.0, 10.2), QPointF(10.0, 17.0))
+    p.drawLine(QPointF(14.0, 10.2), QPointF(14.0, 17.0))
+
+
+def _draw_ai_chat(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    # Chat bubble + crisp 4-point sparkle
+    p.setPen(_pen(fg, 1.65))
+    path = QPainterPath()
+    path.moveTo(4.0, 5.5)
+    path.lineTo(19.5, 5.5)
+    path.lineTo(19.5, 16.5)
+    path.lineTo(10.0, 16.5)
+    path.lineTo(6.2, 20.0)
+    path.lineTo(6.2, 16.5)
+    path.lineTo(4.0, 16.5)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    star = QPolygonF([
+        QPointF(12.0, 7.2),
+        QPointF(13.1, 10.0),
+        QPointF(16.0, 11.0),
+        QPointF(13.1, 12.0),
+        QPointF(12.0, 14.8),
+        QPointF(10.9, 12.0),
+        QPointF(8.0, 11.0),
+        QPointF(10.9, 10.0),
+    ])
+    p.drawPolygon(star)
+
+
+def _draw_ai_rewrite(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.75))
+    pen_poly = QPolygonF([
+        QPointF(5.5, 18.5),
+        QPointF(7.0, 14.0),
+        QPointF(16.0, 5.0),
+        QPointF(19.0, 8.0),
+        QPointF(10.0, 17.0),
+    ])
+    p.drawPolygon(pen_poly)
+    p.setPen(_pen(acc, 1.8))
+    p.drawLine(QPointF(6.2, 7.5), QPointF(9.2, 7.5))
+    p.drawLine(QPointF(7.7, 6.0), QPointF(7.7, 9.0))
+
+
+def _draw_settings(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.65))
+    p.drawEllipse(QRectF(5.5, 5.5, 13.0, 13.0))
+    p.setPen(_pen(acc, 1.8))
+    p.drawEllipse(QRectF(9.3, 9.3, 5.4, 5.4))
+    p.setPen(_pen(fg, 1.9))
+    for p1, p2 in (
+        ((12.0, 3.0), (12.0, 5.5)),
+        ((12.0, 18.5), (12.0, 21.0)),
+        ((3.0, 12.0), (5.5, 12.0)),
+        ((18.5, 12.0), (21.0, 12.0)),
+        ((5.6, 5.6), (7.4, 7.4)),
+        ((16.6, 16.6), (18.4, 18.4)),
+        ((18.4, 5.6), (16.6, 7.4)),
+        ((7.4, 16.6), (5.6, 18.4)),
+    ):
+        p.drawLine(QPointF(*p1), QPointF(*p2))
+
+
+def _draw_read_aloud(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), 35))
+    spk = QPolygonF([
+        QPointF(4.0, 9.5),
+        QPointF(8.0, 9.5),
+        QPointF(12.5, 5.5),
+        QPointF(12.5, 18.5),
+        QPointF(8.0, 14.5),
+        QPointF(4.0, 14.5),
+    ])
+    p.drawPolygon(spk)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(acc, 1.85))
+    arc1 = QPainterPath()
+    arc1.arcMoveTo(QRectF(12.0, 8.0, 5.5, 8.0), -55)
+    arc1.arcTo(QRectF(12.0, 8.0, 5.5, 8.0), -55, 110)
+    p.drawPath(arc1)
+    arc2 = QPainterPath()
+    arc2.arcMoveTo(QRectF(13.5, 5.2, 7.5, 13.6), -55)
+    arc2.arcTo(QRectF(13.5, 5.2, 7.5, 13.6), -55, 110)
+    p.drawPath(arc2)
+
+
+def _draw_read_doc(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(4.0, 4.0, 11.5, 16.0), 1.5, 1.5)
+    p.drawLine(QPointF(6.5, 8.2), QPointF(13.0, 8.2))
+    p.drawLine(QPointF(6.5, 12.0), QPointF(13.0, 12.0))
+    p.setPen(_pen(acc, 1.9))
+    arc = QPainterPath()
+    arc.arcMoveTo(QRectF(15.0, 8.0, 5.0, 8.0), -55)
+    arc.arcTo(QRectF(15.0, 8.0, 5.0, 8.0), -55, 110)
+    p.drawPath(arc)
+
+
+def _draw_read_ai(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.drawRoundedRect(QRectF(3.5, 5.5, 12.0, 11.0), 2.0, 2.0)
+    p.setPen(_pen(acc, 1.9))
+    arc = QPainterPath()
+    arc.arcMoveTo(QRectF(15.5, 7.5, 5.0, 8.0), -55)
+    arc.arcTo(QRectF(15.5, 7.5, 5.0, 8.0), -55, 110)
+    p.drawPath(arc)
+    p.drawPoint(QPointF(9.5, 11.0))
+
+
+def _draw_stop(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(danger, 1.7))
+    p.setBrush(QColor(danger.red(), danger.green(), danger.blue(), 200))
+    p.drawRoundedRect(QRectF(5.5, 5.5, 13.0, 13.0), 2.2, 2.2)
+
+
+_DRAWERS: Dict[str, _DrawerFn] = {
+    "new_doc": _draw_new_doc,
+    "new_sheet": _draw_new_sheet,
+    "open_folder": _draw_open_folder,
+    "save": _draw_save,
+    "export_doc": _draw_export_doc,
+    "undo": _draw_undo,
+    "redo": _draw_redo,
+    "find": _draw_find,
+    "commands": _draw_commands,
+    "theme_mode": _draw_theme_mode,
+    "collapse_up": _draw_collapse_up,
+    "collapse_down": _draw_collapse_down,
+    "clear_format": _draw_clear_format,
+    "bullet_list": _draw_bullet_list,
+    "ordered_list": _draw_ordered_list,
+    "task_list": _draw_task_list,
+    "line_spacing": _draw_line_spacing,
+    "align_left": _draw_align_left,
+    "align_center": _draw_align_center,
+    "align_right": _draw_align_right,
+    "align_justify": _draw_align_justify,
+    "table": _draw_table,
+    "table_tools": _draw_table_tools,
+    "table_style": _draw_table_style,
+    "picture": _draw_picture,
+    "page_break": _draw_page_break,
+    "section_break": _draw_section_break,
+    "horizontal_rule": _draw_horizontal_rule,
+    "hyperlink": _draw_hyperlink,
+    "equation": _draw_equation,
+    "caption": _draw_caption,
+    "cross_ref": _draw_cross_ref,
+    "header_footer": _draw_header_footer,
+    "print_layout": _draw_print_layout,
+    "ruler": _draw_ruler,
+    "navigator": _draw_navigator,
+    "source_split": _draw_source_split,
+    "zoom_out": _draw_zoom_out,
+    "zoom_in": _draw_zoom_in,
+    "spellcheck": _draw_spellcheck,
+    "track_changes": _draw_track_changes,
+    "accept": _draw_accept,
+    "reject": _draw_reject,
+    "accept_all": _draw_accept_all,
+    "reject_all": _draw_reject_all,
+    "comment_add": _draw_comment_add,
+    "comments_panel": _draw_comments_panel,
+    "comment_prev": _draw_comment_prev,
+    "comment_next": _draw_comment_next,
+    "comment_delete": _draw_comment_delete,
+    "ai_chat": _draw_ai_chat,
+    "ai_rewrite": _draw_ai_rewrite,
+    "settings": _draw_settings,
+    "read_aloud": _draw_read_aloud,
+    "read_doc": _draw_read_doc,
+    "read_ai": _draw_read_ai,
+    "stop": _draw_stop,
+}
