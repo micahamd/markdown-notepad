@@ -832,6 +832,317 @@ def _draw_stop(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, d
     p.drawRoundedRect(QRectF(5.5, 5.5, 13.0, 13.0), 2.2, 2.2)
 
 
+# ---------------------------------------------------------------------- Spreadsheet Drawers (24x24 grid)
+
+
+def _draw_cut(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.65))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QRectF(4.0, 14.2, 4.8, 4.8))
+    p.drawEllipse(QRectF(15.2, 14.2, 4.8, 4.8))
+    p.drawLine(QPointF(8.2, 15.0), QPointF(16.8, 4.2))
+    p.drawLine(QPointF(15.8, 15.0), QPointF(7.2, 4.2))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawEllipse(QRectF(10.8, 9.8, 2.4, 2.4))
+
+
+def _draw_copy(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(4.5, 4.0, 10.5, 12.5), 1.6, 1.6)
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 35))
+    p.drawRoundedRect(QRectF(9.0, 7.5, 10.5, 12.5), 1.6, 1.6)
+    p.setPen(_pen(acc, 1.4))
+    p.drawLine(QPointF(11.5, 11.5), QPointF(17.0, 11.5))
+    p.drawLine(QPointF(11.5, 14.8), QPointF(17.0, 14.8))
+
+
+def _draw_paste(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(5.0, 5.2, 14.0, 15.3), 1.8, 1.8)
+    p.setPen(_pen(acc, 1.6))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 45))
+    p.drawRoundedRect(QRectF(8.5, 3.2, 7.0, 3.4), 1.2, 1.2)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(fg, 1.4))
+    p.drawLine(QPointF(8.2, 10.5), QPointF(15.8, 10.5))
+    p.drawLine(QPointF(8.2, 13.8), QPointF(15.8, 13.8))
+    p.drawLine(QPointF(8.2, 17.0), QPointF(13.2, 17.0))
+
+
+def _draw_clear_cells(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(3.8, 4.2, 14.2, 14.2), 1.6, 1.6)
+    p.drawLine(QPointF(3.8, 9.0), QPointF(18.0, 9.0))
+    p.drawLine(QPointF(10.8, 4.2), QPointF(10.8, 18.4))
+    p.setPen(_pen(danger, 2.0))
+    p.drawLine(QPointF(13.5, 13.5), QPointF(20.0, 20.0))
+    p.drawLine(QPointF(20.0, 13.5), QPointF(13.5, 20.0))
+
+
+def _draw_cell_fill(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 55))
+    bucket = QPolygonF([
+        QPointF(5.0, 10.5),
+        QPointF(11.5, 4.0),
+        QPointF(16.8, 9.3),
+        QPointF(10.3, 15.8),
+    ])
+    p.drawPolygon(bucket)
+    p.drawLine(QPointF(9.0, 4.0), QPointF(11.5, 6.5))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    drop = QPainterPath()
+    drop.moveTo(18.5, 11.2)
+    drop.quadTo(20.6, 14.0, 18.5, 15.8)
+    drop.quadTo(16.4, 14.0, 18.5, 11.2)
+    p.drawPath(drop)
+    p.drawRoundedRect(QRectF(3.5, 18.2, 17.0, 3.0), 1.0, 1.0)
+
+
+def _draw_currency(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(fg)
+    font = QFont("Segoe UI")
+    font.setPixelSize(16)
+    font.setBold(True)
+    p.setFont(font)
+    p.drawText(QRectF(3.0, 1.5, 18.0, 16.5), Qt.AlignmentFlag.AlignCenter, "$")
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawRoundedRect(QRectF(5.5, 18.8, 13.0, 2.2), 1.0, 1.0)
+
+
+def _draw_percent(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(acc, 1.9))
+    p.drawLine(QPointF(18.0, 5.2), QPointF(6.0, 18.8))
+    p.setPen(_pen(fg, 1.65))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QRectF(4.8, 4.8, 5.4, 5.4))
+    p.drawEllipse(QRectF(13.8, 13.8, 5.4, 5.4))
+
+
+def _draw_decimals(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(fg)
+    font = QFont("Segoe UI")
+    font.setPixelSize(11)
+    font.setBold(True)
+    p.setFont(font)
+    p.drawText(QRectF(1.5, 4.0, 21.0, 14.0), Qt.AlignmentFlag.AlignCenter, ".00")
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawRoundedRect(QRectF(5.0, 18.2, 14.0, 2.0), 1.0, 1.0)
+
+
+def _draw_dec_inc(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(fg)
+    font = QFont("Segoe UI")
+    font.setPixelSize(9)
+    font.setBold(True)
+    p.setFont(font)
+    p.drawText(QRectF(2.0, 2.5, 20.0, 10.5), Qt.AlignmentFlag.AlignCenter, ".00")
+    p.setPen(_pen(acc, 1.8))
+    p.drawLine(QPointF(5.5, 16.8), QPointF(18.5, 16.8))
+    p.drawLine(QPointF(15.0, 13.6), QPointF(18.5, 16.8))
+    p.drawLine(QPointF(15.0, 20.0), QPointF(18.5, 16.8))
+
+
+def _draw_dec_dec(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(fg)
+    font = QFont("Segoe UI")
+    font.setPixelSize(9)
+    font.setBold(True)
+    p.setFont(font)
+    p.drawText(QRectF(2.0, 2.5, 20.0, 10.5), Qt.AlignmentFlag.AlignCenter, ".0")
+    p.setPen(_pen(acc, 1.8))
+    p.drawLine(QPointF(18.5, 16.8), QPointF(5.5, 16.8))
+    p.drawLine(QPointF(9.0, 13.6), QPointF(5.5, 16.8))
+    p.drawLine(QPointF(9.0, 20.0), QPointF(5.5, 16.8))
+
+
+def _draw_row_add(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 45))
+    p.drawRoundedRect(QRectF(3.0, 6.5, 15.5, 6.0), 1.2, 1.2)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(8.2, 6.5), QPointF(8.2, 12.5))
+    p.drawLine(QPointF(13.2, 6.5), QPointF(13.2, 12.5))
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(17.5, 13.8), QPointF(17.5, 20.2))
+    p.drawLine(QPointF(14.3, 17.0), QPointF(20.7, 17.0))
+
+
+def _draw_row_del(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(QColor(danger.red(), danger.green(), danger.blue(), 35))
+    p.drawRoundedRect(QRectF(3.0, 6.5, 15.5, 6.0), 1.2, 1.2)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(8.2, 6.5), QPointF(8.2, 12.5))
+    p.drawLine(QPointF(13.2, 6.5), QPointF(13.2, 12.5))
+    p.setPen(_pen(danger, 2.0))
+    p.drawLine(QPointF(14.8, 14.5), QPointF(20.2, 19.9))
+    p.drawLine(QPointF(20.2, 14.5), QPointF(14.8, 19.9))
+
+
+def _draw_col_add(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 45))
+    p.drawRoundedRect(QRectF(6.5, 3.0, 6.0, 15.5), 1.2, 1.2)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(6.5, 8.2), QPointF(12.5, 8.2))
+    p.drawLine(QPointF(6.5, 13.2), QPointF(12.5, 13.2))
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(17.5, 13.8), QPointF(17.5, 20.2))
+    p.drawLine(QPointF(14.3, 17.0), QPointF(20.7, 17.0))
+
+
+def _draw_col_del(p: QPainter, fg: QColor, _acc: QColor, _m: QColor, _ok: QColor, danger: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(QColor(danger.red(), danger.green(), danger.blue(), 35))
+    p.drawRoundedRect(QRectF(6.5, 3.0, 6.0, 15.5), 1.2, 1.2)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(6.5, 8.2), QPointF(12.5, 8.2))
+    p.drawLine(QPointF(6.5, 13.2), QPointF(12.5, 13.2))
+    p.setPen(_pen(danger, 2.0))
+    p.drawLine(QPointF(14.8, 14.5), QPointF(20.2, 19.9))
+    p.drawLine(QPointF(20.2, 14.5), QPointF(14.8, 19.9))
+
+
+def _draw_sort_az(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    font = QFont("Segoe UI")
+    font.setPixelSize(9)
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(acc)
+    p.drawText(QRectF(2.5, 2.5, 9.5, 9.5), Qt.AlignmentFlag.AlignCenter, "A")
+    p.setPen(fg)
+    p.drawText(QRectF(2.5, 12.0, 9.5, 9.5), Qt.AlignmentFlag.AlignCenter, "Z")
+    p.setPen(_pen(fg, 1.8))
+    p.drawLine(QPointF(16.5, 4.5), QPointF(16.5, 19.5))
+    p.drawLine(QPointF(13.2, 16.0), QPointF(16.5, 19.5))
+    p.drawLine(QPointF(19.8, 16.0), QPointF(16.5, 19.5))
+
+
+def _draw_sort_za(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    font = QFont("Segoe UI")
+    font.setPixelSize(9)
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(acc)
+    p.drawText(QRectF(2.5, 2.5, 9.5, 9.5), Qt.AlignmentFlag.AlignCenter, "Z")
+    p.setPen(fg)
+    p.drawText(QRectF(2.5, 12.0, 9.5, 9.5), Qt.AlignmentFlag.AlignCenter, "A")
+    p.setPen(_pen(fg, 1.8))
+    p.drawLine(QPointF(16.5, 4.5), QPointF(16.5, 19.5))
+    p.drawLine(QPointF(13.2, 16.0), QPointF(16.5, 19.5))
+    p.drawLine(QPointF(19.8, 16.0), QPointF(16.5, 19.5))
+
+
+def _draw_formula_sum(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 2.0))
+    sigma = QPainterPath()
+    sigma.moveTo(17.5, 5.0)
+    sigma.lineTo(6.5, 5.0)
+    sigma.lineTo(13.0, 12.0)
+    sigma.lineTo(6.5, 19.0)
+    sigma.lineTo(17.5, 19.0)
+    p.drawPath(sigma)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    p.drawRoundedRect(QRectF(16.0, 17.5, 3.0, 3.0), 0.8, 0.8)
+
+
+def _draw_formula_fx(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    font = QFont("Segoe UI")
+    font.setPixelSize(13)
+    font.setBold(True)
+    font.setItalic(True)
+    p.setFont(font)
+    p.setPen(fg)
+    p.drawText(QRectF(2.0, 3.0, 13.0, 18.0), Qt.AlignmentFlag.AlignCenter, "f")
+    p.setPen(acc)
+    p.drawText(QRectF(9.5, 5.0, 12.0, 16.0), Qt.AlignmentFlag.AlignCenter, "x")
+
+
+def _draw_freeze_row(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 85))
+    p.drawRoundedRect(QRectF(3.5, 4.0, 17.0, 5.2), 1.5, 1.5)
+    p.setPen(_pen(fg, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(3.5, 4.0, 17.0, 16.0), 2.0, 2.0)
+    p.drawLine(QPointF(9.2, 4.0), QPointF(9.2, 20.0))
+    p.drawLine(QPointF(14.8, 4.0), QPointF(14.8, 20.0))
+    p.drawLine(QPointF(3.5, 14.5), QPointF(20.5, 14.5))
+    p.setPen(_pen(acc, 2.0))
+    p.drawLine(QPointF(3.0, 9.2), QPointF(21.0, 9.2))
+
+
+def _draw_autofit(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.drawLine(QPointF(4.0, 4.0), QPointF(4.0, 20.0))
+    p.drawLine(QPointF(20.0, 4.0), QPointF(20.0, 20.0))
+    p.setPen(_pen(acc, 1.85))
+    p.drawLine(QPointF(6.5, 12.0), QPointF(17.5, 12.0))
+    p.drawLine(QPointF(9.5, 9.2), QPointF(6.5, 12.0))
+    p.drawLine(QPointF(9.5, 14.8), QPointF(6.5, 12.0))
+    p.drawLine(QPointF(14.5, 9.2), QPointF(17.5, 12.0))
+    p.drawLine(QPointF(14.5, 14.8), QPointF(17.5, 12.0))
+
+
+def _draw_md_table(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.55))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(3.2, 4.0, 15.2, 13.0), 1.8, 1.8)
+    p.drawLine(QPointF(3.2, 8.5), QPointF(18.4, 8.5))
+    p.drawLine(QPointF(8.3, 4.0), QPointF(8.3, 17.0))
+    p.drawLine(QPointF(13.4, 4.0), QPointF(13.4, 17.0))
+    font = QFont("Segoe UI")
+    font.setPixelSize(8)
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(acc)
+    p.drawText(QRectF(11.5, 12.0, 11.0, 10.5), Qt.AlignmentFlag.AlignCenter, "M")
+
+
+def _draw_ai_cell_ref(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(3.2, 4.2, 13.5, 12.5), 1.6, 1.6)
+    p.drawLine(QPointF(3.2, 10.4), QPointF(16.7, 10.4))
+    p.drawLine(QPointF(9.8, 4.2), QPointF(9.8, 16.7))
+    p.setPen(_pen(acc, 1.6))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 80))
+    p.drawRect(QRectF(3.6, 4.6, 5.8, 5.4))
+    p.setBrush(acc)
+    p.drawRoundedRect(QRectF(12.2, 12.8, 8.8, 7.2), 2.0, 2.0)
+
+
+def _draw_ai_populate(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(3.2, 4.5, 13.2, 13.5), 1.6, 1.6)
+    p.drawLine(QPointF(3.2, 9.2), QPointF(16.4, 9.2))
+    p.drawLine(QPointF(3.2, 13.8), QPointF(16.4, 13.8))
+    p.drawLine(QPointF(9.8, 4.5), QPointF(9.8, 18.0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc)
+    star = QPolygonF([
+        QPointF(18.0, 8.2),
+        QPointF(19.0, 12.0),
+        QPointF(22.2, 13.2),
+        QPointF(19.0, 14.4),
+        QPointF(18.0, 18.2),
+        QPointF(17.0, 14.4),
+        QPointF(13.8, 13.2),
+        QPointF(17.0, 12.0),
+    ])
+    p.drawPolygon(star)
+
+
 _DRAWERS: Dict[str, _DrawerFn] = {
     "new_doc": _draw_new_doc,
     "new_sheet": _draw_new_sheet,
@@ -890,4 +1201,27 @@ _DRAWERS: Dict[str, _DrawerFn] = {
     "read_doc": _draw_read_doc,
     "read_ai": _draw_read_ai,
     "stop": _draw_stop,
+    "cut": _draw_cut,
+    "copy": _draw_copy,
+    "paste": _draw_paste,
+    "clear_cells": _draw_clear_cells,
+    "cell_fill": _draw_cell_fill,
+    "currency": _draw_currency,
+    "percent": _draw_percent,
+    "decimals": _draw_decimals,
+    "dec_inc": _draw_dec_inc,
+    "dec_dec": _draw_dec_dec,
+    "row_add": _draw_row_add,
+    "row_del": _draw_row_del,
+    "col_add": _draw_col_add,
+    "col_del": _draw_col_del,
+    "sort_az": _draw_sort_az,
+    "sort_za": _draw_sort_za,
+    "formula_sum": _draw_formula_sum,
+    "formula_fx": _draw_formula_fx,
+    "freeze_row": _draw_freeze_row,
+    "autofit": _draw_autofit,
+    "md_table": _draw_md_table,
+    "ai_cell_ref": _draw_ai_cell_ref,
+    "ai_populate": _draw_ai_populate,
 }

@@ -1149,6 +1149,8 @@ class NoteProcessorWindow(QMainWindow):
 
         tab = QtSpreadsheetTab(self)
         tab.tab_title = title  # type: ignore[attr-defined]
+        if hasattr(tab, "set_inline_toolbar_visible"):
+            tab.set_inline_toolbar_visible(False)
         if hasattr(tab, "apply_theme"):
             tab.apply_theme(is_dark_theme(self.settings), accent=self._active_accent())
         self._wire_sheet_tab(tab)
@@ -1189,17 +1191,27 @@ class NoteProcessorWindow(QMainWindow):
         tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
         tab.selectionInfoChanged.connect(lambda info, t=tab: self._on_sheet_selection_info(t, info))
 
-        def _sync_sheet_undo_redo() -> None:
+        def _sync_sheet_state(st: Optional[dict] = None) -> None:
             if self._current_sheet_tab() is tab:
-                self.ribbon.syncSelectionState(
-                    {
-                        "trackChangesEnabled": False,
-                        "canUndo": tab.model.can_undo(),
-                        "canRedo": tab.model.can_redo(),
-                    }
-                )
+                payload = dict(st) if isinstance(st, dict) else tab.get_selection_state()
+                payload.setdefault("trackChangesEnabled", False)
+                if hasattr(self.ribbon, "syncSpreadsheetState"):
+                    self.ribbon.syncSpreadsheetState(payload)
+                else:
+                    self.ribbon.syncSelectionState(payload)
+                if hasattr(self.ai_dock, "set_spreadsheet_selection"):
+                    self.ai_dock.set_spreadsheet_selection(
+                        str(payload.get("selectionLabel") or "A1"),
+                        str(payload.get("selectionCoordRef") or payload.get("selectionLabel") or "A1"),
+                    )
 
-        tab.model.sheetModified.connect(_sync_sheet_undo_redo)
+        if hasattr(tab, "selectionStateChanged"):
+            tab.selectionStateChanged.connect(lambda st, t=tab: _sync_sheet_state(st))
+        if hasattr(tab, "aiReferSelectionRequested"):
+            tab.aiReferSelectionRequested.connect(
+                lambda ref_text, mode, t=tab: self._handle_sheet_ai_refer(t, ref_text, mode)
+            )
+        tab.model.sheetModified.connect(lambda: _sync_sheet_state(None))
 
     # ------------------------------------------------------------------ File Open / Save / Export
 
@@ -1242,6 +1254,8 @@ class NoteProcessorWindow(QMainWindow):
     def _open_spreadsheet_file(self, filepath: str) -> Optional[QtSpreadsheetTab]:
         tab = QtSpreadsheetTab(self)
         tab.tab_title = os.path.basename(filepath)  # type: ignore[attr-defined]
+        if hasattr(tab, "set_inline_toolbar_visible"):
+            tab.set_inline_toolbar_visible(False)
         if hasattr(tab, "apply_theme"):
             tab.apply_theme(is_dark_theme(self.settings), accent=self._active_accent())
         if not tab.load_file(filepath):
@@ -1486,16 +1500,29 @@ class NoteProcessorWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return True
 
-    def _save_spreadsheet_as(self, tab: QtSpreadsheetTab) -> bool:
-        initial = tab.file_path or os.path.join(
-            self._default_dialog_dir(), f"{self._tab_display_name(tab)}.xlsx"
+    def _save_spreadsheet_as(self, tab: QtSpreadsheetTab, default_ext: str = ".xlsx") -> bool:
+        ext_norm = (default_ext or ".xlsx").lower()
+        if not ext_norm.startswith("."):
+            ext_norm = "." + ext_norm
+        base_stem = (
+            os.path.splitext(tab.file_path)[0]
+            if tab.file_path
+            else os.path.join(self._default_dialog_dir(), self._tab_display_name(tab))
         )
+        initial = f"{base_stem}{ext_norm}"
+        filter_by_ext = {
+            ".xlsx": "Excel Workbook (*.xlsx)",
+            ".csv": "CSV File (*.csv)",
+            ".tsv": "TSV File (*.tsv)",
+            ".mdsheet": "Markdown Sheet (*.mdsheet)",
+        }
+        selected_filter = filter_by_ext.get(ext_norm, "Excel Workbook (*.xlsx)")
         out_path, chosen = QFileDialog.getSaveFileName(
             self,
             "Save Spreadsheet As",
             initial,
             "Excel Workbook (*.xlsx);;CSV File (*.csv);;TSV File (*.tsv);;Markdown Sheet (*.mdsheet)",
-            "Excel Workbook (*.xlsx)",
+            selected_filter,
         )
         if not out_path:
             return False
@@ -1680,6 +1707,8 @@ class NoteProcessorWindow(QMainWindow):
                 self.comments_dock.reset_selection_state()
             self.ribbon.syncSelectionState({"trackChangesEnabled": False})
             self._sync_dock_ui_state(source_split=False)
+            if hasattr(self.ribbon, "set_mode"):
+                self.ribbon.set_mode("word")
             self.ai_dock.on_active_document_changed(None, is_spreadsheet=False)
             self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
 
@@ -1693,6 +1722,8 @@ class NoteProcessorWindow(QMainWindow):
         self._update_format_badge(tab)
 
         if isinstance(tab, WordDocumentTab):
+            if hasattr(self.ribbon, "set_mode"):
+                self.ribbon.set_mode("word")
             tab.flush_pending_theme()
             view_mode = str(self.settings.get("view_mode") or "print")
             tab.set_view_mode(view_mode)
@@ -1734,22 +1765,37 @@ class NoteProcessorWindow(QMainWindow):
             doc_key = tab.file_path or tab.source_file_path or f"untitled:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=False)
         elif isinstance(tab, QtSpreadsheetTab):
+            if hasattr(self.ribbon, "set_mode"):
+                self.ribbon.set_mode("spreadsheet")
             if hasattr(tab, "apply_theme"):
                 tab.apply_theme(is_dark_theme(self.settings), accent=self._active_accent())
-            self.stats_label.setText("Spreadsheet Ready")
+            if hasattr(tab, "_emit_selection_info"):
+                tab._flush_selection_info()
             self._update_tc_badge(False, 0)
             self.navigator_dock.update_outline([])
             self.navigator_dock.update_stats({})
             self.comments_dock.update_comments([])
             self.comments_dock.update_track_changes([])
             self.comments_dock.set_track_changes_enabled(False)
-            self.ribbon.syncSelectionState(
-                {
+            st_state = (
+                tab.get_selection_state()
+                if hasattr(tab, "get_selection_state")
+                else {
                     "trackChangesEnabled": False,
                     "canUndo": tab.model.can_undo(),
                     "canRedo": tab.model.can_redo(),
                 }
             )
+            st_state.setdefault("trackChangesEnabled", False)
+            if hasattr(self.ribbon, "syncSpreadsheetState"):
+                self.ribbon.syncSpreadsheetState(st_state)
+            else:
+                self.ribbon.syncSelectionState(st_state)
+            if hasattr(self.ai_dock, "set_spreadsheet_selection"):
+                self.ai_dock.set_spreadsheet_selection(
+                    str(st_state.get("selectionLabel") or "A1"),
+                    str(st_state.get("selectionCoordRef") or st_state.get("selectionLabel") or "A1"),
+                )
             self._sync_dock_ui_state(source_split=False)
             doc_key = tab.file_path or f"sheet:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=True)
@@ -1874,6 +1920,14 @@ class NoteProcessorWindow(QMainWindow):
                 sheet.undo()
             elif cmd == "redo":
                 sheet.redo()
+            elif cmd == "toggleBold":
+                sheet.toggle_bold()
+            elif cmd == "toggleItalic":
+                sheet.toggle_italic()
+            elif cmd == "toggleUnderline":
+                sheet.toggle_underline()
+            elif cmd == "setTextAlign" and isinstance(args, dict):
+                sheet.set_alignment(str(args.get("align") or "left"))
             return
 
         doc = self._current_word_tab()
@@ -2029,6 +2083,19 @@ class NoteProcessorWindow(QMainWindow):
                 doc.show_find_bar()
             return
 
+        # Spreadsheet-specific ribbon actions
+        if action in (
+            "save_as_xlsx",
+            "save_as_csv",
+            "save_as_tsv",
+            "save_as_mdsheet",
+        ) or action.startswith("sheet_"):
+            sheet = self._current_sheet_tab()
+            if sheet is None:
+                return
+            if self._handle_spreadsheet_action(sheet, action, payload):
+                return
+
         # Word-document-specific actions
         doc = self._current_word_tab()
         if doc is None:
@@ -2160,6 +2227,97 @@ class NoteProcessorWindow(QMainWindow):
             self._insert_cross_ref_dialog(doc)
         elif action == "ai_suggest_rewrite":
             self._trigger_ai_rewrite_prompt(doc)
+
+    def _handle_spreadsheet_action(
+        self,
+        sheet: QtSpreadsheetTab,
+        action: str,
+        payload: Any,
+    ) -> bool:
+        simple_dispatch = {
+            "sheet_cut": sheet._cut_selection,
+            "sheet_copy": sheet._copy_selection,
+            "sheet_paste": sheet._paste_clipboard,
+            "sheet_clear_cells": sheet._clear_selected_cells,
+            "sheet_toggle_bold": sheet.toggle_bold,
+            "sheet_toggle_italic": sheet.toggle_italic,
+            "sheet_toggle_underline": sheet.toggle_underline,
+            "sheet_clear_format": sheet.clear_formatting,
+            "sheet_align_left": lambda: sheet.set_alignment("left"),
+            "sheet_align_center": lambda: sheet.set_alignment("center"),
+            "sheet_align_right": lambda: sheet.set_alignment("right"),
+            "sheet_fmt_general": lambda: sheet.set_number_format("general"),
+            "sheet_fmt_currency": lambda: sheet.set_number_format("currency"),
+            "sheet_fmt_percent": lambda: sheet.set_number_format("percent"),
+            "sheet_fmt_fixed2": lambda: sheet.set_number_format("fixed2"),
+            "sheet_dec_inc": sheet.increase_decimals,
+            "sheet_dec_dec": sheet.decrease_decimals,
+            "sheet_insert_row": sheet.insert_row_above,
+            "sheet_delete_row": sheet.delete_selected_rows,
+            "sheet_insert_col": sheet.insert_col_left,
+            "sheet_delete_col": sheet.delete_selected_cols,
+            "sheet_formula_sum": lambda: sheet.insert_quick_formula("SUM"),
+            "sheet_formula_avg": lambda: sheet.insert_quick_formula("AVERAGE"),
+            "sheet_formula_count": lambda: sheet.insert_quick_formula("COUNT"),
+            "sheet_formula_min": lambda: sheet.insert_quick_formula("MIN"),
+            "sheet_formula_max": lambda: sheet.insert_quick_formula("MAX"),
+            "sheet_sort_az": lambda: sheet.sort_active_column(ascending=True),
+            "sheet_sort_za": lambda: sheet.sort_active_column(ascending=False),
+            "sheet_autofit_cols": sheet.auto_fit_columns,
+            "sheet_reset_sizes": sheet.reset_header_sizes,
+            "sheet_copy_markdown": sheet.copy_markdown_table,
+            "save_as_xlsx": lambda: self._save_spreadsheet_as(sheet, ".xlsx"),
+            "save_as_csv": lambda: self._save_spreadsheet_as(sheet, ".csv"),
+            "save_as_tsv": lambda: self._save_spreadsheet_as(sheet, ".tsv"),
+            "save_as_mdsheet": lambda: self._save_spreadsheet_as(sheet, ".mdsheet"),
+        }
+        fn = simple_dispatch.get(action)
+        if fn is not None:
+            fn()
+            return True
+        if action == "sheet_text_color":
+            sheet._apply_style("fg", str(payload).strip() if payload else None)
+            return True
+        if action == "sheet_fill_color":
+            sheet._apply_style("bg", str(payload).strip() if payload else None)
+            return True
+        if action == "sheet_insert_function_template":
+            sheet.insert_quick_formula(str(payload or "IF"))
+            return True
+        if action == "sheet_freeze_top_row":
+            flag = bool(payload) if payload is not None else None
+            sheet.toggle_freeze_top_row(flag)
+            return True
+        if action == "sheet_ai_refer_selection":
+            self._handle_sheet_ai_refer(sheet, sheet.get_ai_selection_reference_text("refer"), "refer")
+            return True
+        if action == "sheet_ai_populate_selection":
+            self._handle_sheet_ai_refer(sheet, sheet.get_ai_selection_reference_text("populate"), "populate")
+            return True
+        if action == "sheet_ai_formula_selection":
+            self._handle_sheet_ai_refer(sheet, sheet.get_ai_selection_reference_text("formula"), "formula")
+            return True
+        return False
+
+    def _handle_sheet_ai_refer(
+        self,
+        sheet: QtSpreadsheetTab,
+        ref_text: str,
+        mode: str = "refer",
+    ) -> None:
+        self.ai_dock.show()
+        self.ai_dock.raise_()
+        if hasattr(self.ribbon, "syncDockToggles"):
+            self.ribbon.syncDockToggles(ai=True)
+        text = (ref_text or "").strip()
+        if not text and hasattr(sheet, "get_ai_selection_reference_text"):
+            text = sheet.get_ai_selection_reference_text(mode)
+        if hasattr(self.ai_dock, "stage_spreadsheet_prompt"):
+            norm_mode = (mode or "refer").strip().lower()
+            if norm_mode == "refer":
+                self.ai_dock.stage_spreadsheet_prompt(text, append_at_cursor=True)
+            else:
+                self.ai_dock.stage_spreadsheet_prompt(text + (" " if not text.endswith(" ") else ""), append_at_cursor=False)
 
     def _open_page_setup_dialog(self, doc: Optional[WordDocumentTab] = None) -> None:
         target = doc if doc is not None else self._current_word_tab()
@@ -2391,6 +2549,21 @@ class NoteProcessorWindow(QMainWindow):
                     lambda hn=hname: _switch_harness(hn),
                     "persona preset instruction harness",
                 )
+            )
+
+        if active_sheet := self._current_sheet_tab():
+            entries.extend(
+                [
+                    CommandEntry("sheet.autosum", "AutoSum Selected Range", "Spreadsheet", "", lambda s=active_sheet: s.insert_quick_formula("SUM"), "sum formula"),
+                    CommandEntry("sheet.sort_az", "Sort Active Column A-Z", "Spreadsheet", "", lambda s=active_sheet: s.sort_active_column(True), "sort ascending"),
+                    CommandEntry("sheet.sort_za", "Sort Active Column Z-A", "Spreadsheet", "", lambda s=active_sheet: s.sort_active_column(False), "sort descending"),
+                    CommandEntry("sheet.insert_row", "Insert Row Above", "Spreadsheet", "", lambda s=active_sheet: s.insert_row_above(), "add row"),
+                    CommandEntry("sheet.insert_col", "Insert Column Left", "Spreadsheet", "", lambda s=active_sheet: s.insert_col_left(), "add column"),
+                    CommandEntry("sheet.autofit", "Auto-Fit Columns", "Spreadsheet", "", lambda s=active_sheet: s.auto_fit_columns(), "width resize"),
+                    CommandEntry("sheet.freeze", "Toggle Freeze Top Row", "Spreadsheet", "", lambda s=active_sheet: s.toggle_freeze_top_row(), "freeze header"),
+                    CommandEntry("sheet.ai_refer", "Refer Selection in AI Chat", "AI", "", lambda s=active_sheet: self._handle_sheet_ai_refer(s, s.get_ai_selection_reference_text("refer"), "refer"), "cell column row reference"),
+                    CommandEntry("sheet.ai_populate", "Ask AI to Populate Selection...", "AI", "", lambda s=active_sheet: self._handle_sheet_ai_refer(s, s.get_ai_selection_reference_text("populate"), "populate"), "populate fill cells"),
+                ]
             )
 
         dlg = CommandPaletteDialog(
@@ -2887,7 +3060,12 @@ class NoteProcessorWindow(QMainWindow):
         sheet = self._current_sheet_tab()
         if sheet is not None:
             doc_key = sheet.file_path or f"sheet:{id(sheet)}"
-            return (doc_key, len(sheet.get_ai_context()), True)
+            char_cnt = (
+                sheet.get_cached_context_char_count()
+                if hasattr(sheet, "get_cached_context_char_count")
+                else len(sheet.get_ai_context())
+            )
+            return (doc_key, char_cnt, True)
 
         return (None, 0, False)
 

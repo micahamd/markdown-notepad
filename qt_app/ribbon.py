@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QMenu,
     QSizePolicy,
+    QStackedWidget,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -222,11 +223,14 @@ class WordRibbon(QWidget):
         super().__init__(parent)
         self.setObjectName("RibbonHost")
         self._collapsed = False
+        self._mode = "word"
         self._is_dark = False
         self._theme_accent = THEME_PALETTES["Royal Purple"]["accent"]
         self._theme_fg = THEME_PALETTES["Royal Purple"]["visual_fg"]
         self._current_font_color = "#dc2626"
         self._current_highlight_color = "#fef08a"
+        self._current_sheet_text_color = "#0f172a"
+        self._current_sheet_fill_color = "#fef08a"
         self._expanded_tab_height = 138
         self._icon_bindings: List[Tuple[QToolButton, str, int]] = []
 
@@ -237,6 +241,9 @@ class WordRibbon(QWidget):
         self._quick_bar = self._build_quick_access_bar()
         root.addWidget(self._quick_bar)
 
+        self._tab_stack = QStackedWidget(self)
+        self._tab_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
         self.tabs = QTabWidget(self)
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
@@ -244,26 +251,35 @@ class WordRibbon(QWidget):
         self.tabs.tabBarClicked.connect(self._on_tab_bar_clicked)
 
         # Right-side collapse toggle button in tab corner
-        self._collapse_btn = QToolButton(self.tabs)
-        self._collapse_btn.setText("Collapse Ribbon")
-        self._collapse_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self._collapse_btn.setIconSize(QSize(14, 14))
-        self._collapse_btn.setFixedSize(26, 22)
-        self._collapse_btn.setProperty("ribbonSize", "icon")
-        self._collapse_btn.setToolTip("Collapse / Expand Ribbon")
-        self._collapse_btn.setCheckable(True)
-        self._collapse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._collapse_btn.clicked.connect(self.toggle_collapsed)
+        self._collapse_btn = self._make_collapse_corner_btn(self.tabs)
         self.tabs.setCornerWidget(self._collapse_btn, Qt.Corner.TopRightCorner)
 
         self._build_home_tab()
         self._build_insert_tab()
         self._build_layout_view_tab()
         self._build_review_ai_tab()
+        self._tab_stack.addWidget(self.tabs)
+
+        self.sheet_tabs = QTabWidget(self)
+        self.sheet_tabs.setDocumentMode(True)
+        self.sheet_tabs.setUsesScrollButtons(True)
+        self.sheet_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.sheet_tabs.tabBarClicked.connect(self._on_tab_bar_clicked)
+
+        self._sheet_collapse_btn = self._make_collapse_corner_btn(self.sheet_tabs)
+        self.sheet_tabs.setCornerWidget(self._sheet_collapse_btn, Qt.Corner.TopRightCorner)
+
+        self._build_sheet_home_tab()
+        self._build_sheet_data_formulas_tab()
+        self._build_sheet_ai_review_tab()
+        self._tab_stack.addWidget(self.sheet_tabs)
+        self._tab_stack.setCurrentIndex(0)
 
         self._refresh_icons()
         self.tabs.setFixedHeight(self._expanded_tab_height)
-        root.addWidget(self.tabs)
+        self.sheet_tabs.setFixedHeight(self._expanded_tab_height)
+        self._tab_stack.setFixedHeight(self._expanded_tab_height)
+        root.addWidget(self._tab_stack)
 
     # ------------------------------------------------------------------ Helpers
 
@@ -291,15 +307,16 @@ class WordRibbon(QWidget):
                 )
             )
         collapse_name = "collapse_down" if self._collapsed else "collapse_up"
-        self._collapse_btn.setIcon(
-            get_ribbon_icon(
-                collapse_name,
-                size=14,
-                fg=self._theme_fg,
-                accent=self._theme_accent,
-                is_dark=self._is_dark,
-            )
+        collapse_icon = get_ribbon_icon(
+            collapse_name,
+            size=14,
+            fg=self._theme_fg,
+            accent=self._theme_accent,
+            is_dark=self._is_dark,
         )
+        self._collapse_btn.setIcon(collapse_icon)
+        if hasattr(self, "_sheet_collapse_btn"):
+            self._sheet_collapse_btn.setIcon(collapse_icon)
         if hasattr(self, "_color_btn"):
             self._color_btn.setIcon(
                 make_color_bar_icon(self._current_font_color, fg=self._theme_fg, size=14, mode="swatch")
@@ -308,6 +325,27 @@ class WordRibbon(QWidget):
             self._highlight_btn.setIcon(
                 make_color_bar_icon(self._current_highlight_color, fg=self._theme_fg, size=14, mode="highlight")
             )
+        if hasattr(self, "_sheet_text_color_btn"):
+            self._sheet_text_color_btn.setIcon(
+                make_color_bar_icon(self._current_sheet_text_color, fg=self._theme_fg, size=14, mode="swatch")
+            )
+        if hasattr(self, "_sheet_fill_color_btn"):
+            self._sheet_fill_color_btn.setIcon(
+                make_color_bar_icon(self._current_sheet_fill_color, fg=self._theme_fg, size=14, mode="highlight")
+            )
+
+    def _make_collapse_corner_btn(self, parent_tabs: QTabWidget) -> QToolButton:
+        btn = QToolButton(parent_tabs)
+        btn.setText("Collapse Ribbon")
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        btn.setIconSize(QSize(14, 14))
+        btn.setFixedSize(26, 22)
+        btn.setProperty("ribbonSize", "icon")
+        btn.setToolTip("Collapse / Expand Ribbon")
+        btn.setCheckable(True)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.clicked.connect(self.toggle_collapsed)
+        return btn
 
     def _apply_tooltip(self, btn: QToolButton, tooltip: str, shortcut: str = "") -> None:
         if tooltip:
@@ -417,8 +455,8 @@ class WordRibbon(QWidget):
         self._register_icon(btn, icon_name, size=16)
         return btn
 
-    def _wrap_tab_page(self) -> tuple[QWidget, QHBoxLayout]:
-        page = QWidget(self.tabs)
+    def _wrap_tab_page(self, tab_parent: Optional[QWidget] = None) -> tuple[QWidget, QHBoxLayout]:
+        page = QWidget(tab_parent if tab_parent is not None else self.tabs)
         layout = QHBoxLayout(page)
         layout.setContentsMargins(6, 3, 6, 3)
         layout.setSpacing(4)
@@ -482,6 +520,7 @@ class WordRibbon(QWidget):
         btn_save = self._make_icon_btn("Save", "save", "Save Document", shortcut="Ctrl+S")
         btn_save.clicked.connect(lambda: self.actionTriggered.emit("save", None))
         lay.addWidget(btn_save)
+        self._qa_save_btn = btn_save
 
         btn_export = self._make_compact_btn(
             "Export ▾",
@@ -491,13 +530,11 @@ class WordRibbon(QWidget):
         )
         export_menu = QMenu(btn_export)
         export_menu.setToolTipsVisible(True)
-        export_menu.addAction("Save As Word (.docx)...", lambda: self.actionTriggered.emit("save_as_docx", None))
-        export_menu.addAction("Save As Markdown (.md)...", lambda: self.actionTriggered.emit("save_as_md", None))
-        export_menu.addSeparator()
-        export_menu.addAction("Export PDF...", lambda: self.actionTriggered.emit("export_pdf", None))
-        export_menu.addAction("Export HTML...", lambda: self.actionTriggered.emit("export_html", None))
         btn_export.setMenu(export_menu)
         lay.addWidget(btn_export)
+        self._qa_export_btn = btn_export
+        self._export_menu = export_menu
+        self._rebuild_export_menu()
 
         sep = QFrame(bar)
         sep.setObjectName("RibbonGroupDivider")
@@ -1444,7 +1481,513 @@ class WordRibbon(QWidget):
         lay.addStretch(1)
         self.tabs.addTab(page, "Review && AI")
 
+    # ------------------------------------------------------------------ Spreadsheet Tabs
+
+    def _build_sheet_home_tab(self) -> None:
+        page, lay = self._wrap_tab_page(self.sheet_tabs)
+
+        # Group 1: Clipboard
+        grp_clip = _RibbonGroup("Clipboard", page, horizontal=True)
+        btn_paste = self._make_large_btn(
+            "Paste",
+            "paste",
+            "Paste clipboard contents into selected cells",
+            shortcut="Ctrl+V",
+        )
+        btn_paste.clicked.connect(lambda: self.actionTriggered.emit("sheet_paste", None))
+        grp_clip.body_layout.addWidget(btn_paste)
+
+        clip_top = QHBoxLayout()
+        clip_top.setSpacing(3)
+        self._sheet_undo_btn = self._make_icon_btn("Undo", "undo", "Undo", shortcut="Ctrl+Z")
+        self._sheet_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("undo", None))
+        clip_top.addWidget(self._sheet_undo_btn)
+
+        self._sheet_redo_btn = self._make_icon_btn("Redo", "redo", "Redo", shortcut="Ctrl+Y")
+        self._sheet_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("redo", None))
+        clip_top.addWidget(self._sheet_redo_btn)
+
+        clip_bot = QHBoxLayout()
+        clip_bot.setSpacing(3)
+        btn_cut = self._make_icon_btn("Cut", "cut", "Cut selected cells", shortcut="Ctrl+X")
+        btn_cut.clicked.connect(lambda: self.actionTriggered.emit("sheet_cut", None))
+        clip_bot.addWidget(btn_cut)
+
+        btn_copy = self._make_icon_btn("Copy", "copy", "Copy selected cells", shortcut="Ctrl+C")
+        btn_copy.clicked.connect(lambda: self.actionTriggered.emit("sheet_copy", None))
+        clip_bot.addWidget(btn_copy)
+
+        btn_clear_cells = self._make_icon_btn(
+            "Clear Cells",
+            "clear_cells",
+            "Clear selected cell contents",
+            shortcut="Delete",
+        )
+        btn_clear_cells.clicked.connect(lambda: self.actionTriggered.emit("sheet_clear_cells", None))
+        clip_bot.addWidget(btn_clear_cells)
+
+        grp_clip.body_layout.addLayout(self._make_two_row_stack(clip_top, clip_bot))
+        lay.addWidget(grp_clip)
+
+        # Group 2: Font & Fill
+        grp_ff = _RibbonGroup("Font & Fill", page)
+        ff_top = QHBoxLayout()
+        ff_top.setSpacing(3)
+
+        self._sheet_bold_btn = self._make_btn("B", "Bold", checkable=True, bold=True, shortcut="Ctrl+B")
+        self._sheet_bold_btn.setFixedSize(24, 26)
+        self._sheet_bold_btn.setProperty("ribbonSize", "icon")
+        self._sheet_bold_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("sheet_toggle_bold", bool(checked))
+        )
+        ff_top.addWidget(self._sheet_bold_btn)
+
+        self._sheet_italic_btn = self._make_btn("I", "Italic", checkable=True, italic=True, shortcut="Ctrl+I")
+        self._sheet_italic_btn.setFixedSize(24, 26)
+        self._sheet_italic_btn.setProperty("ribbonSize", "icon")
+        self._sheet_italic_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("sheet_toggle_italic", bool(checked))
+        )
+        ff_top.addWidget(self._sheet_italic_btn)
+
+        self._sheet_underline_btn = self._make_btn(
+            "U", "Underline", checkable=True, underline=True, shortcut="Ctrl+U"
+        )
+        self._sheet_underline_btn.setFixedSize(24, 26)
+        self._sheet_underline_btn.setProperty("ribbonSize", "icon")
+        self._sheet_underline_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("sheet_toggle_underline", bool(checked))
+        )
+        ff_top.addWidget(self._sheet_underline_btn)
+
+        self._sheet_text_color_btn = self._make_btn(
+            "A",
+            "Cell Text Color — click to apply active color, or click arrow for options",
+        )
+        self._sheet_text_color_btn.setFixedHeight(26)
+        self._sheet_text_color_btn.setIcon(
+            make_color_bar_icon(self._current_sheet_text_color, fg=self._theme_fg, size=14, mode="swatch")
+        )
+        self._sheet_text_color_btn.setIconSize(QSize(14, 14))
+        self._sheet_text_color_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._sheet_text_color_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self._sheet_text_color_btn.clicked.connect(
+            lambda: self.actionTriggered.emit("sheet_text_color", self._current_sheet_text_color)
+        )
+        st_menu = QMenu(self._sheet_text_color_btn)
+        st_menu.setToolTipsVisible(True)
+        st_menu.addAction("Choose Text Color...", self._pick_sheet_text_color)
+        st_menu.addAction("Automatic (Reset Color)", lambda: self.actionTriggered.emit("sheet_text_color", None))
+        self._sheet_text_color_btn.setMenu(st_menu)
+        ff_top.addWidget(self._sheet_text_color_btn)
+
+        ff_bot = QHBoxLayout()
+        ff_bot.setSpacing(3)
+
+        self._sheet_fill_color_btn = self._make_btn(
+            "Fill",
+            "Cell Fill Color — click to apply active fill, or click arrow for colors",
+        )
+        self._sheet_fill_color_btn.setFixedHeight(26)
+        self._sheet_fill_color_btn.setIcon(
+            make_color_bar_icon(self._current_sheet_fill_color, fg=self._theme_fg, size=14, mode="highlight")
+        )
+        self._sheet_fill_color_btn.setIconSize(QSize(14, 14))
+        self._sheet_fill_color_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._sheet_fill_color_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self._sheet_fill_color_btn.clicked.connect(
+            lambda: self.actionTriggered.emit("sheet_fill_color", self._current_sheet_fill_color)
+        )
+        sf_menu = QMenu(self._sheet_fill_color_btn)
+        sf_menu.setToolTipsVisible(True)
+        for name, hex_c in _HIGHLIGHT_SWATCHES:
+            act = QAction(make_color_bar_icon(hex_c, size=14, mode="swatch"), name, sf_menu)
+            act.triggered.connect(lambda _chk=False, col=hex_c: self._apply_sheet_fill(col))
+            sf_menu.addAction(act)
+        sf_menu.addSeparator()
+        sf_menu.addAction("Custom Fill Color...", self._pick_sheet_fill_color)
+        sf_menu.addAction("No Fill", lambda: self.actionTriggered.emit("sheet_fill_color", None))
+        self._sheet_fill_color_btn.setMenu(sf_menu)
+        ff_bot.addWidget(self._sheet_fill_color_btn)
+
+        self._sheet_clear_fmt_btn = self._make_compact_btn(
+            "Clear",
+            "clear_format",
+            "Clear formatting on selected cells",
+        )
+        self._sheet_clear_fmt_btn.clicked.connect(lambda: self.actionTriggered.emit("sheet_clear_format", None))
+        ff_bot.addWidget(self._sheet_clear_fmt_btn)
+
+        grp_ff.body_layout.addLayout(self._make_two_row_stack(ff_top, ff_bot))
+        lay.addWidget(grp_ff)
+
+        # Group 3: Alignment
+        grp_align = _RibbonGroup("Alignment", page, horizontal=True)
+        self._sheet_align_group = QButtonGroup(self)
+        self._sheet_align_group.setExclusive(True)
+
+        self._sheet_align_left_btn = self._make_icon_btn(
+            "Align Left", "align_left", "Align cell text left", checkable=True, size=(28, 26)
+        )
+        self._sheet_align_left_btn.clicked.connect(lambda: self.actionTriggered.emit("sheet_align_left", None))
+        self._sheet_align_group.addButton(self._sheet_align_left_btn)
+        grp_align.body_layout.addWidget(self._sheet_align_left_btn)
+
+        self._sheet_align_center_btn = self._make_icon_btn(
+            "Align Center", "align_center", "Center cell text", checkable=True, size=(28, 26)
+        )
+        self._sheet_align_center_btn.clicked.connect(lambda: self.actionTriggered.emit("sheet_align_center", None))
+        self._sheet_align_group.addButton(self._sheet_align_center_btn)
+        grp_align.body_layout.addWidget(self._sheet_align_center_btn)
+
+        self._sheet_align_right_btn = self._make_icon_btn(
+            "Align Right", "align_right", "Align cell text right", checkable=True, size=(28, 26)
+        )
+        self._sheet_align_right_btn.clicked.connect(lambda: self.actionTriggered.emit("sheet_align_right", None))
+        self._sheet_align_group.addButton(self._sheet_align_right_btn)
+        grp_align.body_layout.addWidget(self._sheet_align_right_btn)
+
+        self._sheet_align_left_btn.setChecked(True)
+        lay.addWidget(grp_align)
+
+        # Group 4: Number
+        grp_num = _RibbonGroup("Number", page)
+        num_top = QHBoxLayout()
+        num_top.setSpacing(3)
+
+        btn_cur = self._make_icon_btn(
+            "Currency", "currency", "Format selected cells as Currency ($0.00)", size=(28, 26)
+        )
+        btn_cur.clicked.connect(lambda: self.actionTriggered.emit("sheet_fmt_currency", None))
+        num_top.addWidget(btn_cur)
+
+        btn_pct = self._make_icon_btn(
+            "Percent", "percent", "Format selected cells as Percentage (0.0%)", size=(28, 26)
+        )
+        btn_pct.clicked.connect(lambda: self.actionTriggered.emit("sheet_fmt_percent", None))
+        num_top.addWidget(btn_pct)
+
+        btn_dec = self._make_icon_btn(
+            "Decimals", "decimals", "Format selected cells with 2 decimal places (0.00)", size=(28, 26)
+        )
+        btn_dec.clicked.connect(lambda: self.actionTriggered.emit("sheet_fmt_fixed2", None))
+        num_top.addWidget(btn_dec)
+
+        num_bot = QHBoxLayout()
+        num_bot.setSpacing(3)
+
+        btn_gen = self._make_compact_btn("General", tooltip="Reset number format to General")
+        btn_gen.clicked.connect(lambda: self.actionTriggered.emit("sheet_fmt_general", None))
+        num_bot.addWidget(btn_gen)
+
+        btn_dec_inc = self._make_icon_btn(
+            "Increase Decimals", "dec_inc", "Increase decimal places", size=(28, 26)
+        )
+        btn_dec_inc.clicked.connect(lambda: self.actionTriggered.emit("sheet_dec_inc", None))
+        num_bot.addWidget(btn_dec_inc)
+
+        btn_dec_dec = self._make_icon_btn(
+            "Decrease Decimals", "dec_dec", "Decrease decimal places", size=(28, 26)
+        )
+        btn_dec_dec.clicked.connect(lambda: self.actionTriggered.emit("sheet_dec_dec", None))
+        num_bot.addWidget(btn_dec_dec)
+
+        grp_num.body_layout.addLayout(self._make_two_row_stack(num_top, num_bot))
+        lay.addWidget(grp_num)
+
+        # Group 5: Cells
+        grp_cells = _RibbonGroup("Cells", page, show_divider=False)
+        cells_top = QHBoxLayout()
+        cells_top.setSpacing(3)
+        btn_row_add = self._make_compact_btn("+ Row", "row_add", "Insert a new row above selection")
+        btn_row_add.clicked.connect(lambda: self.actionTriggered.emit("sheet_insert_row", None))
+        cells_top.addWidget(btn_row_add)
+
+        btn_row_del = self._make_compact_btn("- Row", "row_del", "Delete selected row(s)")
+        btn_row_del.clicked.connect(lambda: self.actionTriggered.emit("sheet_delete_row", None))
+        cells_top.addWidget(btn_row_del)
+
+        cells_bot = QHBoxLayout()
+        cells_bot.setSpacing(3)
+        btn_col_add = self._make_compact_btn("+ Col", "col_add", "Insert a new column left of selection")
+        btn_col_add.clicked.connect(lambda: self.actionTriggered.emit("sheet_insert_col", None))
+        cells_bot.addWidget(btn_col_add)
+
+        btn_col_del = self._make_compact_btn("- Col", "col_del", "Delete selected column(s)")
+        btn_col_del.clicked.connect(lambda: self.actionTriggered.emit("sheet_delete_col", None))
+        cells_bot.addWidget(btn_col_del)
+
+        grp_cells.body_layout.addLayout(self._make_two_row_stack(cells_top, cells_bot))
+        lay.addWidget(grp_cells)
+
+        lay.addStretch(1)
+        self.sheet_tabs.addTab(page, "Home")
+
+    def _build_sheet_data_formulas_tab(self) -> None:
+        page, lay = self._wrap_tab_page(self.sheet_tabs)
+
+        # Group 1: Formulas
+        grp_form = _RibbonGroup("Formulas", page, horizontal=True)
+        btn_sum = self._make_large_btn(
+            "AutoSum",
+            "formula_sum",
+            "Insert SUM formula for selected range",
+        )
+        btn_sum.clicked.connect(lambda: self.actionTriggered.emit("sheet_formula_sum", None))
+        grp_form.body_layout.addWidget(btn_sum)
+
+        form_top = QHBoxLayout()
+        form_top.setSpacing(3)
+        btn_avg = self._make_compact_btn("Average", "formula_fx", "Insert AVERAGE formula")
+        btn_avg.clicked.connect(lambda: self.actionTriggered.emit("sheet_formula_avg", None))
+        form_top.addWidget(btn_avg)
+
+        btn_cnt = self._make_compact_btn("Count", "formula_fx", "Insert COUNT formula")
+        btn_cnt.clicked.connect(lambda: self.actionTriggered.emit("sheet_formula_count", None))
+        form_top.addWidget(btn_cnt)
+
+        btn_minmax = self._make_compact_btn(
+            "Min/Max ▾",
+            "formula_fx",
+            "Insert MIN or MAX formula",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
+        )
+        minmax_menu = QMenu(btn_minmax)
+        minmax_menu.setToolTipsVisible(True)
+        minmax_menu.addAction("Minimum (MIN)", lambda: self.actionTriggered.emit("sheet_formula_min", None))
+        minmax_menu.addAction("Maximum (MAX)", lambda: self.actionTriggered.emit("sheet_formula_max", None))
+        btn_minmax.setMenu(minmax_menu)
+        form_top.addWidget(btn_minmax)
+
+        btn_more_fx = self._make_compact_btn(
+            "More Functions ▾",
+            "formula_fx",
+            "Insert a common spreadsheet function template",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
+        )
+        fx_menu = QMenu(btn_more_fx)
+        fx_menu.setToolTipsVisible(True)
+        for fn_name in ("IF", "IFERROR", "VLOOKUP", "XLOOKUP", "SUMIF", "COUNTIF", "ROUND"):
+            fx_menu.addAction(
+                fn_name,
+                lambda _chk=False, fn=fn_name: self.actionTriggered.emit("sheet_insert_function_template", fn),
+            )
+        btn_more_fx.setMenu(fx_menu)
+
+        grp_form.body_layout.addLayout(self._make_two_row_stack(form_top, btn_more_fx))
+        lay.addWidget(grp_form)
+
+        # Group 2: Sort & Find
+        grp_sf = _RibbonGroup("Sort & Find", page, horizontal=True)
+        btn_az = self._make_large_btn("Sort A-Z", "sort_az", "Sort active column ascending (A to Z)")
+        btn_az.clicked.connect(lambda: self.actionTriggered.emit("sheet_sort_az", None))
+        grp_sf.body_layout.addWidget(btn_az)
+
+        btn_za = self._make_large_btn("Sort Z-A", "sort_za", "Sort active column descending (Z to A)")
+        btn_za.clicked.connect(lambda: self.actionTriggered.emit("sheet_sort_za", None))
+        grp_sf.body_layout.addWidget(btn_za)
+
+        btn_find = self._make_compact_btn("Find", "find", "Find and replace in spreadsheet", shortcut="Ctrl+F")
+        btn_find.clicked.connect(lambda: self.actionTriggered.emit("find_replace", None))
+
+        btn_autofit = self._make_compact_btn(
+            "Auto-Fit Cols", "autofit", "Auto-fit column widths to cell contents"
+        )
+        btn_autofit.clicked.connect(lambda: self.actionTriggered.emit("sheet_autofit_cols", None))
+
+        grp_sf.body_layout.addLayout(self._make_two_row_stack(btn_find, btn_autofit))
+        lay.addWidget(grp_sf)
+
+        # Group 3: View & Freeze
+        grp_vf = _RibbonGroup("View & Freeze", page, horizontal=True)
+        self._sheet_freeze_btn = self._make_large_btn(
+            "Freeze\nTop Row",
+            "freeze_row",
+            "Freeze or unfreeze the top header row",
+            checkable=True,
+        )
+        self._sheet_freeze_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("sheet_freeze_top_row", bool(checked))
+        )
+        grp_vf.body_layout.addWidget(self._sheet_freeze_btn)
+
+        btn_reset_sizes = self._make_compact_btn(
+            "Reset Sizes",
+            "autofit",
+            "Reset row heights and column widths to default",
+        )
+        btn_reset_sizes.clicked.connect(lambda: self.actionTriggered.emit("sheet_reset_sizes", None))
+        grp_vf.body_layout.addWidget(btn_reset_sizes)
+        lay.addWidget(grp_vf)
+
+        # Group 4: Export
+        grp_exp = _RibbonGroup("Export", page, show_divider=False, horizontal=True)
+        btn_md_tbl = self._make_large_btn(
+            "Copy\nMarkdown",
+            "md_table",
+            "Copy selected cells or sheet as a Markdown table",
+        )
+        btn_md_tbl.clicked.connect(lambda: self.actionTriggered.emit("sheet_copy_markdown", None))
+        grp_exp.body_layout.addWidget(btn_md_tbl)
+
+        btn_xlsx = self._make_compact_btn("Save .xlsx", "export_doc", "Save spreadsheet as Excel (.xlsx)")
+        btn_xlsx.clicked.connect(lambda: self.actionTriggered.emit("save_as_xlsx", None))
+
+        btn_csv = self._make_compact_btn("Save .csv", "export_doc", "Save spreadsheet as CSV (.csv)")
+        btn_csv.clicked.connect(lambda: self.actionTriggered.emit("save_as_csv", None))
+
+        grp_exp.body_layout.addLayout(self._make_two_row_stack(btn_xlsx, btn_csv))
+        lay.addWidget(grp_exp)
+
+        lay.addStretch(1)
+        self.sheet_tabs.addTab(page, "Data && Formulas")
+
+    def _build_sheet_ai_review_tab(self) -> None:
+        page, lay = self._wrap_tab_page(self.sheet_tabs)
+
+        # Group 1: Cell Targeting
+        grp_cell = _RibbonGroup("Cell Targeting", page, horizontal=True)
+        self._sheet_ai_refer_btn = self._make_large_btn(
+            "Refer\nin Chat",
+            "ai_cell_ref",
+            "Refer to selected cells in AI Chat",
+        )
+        self._sheet_ai_refer_btn.clicked.connect(
+            lambda: self.actionTriggered.emit("sheet_ai_refer_selection", None)
+        )
+        grp_cell.body_layout.addWidget(self._sheet_ai_refer_btn)
+
+        self._sheet_ai_populate_btn = self._make_compact_btn(
+            "Populate Selection...",
+            "ai_populate",
+            "Ask AI to populate or transform selected cells",
+        )
+        self._sheet_ai_populate_btn.clicked.connect(
+            lambda: self.actionTriggered.emit("sheet_ai_populate_selection", None)
+        )
+
+        self._sheet_ai_formula_btn = self._make_compact_btn(
+            "Formula Helper...",
+            "formula_fx",
+            "Ask AI to write or explain a formula for selected cells",
+        )
+        self._sheet_ai_formula_btn.clicked.connect(
+            lambda: self.actionTriggered.emit("sheet_ai_formula_selection", None)
+        )
+
+        grp_cell.body_layout.addLayout(
+            self._make_two_row_stack(self._sheet_ai_populate_btn, self._sheet_ai_formula_btn)
+        )
+        lay.addWidget(grp_cell)
+
+        # Group 2: AI Assistant
+        grp_ai = _RibbonGroup("AI Assistant", page, horizontal=True)
+        self._sheet_ai_dock_btn = self._make_large_btn(
+            "AI Chat",
+            "ai_chat",
+            "Show / Hide AI Assistant Sidebar",
+            checkable=True,
+        )
+        self._sheet_ai_dock_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("toggle_ai_dock", bool(checked))
+        )
+        grp_ai.body_layout.addWidget(self._sheet_ai_dock_btn)
+
+        btn_ai_cfg = self._make_compact_btn(
+            "AI Settings...",
+            "settings",
+            "Configure AI provider, model, and prompt settings",
+        )
+        btn_ai_cfg.clicked.connect(lambda: self.actionTriggered.emit("ai_settings", None))
+        grp_ai.body_layout.addWidget(btn_ai_cfg)
+        lay.addWidget(grp_ai)
+
+        # Group 3: Voice Dictation
+        grp_tts = _RibbonGroup("Voice Dictation", page, show_divider=False, horizontal=True)
+        self._sheet_tts_read_sel_btn = self._make_large_btn(
+            "Read\nSelection",
+            "read_aloud",
+            "Read selected cells aloud",
+        )
+        self._sheet_tts_read_sel_btn.clicked.connect(
+            lambda: self.actionTriggered.emit("tts_read_selection", None)
+        )
+        grp_tts.body_layout.addWidget(self._sheet_tts_read_sel_btn)
+
+        btn_read_ai = self._make_compact_btn("Read AI", "read_ai", "Read latest AI reply aloud")
+        btn_read_ai.clicked.connect(lambda: self.actionTriggered.emit("tts_read_ai", None))
+
+        tts_bot = QHBoxLayout()
+        tts_bot.setSpacing(3)
+        self._sheet_tts_stop_btn = self._make_compact_btn("Stop", "stop", "Stop active voice dictation")
+        self._sheet_tts_stop_btn.clicked.connect(lambda: self.actionTriggered.emit("tts_stop", None))
+        tts_bot.addWidget(self._sheet_tts_stop_btn)
+
+        btn_props = self._make_compact_btn(
+            "Properties...",
+            "settings",
+            "Configure TTS voice, cloning (.npz), speed, and device",
+        )
+        btn_props.clicked.connect(lambda: self.actionTriggered.emit("tts_properties", None))
+        tts_bot.addWidget(btn_props)
+
+        grp_tts.body_layout.addLayout(self._make_two_row_stack(btn_read_ai, tts_bot))
+        lay.addWidget(grp_tts)
+
+        lay.addStretch(1)
+        self.sheet_tabs.addTab(page, "AI && Review")
+
     # ------------------------------------------------------------------ Internal Slots
+
+    def _rebuild_export_menu(self) -> None:
+        self._export_menu.clear()
+        if self._mode == "spreadsheet":
+            self._export_menu.addAction(
+                "Save As Excel (.xlsx)...", lambda: self.actionTriggered.emit("save_as_xlsx", None)
+            )
+            self._export_menu.addAction(
+                "Save As CSV (.csv)...", lambda: self.actionTriggered.emit("save_as_csv", None)
+            )
+            self._export_menu.addAction(
+                "Save As TSV (.tsv)...", lambda: self.actionTriggered.emit("save_as_tsv", None)
+            )
+            self._export_menu.addAction(
+                "Save As Markdown Sheet (.mdsheet)...",
+                lambda: self.actionTriggered.emit("save_as_mdsheet", None),
+            )
+            self._export_menu.addSeparator()
+            self._export_menu.addAction(
+                "Copy as Markdown Table", lambda: self.actionTriggered.emit("sheet_copy_markdown", None)
+            )
+            self._qa_export_btn.setToolTip("Save As XLSX/CSV/TSV/MDSHEET or Copy Markdown Table")
+        else:
+            self._export_menu.addAction(
+                "Save As Word (.docx)...", lambda: self.actionTriggered.emit("save_as_docx", None)
+            )
+            self._export_menu.addAction(
+                "Save As Markdown (.md)...", lambda: self.actionTriggered.emit("save_as_md", None)
+            )
+            self._export_menu.addSeparator()
+            self._export_menu.addAction(
+                "Export PDF...", lambda: self.actionTriggered.emit("export_pdf", None)
+            )
+            self._export_menu.addAction(
+                "Export HTML...", lambda: self.actionTriggered.emit("export_html", None)
+            )
+            self._qa_export_btn.setToolTip("Save As DOCX/MD or Export PDF/HTML")
+
+    def set_mode(self, mode: str) -> None:
+        """Switch ribbon between 'word' and 'spreadsheet' contextual tab sets."""
+        norm = "spreadsheet" if str(mode or "").strip().lower() == "spreadsheet" else "word"
+        self._mode = norm
+        self._tab_stack.setCurrentIndex(1 if self._mode == "spreadsheet" else 0)
+        self._rebuild_export_menu()
+        self._apply_tooltip(
+            self._qa_save_btn,
+            "Save Spreadsheet" if self._mode == "spreadsheet" else "Save Document",
+            "Ctrl+S",
+        )
+        self.set_collapsed(self._collapsed)
 
     def _on_tab_bar_clicked(self, _index: int) -> None:
         if self._collapsed:
@@ -1455,25 +1998,30 @@ class WordRibbon(QWidget):
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
-        self._collapse_btn.blockSignals(True)
-        self._collapse_btn.setChecked(self._collapsed)
         collapse_name = "collapse_down" if self._collapsed else "collapse_up"
-        self._collapse_btn.setIcon(
-            get_ribbon_icon(
-                collapse_name,
-                size=14,
-                fg=self._theme_fg,
-                accent=self._theme_accent,
-                is_dark=self._is_dark,
-            )
+        collapse_icon = get_ribbon_icon(
+            collapse_name,
+            size=14,
+            fg=self._theme_fg,
+            accent=self._theme_accent,
+            is_dark=self._is_dark,
         )
-        self._collapse_btn.blockSignals(False)
+        for btn in (self._collapse_btn, self._sheet_collapse_btn):
+            btn.blockSignals(True)
+            btn.setChecked(self._collapsed)
+            btn.setIcon(collapse_icon)
+            btn.blockSignals(False)
 
         if self._collapsed:
-            bar_h = max(28, self.tabs.tabBar().sizeHint().height() + 2)
+            active_tabs = self.sheet_tabs if self._mode == "spreadsheet" else self.tabs
+            bar_h = max(28, active_tabs.tabBar().sizeHint().height() + 2)
             self.tabs.setFixedHeight(bar_h)
+            self.sheet_tabs.setFixedHeight(bar_h)
+            self._tab_stack.setFixedHeight(bar_h)
         else:
             self.tabs.setFixedHeight(self._expanded_tab_height)
+            self.sheet_tabs.setFixedHeight(self._expanded_tab_height)
+            self._tab_stack.setFixedHeight(self._expanded_tab_height)
 
     def _on_font_size_selected(self, text: str) -> None:
         cleaned = (text or "").strip().lower().rstrip("pt").strip()
@@ -1520,6 +2068,28 @@ class WordRibbon(QWidget):
         col = QColorDialog.getColor(QColor(self._current_highlight_color), self, "Select Highlight Color")
         if col.isValid():
             self._apply_highlight(col.name())
+
+    def _pick_sheet_text_color(self) -> None:
+        col = QColorDialog.getColor(QColor(self._current_sheet_text_color), self, "Select Cell Text Color")
+        if col.isValid():
+            hex_c = col.name()
+            self._current_sheet_text_color = hex_c
+            self._sheet_text_color_btn.setIcon(
+                make_color_bar_icon(hex_c, fg=self._theme_fg, size=14, mode="swatch")
+            )
+            self.actionTriggered.emit("sheet_text_color", hex_c)
+
+    def _apply_sheet_fill(self, hex_color: str) -> None:
+        self._current_sheet_fill_color = hex_color
+        self._sheet_fill_color_btn.setIcon(
+            make_color_bar_icon(hex_color, fg=self._theme_fg, size=14, mode="highlight")
+        )
+        self.actionTriggered.emit("sheet_fill_color", hex_color)
+
+    def _pick_sheet_fill_color(self) -> None:
+        col = QColorDialog.getColor(QColor(self._current_sheet_fill_color), self, "Select Cell Fill Color")
+        if col.isValid():
+            self._apply_sheet_fill(col.name())
 
     def _on_zoom_selected(self, text: Optional[str] = None) -> None:
         raw = self._zoom_cb.currentText() if text is None else text
@@ -1785,6 +2355,7 @@ class WordRibbon(QWidget):
             (self._ai_dock_btn, ai),
             (self._qa_ai_btn, ai),
             (self._home_ai_btn, ai),
+            (self._sheet_ai_dock_btn, ai),
             (self._source_split_btn, source_split),
         )
         for btn, val in pairs:
@@ -1796,13 +2367,72 @@ class WordRibbon(QWidget):
             finally:
                 btn.blockSignals(False)
 
+    def syncSpreadsheetState(self, state: Dict[str, Any]) -> None:
+        """Synchronize spreadsheet ribbon controls without emitting signals."""
+        if not isinstance(state, dict):
+            return
+
+        if "canUndo" in state:
+            can_undo = bool(state.get("canUndo"))
+            self._qa_undo_btn.setEnabled(can_undo)
+            self._sheet_undo_btn.setEnabled(can_undo)
+        if "canRedo" in state:
+            can_redo = bool(state.get("canRedo"))
+            self._qa_redo_btn.setEnabled(can_redo)
+            self._sheet_redo_btn.setEnabled(can_redo)
+
+        for btn, key in (
+            (self._sheet_bold_btn, "bold"),
+            (self._sheet_italic_btn, "italic"),
+            (self._sheet_underline_btn, "underline"),
+            (self._sheet_freeze_btn, "freezeTopRow"),
+        ):
+            if key in state:
+                btn.blockSignals(True)
+                try:
+                    btn.setChecked(bool(state.get(key, False)))
+                finally:
+                    btn.blockSignals(False)
+
+        if "align" in state:
+            align = str(state.get("align") or "left").strip().lower()
+            for key, abtn in (
+                ("left", self._sheet_align_left_btn),
+                ("center", self._sheet_align_center_btn),
+                ("right", self._sheet_align_right_btn),
+            ):
+                abtn.blockSignals(True)
+                try:
+                    abtn.setChecked(key == align)
+                finally:
+                    abtn.blockSignals(False)
+
+        if "selectionLabel" in state:
+            sel_label = str(state.get("selectionLabel") or "").strip()
+            if sel_label:
+                self._sheet_ai_refer_btn.setToolTip(f"Refer to {sel_label} in AI Chat")
+                self._sheet_ai_populate_btn.setToolTip(f"Ask AI to populate or transform {sel_label}")
+            else:
+                self._sheet_ai_refer_btn.setToolTip("Refer to selected cells in AI Chat")
+                self._sheet_ai_populate_btn.setToolTip("Ask AI to populate or transform selected cells")
+
     def setDictationState(self, active: bool, stage_text: str = "") -> None:
         """Update ribbon dictation indicators, tooltips, and stop-button emphasis."""
-        stop_buttons = (self._qa_stop_btn, self._home_stop_btn, self._tts_stop_btn)
+        stop_buttons = (
+            self._qa_stop_btn,
+            self._home_stop_btn,
+            self._tts_stop_btn,
+            self._sheet_tts_stop_btn,
+        )
         if active:
             self._qa_read_btn.setText("Dictating...")
             if stage_text:
-                for btn in (self._qa_read_btn, self._home_read_btn, self._tts_read_sel_btn):
+                for btn in (
+                    self._qa_read_btn,
+                    self._home_read_btn,
+                    self._tts_read_sel_btn,
+                    self._sheet_tts_read_sel_btn,
+                ):
                     btn.setToolTip(stage_text)
             danger_col = "#f87171" if self._is_dark else "#dc2626"
             for stop_btn in stop_buttons:
@@ -1814,5 +2444,6 @@ class WordRibbon(QWidget):
             self._qa_read_btn.setToolTip(_QA_READ_TOOLTIP)
             self._home_read_btn.setToolTip("Read selected text aloud")
             self._tts_read_sel_btn.setToolTip("Read selected text aloud")
+            self._sheet_tts_read_sel_btn.setToolTip("Read selected cells aloud")
             for stop_btn in stop_buttons:
                 stop_btn.setStyleSheet("")

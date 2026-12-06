@@ -1489,6 +1489,8 @@ class AIChatDock(QDockWidget):
         self._size_provider: Optional[Callable[[], Tuple[Optional[str], int, bool]]] = None
         self._current_doc_key: Optional[str] = None
         self._is_spreadsheet: bool = False
+        self._sheet_sel_label: str = "A1"
+        self._sheet_sel_coord_ref: str = "A1"
         self._is_dark: bool = False
         self._accent: str = "#5b21b6"
         self._active_branch_id: str = "b_main"
@@ -1675,6 +1677,38 @@ class AIChatDock(QDockWidget):
         self.attachments_bar.setVisible(False)
         root.addWidget(self.attachments_bar)
 
+        # ---- Spreadsheet Selection Reference Bar -----------------------
+        self.sheet_ref_bar = QWidget(container)
+        self.sheet_ref_bar.setObjectName("sheetRefBar")
+        sheet_ref_layout = QHBoxLayout(self.sheet_ref_bar)
+        sheet_ref_layout.setContentsMargins(4, 2, 4, 2)
+        sheet_ref_layout.setSpacing(4)
+
+        self.sheet_sel_info_label = QLabel("Selection: A1", self.sheet_ref_bar)
+        self.sheet_sel_info_label.setMinimumWidth(0)
+        self.sheet_sel_info_label.setToolTip("Active spreadsheet selection")
+        sheet_ref_layout.addWidget(self.sheet_sel_info_label)
+
+        sheet_ref_layout.addStretch(1)
+
+        self.sheet_insert_ref_btn = QPushButton("+ Insert Ref", self.sheet_ref_bar)
+        self.sheet_insert_ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sheet_insert_ref_btn.setToolTip(
+            "Insert the selected cell, range, column, or row reference at the cursor"
+        )
+        self.sheet_insert_ref_btn.clicked.connect(self._on_insert_sheet_ref_clicked)
+        sheet_ref_layout.addWidget(self.sheet_insert_ref_btn)
+
+        self.sheet_populate_ref_btn = QPushButton("Populate...", self.sheet_ref_bar)
+        self.sheet_populate_ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sheet_populate_ref_btn.setToolTip("Draft a prompt asking AI to populate the selected cells")
+        self.sheet_populate_ref_btn.clicked.connect(self._on_populate_sheet_ref_clicked)
+        sheet_ref_layout.addWidget(self.sheet_populate_ref_btn)
+
+        self.sheet_ref_bar.setVisible(False)
+        self._apply_sheet_ref_bar_theme()
+        root.addWidget(self.sheet_ref_bar)
+
         # ---- Attachment & Send Toggle Controls -------------------------
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(6)
@@ -1749,9 +1783,106 @@ class AIChatDock(QDockWidget):
             f"border-radius: 4px; padding: 4px 10px; font-weight: bold; }}"
             f"QPushButton:hover {{ background: {btn_hover}; }}"
         )
+        self._apply_sheet_ref_bar_theme()
         self._refresh_context_meter()
         self._rebuild_attachment_pills()
         self._render_messages()
+
+    def _apply_sheet_ref_bar_theme(self) -> None:
+        """Apply light/dark styling to the spreadsheet selection reference bar."""
+        if self._is_dark:
+            bar_bg = "#1e293b"
+            bar_border = "#334155"
+            lbl_fg = "#e2e8f0"
+            btn_bg = "#334155"
+            btn_fg = "#f1f5f9"
+            btn_border = "#475569"
+            btn_hover = "#475569"
+        else:
+            bar_bg = "#f1f5f9"
+            bar_border = "#cbd5e1"
+            lbl_fg = "#1e293b"
+            btn_bg = "#ffffff"
+            btn_fg = "#0f172a"
+            btn_border = "#cbd5e1"
+            btn_hover = "#e2e8f0"
+
+        self.sheet_ref_bar.setStyleSheet(
+            f"QWidget#sheetRefBar {{ border: 1px solid {bar_border}; border-radius: 4px; background: {bar_bg}; }}"
+        )
+        self.sheet_sel_info_label.setStyleSheet(
+            f"color: {lbl_fg}; font-size: 11px; font-weight: 600; border: none; background: transparent;"
+        )
+        btn_style = (
+            f"QPushButton {{ background: {btn_bg}; color: {btn_fg}; "
+            f"border: 1px solid {btn_border}; border-radius: 4px; "
+            f"padding: 2px 6px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background: {btn_hover}; }}"
+        )
+        self.sheet_insert_ref_btn.setStyleSheet(btn_style)
+        self.sheet_populate_ref_btn.setStyleSheet(btn_style)
+
+    def set_spreadsheet_selection(self, label: str, coord_ref: str = "") -> None:
+        """Update the displayed active spreadsheet selection label and coordinate reference."""
+        self._sheet_sel_label = (label or "A1").strip() or "A1"
+        self._sheet_sel_coord_ref = (coord_ref or self._sheet_sel_label).strip() or self._sheet_sel_label
+        self.sheet_sel_info_label.setText(f"Selection: {self._sheet_sel_label}")
+        self.sheet_sel_info_label.setToolTip(f"Active spreadsheet selection: {self._sheet_sel_label}")
+        self.sheet_insert_ref_btn.setToolTip(f"Insert '{self._sheet_sel_label}' into prompt")
+        self.sheet_populate_ref_btn.setToolTip(f"Ask AI to populate {self._sheet_sel_label}")
+
+    def stage_spreadsheet_prompt(self, text: str, append_at_cursor: bool = False) -> None:
+        """Stage a spreadsheet reference or template prompt into the chat input box."""
+        snippet = text or ""
+        if not snippet.strip():
+            return
+        self.show()
+        self.raise_()
+        if append_at_cursor:
+            cursor = self.input_edit.textCursor()
+            full_text = self.input_edit.toPlainText()
+            start = min(cursor.position(), cursor.anchor())
+            end = max(cursor.position(), cursor.anchor())
+            before = full_text[:start]
+            after = full_text[end:]
+            token = snippet.strip()
+            prefix = " " if before and not before[-1].isspace() else ""
+            suffix = " " if after and not after[0].isspace() else ""
+            cursor.insertText(f"{prefix}{token}")
+            if suffix:
+                end_pos = cursor.position()
+                cursor.insertText(suffix)
+                cursor.setPosition(end_pos)
+            self.input_edit.setTextCursor(cursor)
+            self.input_edit.setFocus()
+        else:
+            existing = self.input_edit.toPlainText()
+            if not existing.strip():
+                self.input_edit.setPlainText(snippet)
+            elif existing.strip() == snippet.strip() or existing.startswith(snippet):
+                pass
+            else:
+                self.input_edit.setPlainText(f"{existing.rstrip()}\n{snippet}")
+            self.input_edit.setFocus()
+            cursor = self.input_edit.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self.input_edit.setTextCursor(cursor)
+        self._schedule_context_refresh(10)
+
+    def _on_insert_sheet_ref_clicked(self) -> None:
+        """Insert the current spreadsheet selection reference at the input cursor."""
+        label = self._sheet_sel_label
+        coord = self._sheet_sel_coord_ref
+        if not coord or label == coord or coord in label:
+            ref_token = label
+        else:
+            ref_token = f"{label} ({coord})"
+        self.stage_spreadsheet_prompt(ref_token, append_at_cursor=True)
+
+    def _on_populate_sheet_ref_clicked(self) -> None:
+        """Stage a prompt template asking AI to populate the current spreadsheet selection."""
+        prompt = f"Please populate {self._sheet_sel_label} "
+        self.stage_spreadsheet_prompt(prompt, append_at_cursor=False)
 
     def stage_quoted_selection(self, selected_text: str) -> None:
         """Format selected text as a markdown blockquote in the chat input box."""
@@ -1837,6 +1968,9 @@ class AIChatDock(QDockWidget):
     def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
         """Switch active document history and refresh sheet/doc context."""
         self._is_spreadsheet = bool(is_spreadsheet)
+        self.include_comments_cb.setVisible(not self._is_spreadsheet)
+        self.include_doc_cb.setText("Include Sheet" if self._is_spreadsheet else "Include Document")
+        self.sheet_ref_bar.setVisible(self._is_spreadsheet)
         if doc_key != self._current_doc_key:
             self._current_doc_key = doc_key
             if doc_key:
