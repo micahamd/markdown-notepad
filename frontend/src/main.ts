@@ -469,7 +469,14 @@ function extractOutline(): Array<{ index: number; level: number; text: string; p
   return headings;
 }
 
-function extractStats(): { words: number; chars: number; charsNoSpaces: number; paragraphs: number; pages: number } {
+function extractStats(): {
+  words: number;
+  chars: number;
+  charsNoSpaces: number;
+  paragraphs: number;
+  pages: number;
+  currentPage: number;
+} {
   const fullText = editor.state.doc.textBetween(0, editor.state.doc.content.size, '\n', ' ');
   const trimmed = fullText.trim();
   const words = trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
@@ -479,12 +486,15 @@ function extractStats(): { words: number; chars: number; charsNoSpaces: number; 
   editor.state.doc.descendants((node) => {
     if (node.type.name === 'paragraph' || node.type.name === 'heading') paragraphs += 1;
   });
+  const pages = Math.max(1, getPageCount());
+  const currentPage = Math.min(pages, Math.max(1, getCurrentPage(editor.state.selection.from)));
   return {
     words,
     chars,
     charsNoSpaces,
     paragraphs,
-    pages: Math.max(1, getPageCount()),
+    pages,
+    currentPage,
   };
 }
 
@@ -686,6 +696,11 @@ function buildSearchIndex(): { fullText: string; chunks: TextChunk[] } {
       fullText += node.text;
       const endOffset = fullText.length;
       chunks.push({ pos, text: node.text, startOffset, endOffset });
+      return true;
+    }
+    if (node.isInline && !node.isText) {
+      fullText += '\uFFFC';
+      return false;
     }
     return true;
   });
@@ -702,14 +717,18 @@ function linearOffsetToDocPos(chunks: TextChunk[], offset: number): number {
   return 1;
 }
 
-function docPosToLinearOffset(chunks: TextChunk[], docPos: number): number {
+function docPosToLinearOffset(chunks: TextChunk[], docPos: number, totalLength?: number): number {
   for (const c of chunks) {
     const chunkEnd = c.pos + c.text.length;
     if (docPos >= c.pos && docPos <= chunkEnd) {
       return c.startOffset + (docPos - c.pos);
     }
+    if (c.pos >= docPos) {
+      return c.startOffset;
+    }
   }
-  return 0;
+  if (typeof totalLength === 'number') return totalLength;
+  return chunks.length > 0 ? chunks[chunks.length - 1].endOffset : 0;
 }
 
 function findMatches(query: string, caseSensitive: boolean): Array<{ from: number; to: number; startOffset: number }> {
@@ -741,9 +760,9 @@ function findNext(query: string, caseSensitive = false, forward = true): { found
   const matches = findMatches(query, caseSensitive);
   if (matches.length === 0) return { found: false, index: -1, total: 0 };
 
-  const { chunks } = buildSearchIndex();
-  const curFromOffset = docPosToLinearOffset(chunks, editor.state.selection.from);
-  const curToOffset = docPosToLinearOffset(chunks, editor.state.selection.to);
+  const { fullText, chunks } = buildSearchIndex();
+  const curFromOffset = docPosToLinearOffset(chunks, editor.state.selection.from, fullText.length);
+  const curToOffset = docPosToLinearOffset(chunks, editor.state.selection.to, fullText.length);
 
   let chosenIdx = 0;
   if (forward) {
@@ -885,8 +904,24 @@ function execCommand(cmd: string, args?: any): boolean {
     }
     case 'unsetLink':
       return c.unsetLink().run();
-    case 'clearFormatting':
-      return c.unsetAllMarks().clearNodes().run();
+    case 'clearFormatting': {
+      let chain = c;
+      for (const markName of [
+        'bold',
+        'italic',
+        'underline',
+        'strike',
+        'code',
+        'superscript',
+        'subscript',
+        'textStyle',
+        'highlight',
+        'link',
+      ]) {
+        chain = chain.unsetMark(markName);
+      }
+      return chain.clearNodes().run();
+    }
     case 'tableAddRowAfter':
       return c.addRowAfter().run();
     case 'tableAddRowBefore':
@@ -1085,10 +1120,12 @@ const editorAPI = {
   setZoom,
   setTheme,
 
-  setPageSetup(setup: Partial<PageSetup>): PageSetup {
+  setPageSetup(setup: Partial<PageSetup>, markDirty = true): PageSetup {
     applyPageSetupToDOM(setup);
-    isDirty = true;
-    notifyContentChanged();
+    if (markDirty !== false) {
+      isDirty = true;
+      notifyContentChanged();
+    }
     return { ...currentPageSetup };
   },
 
@@ -1141,7 +1178,7 @@ const editorAPI = {
     if (from === to) {
       // Expand empty caret to surrounding word if possible
       const $pos = editor.state.selection.$from;
-      const parentText = $pos.parent.textBetween(0, $pos.parent.content.size, '', '');
+      const parentText = $pos.parent.textBetween(0, $pos.parent.content.size, '', '\uFFFC');
       const offset = $pos.parentOffset;
       let start = offset;
       let end = offset;

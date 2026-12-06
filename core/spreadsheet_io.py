@@ -84,16 +84,28 @@ def _format_cell_display(val: Any, style: Optional[Dict[str, Any]] = None) -> st
     if val is None or val == '':
         return ''
     st = style or {}
-    fmt = st.get('format')
+    fmt = st.get('format', 'general')
+    dec_places = st.get('decimal_places')
+
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         if fmt == 'currency':
-            return f'${val:,.2f}'
+            dp = int(dec_places) if isinstance(dec_places, int) and dec_places >= 0 else 2
+            if val < 0:
+                return f'-${abs(val):,.{dp}f}'
+            return f'${val:,.{dp}f}'
         if fmt == 'percent':
-            return f'{val * 100:.1f}%'
+            dp = int(dec_places) if isinstance(dec_places, int) and dec_places >= 0 else 1
+            return f'{val * 100:.{dp}f}%'
         if fmt == 'fixed2':
             return f'{val:,.2f}'
-        if isinstance(val, float) and val.is_integer():
-            return str(int(val))
+        if isinstance(dec_places, int) and dec_places >= 0:
+            return f'{val:,.{dec_places}f}'
+        if isinstance(val, float):
+            if val.is_integer():
+                return str(int(val))
+            formatted = f'{val:.4f}'.rstrip('0').rstrip('.')
+            return '0' if formatted == '-0' else formatted
+        return str(val)
     return str(val)
 
 
@@ -122,10 +134,17 @@ def load_spreadsheet_to_engine(filepath: str) -> Tuple[Any, Dict[str, Any]]:
 
     ext = os.path.splitext(filepath)[1].lower()
 
-    if ext in ('.xlsx', '.xlsm', '.xls'):
+    if ext == '.xls':
+        raise ValueError("Legacy binary .xls format is not supported; save as .xlsx or .csv.")
+
+    if ext in ('.xlsx', '.xlsm'):
         if not OPENPYXL_AVAILABLE:
             raise RuntimeError('openpyxl is required to load Excel spreadsheets.')
         import openpyxl
+        try:
+            from openpyxl.worksheet.formula import ArrayFormula
+        except Exception:
+            ArrayFormula = None
 
         wb = openpyxl.load_workbook(filepath, data_only=False)
         try:
@@ -135,7 +154,22 @@ def load_spreadsheet_to_engine(filepath: str) -> Tuple[Any, Dict[str, Any]]:
             for r_idx, row in enumerate(sheet.iter_rows(values_only=False)):
                 for c_idx, cell in enumerate(row):
                     if cell.value is not None:
-                        engine.set_cell(r_idx, c_idx, str(cell.value))
+                        raw_cell_val = cell.value
+                        if ArrayFormula is not None and isinstance(raw_cell_val, ArrayFormula):
+                            cell_str = getattr(raw_cell_val, 'text', str(raw_cell_val))
+                            if not isinstance(cell_str, str):
+                                cell_str = str(cell_str)
+                        elif hasattr(raw_cell_val, 'text') and not isinstance(raw_cell_val, str):
+                            cell_str = str(getattr(raw_cell_val, 'text', str(raw_cell_val)))
+                        else:
+                            cell_str = str(raw_cell_val)
+                        if getattr(cell, 'data_type', None) == 's' and isinstance(raw_cell_val, str):
+                            s_stripped = raw_cell_val.strip()
+                            if raw_cell_val.startswith(('=', "'")) or re.fullmatch(
+                                r'[+-]?0[0-9]+(?:\.[0-9]+)?', s_stripped
+                            ):
+                                cell_str = "'" + raw_cell_val
+                        engine.set_cell(r_idx, c_idx, cell_str)
                     st: Dict[str, Any] = {}
                     fill = getattr(cell, 'fill', None)
                     if fill is not None and getattr(fill, 'fill_type', None) == 'solid':
@@ -210,7 +244,7 @@ def load_spreadsheet_to_engine(filepath: str) -> Tuple[Any, Dict[str, Any]]:
 
     if ext in ('.csv', '.tsv'):
         delim = '\t' if ext == '.tsv' else ','
-        with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+        with open(filepath, 'r', encoding='utf-8-sig', errors='replace') as f:
             reader = csv.reader(f, delimiter=delim)
             for r_idx, row in enumerate(reader):
                 for c_idx, val in enumerate(row):
@@ -224,7 +258,10 @@ def load_spreadsheet_to_engine(filepath: str) -> Tuple[Any, Dict[str, Any]]:
             content = f.read()
         stripped = content.strip()
         if stripped.startswith('{'):
-            data = json.loads(content)
+            try:
+                data = json.loads(content)
+            except json.JSONDecodeError:
+                data = None
             if isinstance(data, dict) and data.get('type') == 'spreadsheet':
                 for k, val in data.get('cells', {}).items():
                     r_s, c_s = str(k).split(',')
@@ -405,14 +442,14 @@ def engine_to_markdown_table(
     if not engine.computed_values and engine.raw_cells:
         engine.recalculate_all()
 
-    _, _, max_r, max_c = engine.get_bounding_box()
-    end_r = min(max_r, max(0, max_rows - 1))
-    end_c = min(max_c, max(0, max_cols - 1))
+    min_r, min_c, max_r, max_c = engine.get_bounding_box()
+    end_r = min(max_r, min_r + max(0, max_rows - 1))
+    end_c = min(max_c, min_c + max(0, max_cols - 1))
 
     rows_text: List[List[str]] = []
-    for r in range(end_r + 1):
+    for r in range(min_r, end_r + 1):
         row_cells: List[str] = []
-        for c in range(end_c + 1):
+        for c in range(min_c, end_c + 1):
             val = engine.get_value(r, c)
             st = engine.cell_styles.get((r, c))
             cell_str = _format_cell_display(val, st).replace('\n', ' ').replace('|', r'\|').strip()
@@ -422,7 +459,7 @@ def engine_to_markdown_table(
     if not rows_text:
         return ''
 
-    num_cols = end_c + 1
+    num_cols = end_c - min_c + 1
     col_widths = [
         max(3, max(len(row[c]) for row in rows_text))
         for c in range(num_cols)

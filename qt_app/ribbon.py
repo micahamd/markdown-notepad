@@ -1024,12 +1024,16 @@ class WordRibbon(QWidget):
         z_row.addWidget(btn_zout)
 
         self._zoom_cb = QComboBox(page)
+        self._zoom_cb.setEditable(True)
+        self._zoom_cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._zoom_cb.addItems(_ZOOM_LEVELS)
         self._zoom_cb.setCurrentText("100%")
         self._zoom_cb.setFixedHeight(26)
         self._zoom_cb.setFixedWidth(84)
         self._zoom_cb.setToolTip("Document Zoom Level — pick a preset or type 50%–200%")
         self._zoom_cb.textActivated.connect(self._on_zoom_selected)
+        if self._zoom_cb.lineEdit() is not None:
+            self._zoom_cb.lineEdit().returnPressed.connect(self._on_zoom_selected)
         z_row.addWidget(self._zoom_cb)
 
         btn_zin = self._make_btn("+", "Zoom In (+10%)", min_width=24)
@@ -1183,12 +1187,14 @@ class WordRibbon(QWidget):
         if col.isValid():
             self._apply_highlight(col.name())
 
-    def _on_zoom_selected(self, text: str) -> None:
-        cleaned = (text or "").strip().rstrip("%").strip()
+    def _on_zoom_selected(self, text: Optional[str] = None) -> None:
+        raw = self._zoom_cb.currentText() if text is None else text
+        cleaned = (raw or "").strip().rstrip("%").strip()
         try:
             pct = max(25, min(300, int(float(cleaned))))
         except ValueError:
             return
+        self.syncZoom(pct)
         self.actionTriggered.emit("zoom_changed", pct)
 
     def _step_zoom(self, delta: int) -> None:
@@ -1247,34 +1253,32 @@ class WordRibbon(QWidget):
             self._style_cb.blockSignals(False)
 
         raw_family = str(state.get("fontFamily") or "").strip().strip("'\"")
-        if raw_family:
-            primary = raw_family.split(",")[0].strip().strip("'\"")
-            self._font_family_cb.blockSignals(True)
-            try:
-                self._font_family_cb.setCurrentText(primary)
-            finally:
-                self._font_family_cb.blockSignals(False)
+        primary_family = raw_family.split(",")[0].strip().strip("'\"") if raw_family else "Calibri"
+        self._font_family_cb.blockSignals(True)
+        try:
+            self._font_family_cb.setCurrentText(primary_family or "Calibri")
+        finally:
+            self._font_family_cb.blockSignals(False)
 
         raw_size = str(state.get("fontSize") or "").strip().lower()
-        if raw_size:
-            num_str = raw_size.replace("pt", "").replace("px", "").strip()
-            if num_str:
-                self._font_size_cb.blockSignals(True)
-                try:
-                    self._font_size_cb.setCurrentText(num_str)
-                finally:
-                    self._font_size_cb.blockSignals(False)
+        num_str = raw_size.replace("pt", "").replace("px", "").strip() if raw_size else ""
+        self._font_size_cb.blockSignals(True)
+        try:
+            self._font_size_cb.setCurrentText(num_str or "11")
+        finally:
+            self._font_size_cb.blockSignals(False)
 
         raw_lh = state.get("lineHeight")
-        if raw_lh is not None and str(raw_lh).strip():
-            lh_str = str(raw_lh).strip()
-            self._line_spacing_cb.blockSignals(True)
-            try:
-                idx = self._line_spacing_cb.findText(lh_str)
-                if idx >= 0:
-                    self._line_spacing_cb.setCurrentIndex(idx)
-            finally:
-                self._line_spacing_cb.blockSignals(False)
+        lh_str = str(raw_lh).strip() if raw_lh is not None else ""
+        if not lh_str:
+            lh_str = "1.15"
+        self._line_spacing_cb.blockSignals(True)
+        try:
+            idx = self._line_spacing_cb.findText(lh_str)
+            if idx >= 0:
+                self._line_spacing_cb.setCurrentIndex(idx)
+        finally:
+            self._line_spacing_cb.blockSignals(False)
 
         if "canUndo" in state:
             can_undo = bool(state.get("canUndo"))
@@ -1332,8 +1336,7 @@ class WordRibbon(QWidget):
             idx = self._zoom_cb.findText(label)
             if idx >= 0:
                 self._zoom_cb.setCurrentIndex(idx)
-            else:
-                self._zoom_cb.setCurrentText(label)
+            self._zoom_cb.setCurrentText(label)
         finally:
             self._zoom_cb.blockSignals(False)
 

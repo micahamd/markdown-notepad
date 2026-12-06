@@ -963,10 +963,6 @@ body[data-theme='dark'] .sheet-break-band {
    ------------------------------------------------------------------------- */
 
 @media print {
-  @page {
-    margin: 0.75in;
-  }
-
   html,
   body,
   #desk {
@@ -989,6 +985,10 @@ body[data-theme='dark'] .sheet-break-band {
     border: none !important;
     background: #ffffff !important;
     color: #000000 !important;
+  }
+
+  #editor {
+    padding: 0 !important;
   }
 
   #page-metrics-badge,

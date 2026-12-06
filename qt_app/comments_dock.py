@@ -361,6 +361,17 @@ class CommentsReviewDock(QDockWidget):
         if card is not None:
             QTimer.singleShot(0, lambda c=card: self._ensure_comment_card_visible(c))
 
+    def reset_selection_state(self) -> None:
+        """Clear active comment highlight and open inline reply state."""
+        had_state = (
+            self._highlighted_comment_id is not None
+            or self._reply_open_cid is not None
+        )
+        self._highlighted_comment_id = None
+        self._reply_open_cid = None
+        if had_state:
+            self._refresh_comments_ui()
+
     # ------------------------------------------------------------------
     # Internal Rendering — Comments
     # ------------------------------------------------------------------

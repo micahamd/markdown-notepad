@@ -232,15 +232,17 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
               date,
             });
 
-            // Inherit inline formatting marks at cursor (excluding insertion/deletion)
+            const targetParent = tr.doc.resolve(insertPos).parent;
+            // Inherit inline formatting marks at cursor (excluding insertion/deletion and disallowed marks)
             const baseMarks = state.doc
               .resolve(from)
               .marks()
-              .filter((m) => m.type !== insType && m.type !== delType);
+              .filter((m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type));
 
-            const textNode = state.schema.text(text, [...baseMarks, insMark]);
+            const finalMarks = targetParent.type.allowsMarkType(insType) ? [...baseMarks, insMark] : baseMarks;
+            const textNode = state.schema.text(text, finalMarks);
             tr.insert(insertPos, textNode);
-            tr.setSelection(TextSelection.create(tr.doc, insertPos + text.length));
+            tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(tr.doc.content.size, insertPos + text.length))));
             view.dispatch(tr);
             return true;
           },
@@ -276,7 +278,9 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
                 'deletion'
               );
               const targetPos = event.key === 'Backspace' ? Math.min(from, tr.doc.content.size) : mappedEnd;
-              tr.setSelection(TextSelection.create(tr.doc, Math.max(0, Math.min(targetPos, tr.doc.content.size))));
+              tr.setSelection(
+                TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(targetPos, tr.doc.content.size))))
+              );
               view.dispatch(tr);
               return true;
             }
@@ -284,7 +288,19 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             const $from = state.selection.$from;
             if (event.key === 'Backspace') {
               if ($from.parentOffset <= 0) return false;
-              const delFrom = from - 1;
+              const beforeNode = $from.nodeBefore;
+              if (!beforeNode || !beforeNode.isText) return false;
+
+              let step = 1;
+              const nodeText = beforeNode.text || '';
+              if (nodeText.length >= 2) {
+                const lastCode = nodeText.charCodeAt(nodeText.length - 1);
+                const prevCode = nodeText.charCodeAt(nodeText.length - 2);
+                if (lastCode >= 0xdc00 && lastCode <= 0xdfff && prevCode >= 0xd800 && prevCode <= 0xdbff) {
+                  step = 2;
+                }
+              }
+              const delFrom = Math.max($from.start(), from - step);
               const delTo = from;
 
               let isIns = false;
@@ -298,9 +314,9 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
               const tr = state.tr;
               if (isIns) {
                 tr.delete(delFrom, delTo);
-                tr.setSelection(TextSelection.create(tr.doc, delFrom));
+                tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delFrom, tr.doc.content.size)))));
               } else if (isAlreadyDel) {
-                tr.setSelection(TextSelection.create(tr.doc, delFrom));
+                tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delFrom, tr.doc.content.size)))));
               } else {
                 // Reuse adjacent deletion ID if stepping backward across contiguous text
                 let delCid: string | null = null;
@@ -317,7 +333,7 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
                   date,
                 });
                 tr.addMark(delFrom, delTo, delMark);
-                tr.setSelection(TextSelection.create(tr.doc, delFrom));
+                tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delFrom, tr.doc.content.size)))));
               }
               view.dispatch(tr);
               return true;
@@ -325,8 +341,20 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
 
             // Delete key
             if ($from.parentOffset >= $from.parent.content.size) return false;
+            const afterNode = $from.nodeAfter;
+            if (!afterNode || !afterNode.isText) return false;
+
+            let step = 1;
+            const nodeText = afterNode.text || '';
+            if (nodeText.length >= 2) {
+              const firstCode = nodeText.charCodeAt(0);
+              const secondCode = nodeText.charCodeAt(1);
+              if (firstCode >= 0xd800 && firstCode <= 0xdbff && secondCode >= 0xdc00 && secondCode <= 0xdfff) {
+                step = 2;
+              }
+            }
             const delFrom = from;
-            const delTo = from + 1;
+            const delTo = Math.min($from.end(), from + step);
 
             let isIns = false;
             let isAlreadyDel = false;
@@ -339,9 +367,9 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             const tr = state.tr;
             if (isIns) {
               tr.delete(delFrom, delTo);
-              tr.setSelection(TextSelection.create(tr.doc, delFrom));
+              tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delFrom, tr.doc.content.size)))));
             } else if (isAlreadyDel) {
-              tr.setSelection(TextSelection.create(tr.doc, delTo));
+              tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delTo, tr.doc.content.size)))));
             } else {
               let delCid: string | null = null;
               const beforeNode = state.doc.resolve(delFrom).nodeBefore;
@@ -357,7 +385,7 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
                 date,
               });
               tr.addMark(delFrom, delTo, delMark);
-              tr.setSelection(TextSelection.create(tr.doc, delTo));
+              tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delTo, tr.doc.content.size)))));
             }
             view.dispatch(tr);
             return true;
@@ -402,26 +430,87 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
               author,
               date,
             });
+            const targetParent = tr.doc.resolve(insertPos).parent;
             const baseMarks = state.doc
               .resolve(from)
               .marks()
-              .filter((m) => m.type !== insType && m.type !== delType);
-            const lines = plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-            const hardBreakType = state.schema.nodes.hardBreak;
+              .filter((m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type));
+            const pasteMarks = targetParent.type.allowsMarkType(insType) ? [...baseMarks, insMark] : baseMarks;
+
+            const normalizedPlain = plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
             const inlineNodes: PMNode[] = [];
-            lines.forEach((line, idx) => {
-              if (line) {
-                inlineNodes.push(state.schema.text(line, [...baseMarks, insMark]));
+            if (targetParent.type.name === 'codeBlock') {
+              if (normalizedPlain) {
+                inlineNodes.push(state.schema.text(normalizedPlain, pasteMarks));
               }
-              if (idx < lines.length - 1 && hardBreakType) {
-                inlineNodes.push(hardBreakType.create());
-              }
-            });
+            } else {
+              const lines = normalizedPlain.split('\n');
+              const hardBreakType = state.schema.nodes.hardBreak;
+              lines.forEach((line, idx) => {
+                if (line) {
+                  inlineNodes.push(state.schema.text(line, pasteMarks));
+                }
+                if (idx < lines.length - 1 && hardBreakType) {
+                  inlineNodes.push(hardBreakType.create());
+                }
+              });
+            }
+
+            let insertedSize = 0;
             if (inlineNodes.length > 0) {
               tr.insert(insertPos, inlineNodes);
+              insertedSize = inlineNodes.reduce((sum, n) => sum + n.nodeSize, 0);
             }
+            tr.setSelection(
+              TextSelection.near(tr.doc.resolve(Math.min(tr.doc.content.size, insertPos + insertedSize)))
+            );
             view.dispatch(tr);
             return true;
+          },
+
+          handleDOMEvents: {
+            cut(view, event) {
+              if (!storage.enabled) return false;
+              const { state } = view;
+              const { from, to, empty } = state.selection;
+              if (empty) return false;
+
+              const insType = state.schema.marks.insertion;
+              const delType = state.schema.marks.deletion;
+              if (!insType || !delType) return false;
+
+              event.preventDefault();
+              const slice = state.selection.content();
+              const { dom, text } = view.serializeForClipboard(slice);
+              if (event.clipboardData) {
+                event.clipboardData.clearData();
+                event.clipboardData.setData('text/html', dom.innerHTML);
+                event.clipboardData.setData('text/plain', text);
+              }
+
+              const author = storage.author || 'User';
+              const date = nowIsoUtc();
+              const tr = state.tr;
+              const delMark = delType.create({
+                changeId: nextChangeId('del'),
+                author,
+                date,
+              });
+              markRangeDeletedOrRemoveInsertions(
+                state.doc,
+                tr,
+                from,
+                to,
+                delMark,
+                'insertion',
+                'deletion'
+              );
+              tr.setSelection(
+                TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(from, tr.doc.content.size))))
+              );
+              view.dispatch(tr);
+              return true;
+            },
           },
         },
       }),

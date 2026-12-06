@@ -191,7 +191,7 @@ class AIStreamWorker(QThread):
 
     def run(self) -> None:
         kwargs = dict(self._stream_kwargs)
-        if isinstance(self._client, AgyClient):
+        if isinstance(self._client, (AgyClient, CliClient)):
             kwargs["cancel_event"] = self._cancel_event
 
         stream_meta: Dict[str, Any] = {}
@@ -200,6 +200,9 @@ class AIStreamWorker(QThread):
             param_names = set(sig.parameters.keys())
         except Exception:
             param_names = set()
+
+        if "cancel_event" in param_names:
+            kwargs["cancel_event"] = self._cancel_event
 
         if "on_reasoning_chunk" in param_names:
             kwargs["on_reasoning_chunk"] = (
@@ -1494,6 +1497,7 @@ class AIChatDock(QDockWidget):
 
         # Generation / streaming state keyed by (doc_key, branch_id)
         self._active_jobs: Dict[Tuple[Optional[str], str], _BranchJob] = {}
+        self._pending_notices: Dict[Tuple[Optional[str], str], List[ChatMessage]] = {}
         self._completed_workers: List[AIStreamWorker] = []
         self._stream_card: Optional[_MessageCard] = None
 
@@ -1833,6 +1837,9 @@ class AIChatDock(QDockWidget):
                 self._messages = list(
                     self.history_manager.get_history(doc_key, branch_id=self._active_branch_id)
                 )
+                pending = self._pending_notices.pop((doc_key, self._active_branch_id), [])
+                if pending:
+                    self._messages.extend(pending)
             else:
                 self._active_branch_id = "b_main"
                 self._messages = []
@@ -1845,6 +1852,31 @@ class AIChatDock(QDockWidget):
         else:
             self._render_messages()
         self._schedule_context_refresh(10)
+
+    def migrate_document_key(self, old_key: str, new_key: str) -> None:
+        """Migrate persisted history and active state when an untitled tab is saved."""
+        if not old_key or not new_key or old_key == new_key:
+            return
+        self.history_manager.migrate_document_history(old_key, new_key)
+        was_current = (self._current_doc_key == old_key)
+        if was_current:
+            self._current_doc_key = new_key
+        for key in list(self._active_jobs.keys()):
+            d_key, b_id = key
+            if d_key == old_key:
+                job = self._active_jobs.pop(key)
+                new_job_key = (new_key, b_id)
+                job.doc_key = new_key
+                job.key = new_job_key
+                self._active_jobs[new_job_key] = job
+        for key in list(self._pending_notices.keys()):
+            d_key, b_id = key
+            if d_key == old_key:
+                notices = self._pending_notices.pop(key)
+                self._pending_notices.setdefault((new_key, b_id), []).extend(notices)
+        if was_current:
+            self._refresh_branch_bar()
+            self._schedule_context_refresh(10)
 
     def get_last_assistant_reply(self) -> str:
         """Return the latest non-empty assistant message content, or ``''``."""
@@ -1875,6 +1907,7 @@ class AIChatDock(QDockWidget):
             except Exception:
                 pass
         self._active_jobs.clear()
+        self._pending_notices.clear()
         self._completed_workers.clear()
         if isinstance(self.llm_client, CliClient):
             try:
@@ -1972,19 +2005,25 @@ class AIChatDock(QDockWidget):
 
     # --------------------------------------------------------- Context & Tokens
 
+    def _call_with_optional_comments(self, fn: Callable[..., Any]) -> Any:
+        inc_comments = (
+            bool(self.include_comments_cb.isChecked())
+            if hasattr(self, "include_comments_cb")
+            else True
+        )
+        try:
+            sig = inspect.signature(fn)
+            if len(sig.parameters) >= 1:
+                return fn(inc_comments)
+        except (TypeError, ValueError):
+            pass
+        return fn()
+
     def _read_doc_context(self) -> Tuple[Optional[str], str, str, bool]:
         if self._context_provider is None:
             return (self._current_doc_key, "", "", self._is_spreadsheet)
         try:
-            inc_comments = bool(self.include_comments_cb.isChecked()) if hasattr(self, "include_comments_cb") else True
-            try:
-                sig = inspect.signature(self._context_provider)
-                if len(sig.parameters) >= 1:
-                    res = self._context_provider(inc_comments)
-                else:
-                    res = self._context_provider()
-            except (TypeError, ValueError):
-                res = self._context_provider()
+            res = self._call_with_optional_comments(self._context_provider)
             if isinstance(res, tuple) and len(res) == 4:
                 return res
         except Exception:
@@ -2016,7 +2055,7 @@ class AIChatDock(QDockWidget):
         if self.include_doc_cb.isChecked():
             if self._size_provider is not None:
                 try:
-                    _, doc_chars, _ = self._size_provider()
+                    _, doc_chars, _ = self._call_with_optional_comments(self._size_provider)
                     doc_tokens = _tok_from_len(doc_chars)
                 except Exception:
                     doc_tokens = 0
@@ -2216,24 +2255,43 @@ class AIChatDock(QDockWidget):
             if w is not None:
                 w.deleteLater()
 
+    @staticmethod
+    def _clean_messages_and_index(
+        messages: List[ChatMessage], idx: int
+    ) -> Tuple[List[ChatMessage], int]:
+        """Return non-system messages and the mapped index corresponding to *idx*."""
+        clean: List[ChatMessage] = []
+        mapped_idx = 0
+        for i, m in enumerate(messages):
+            if i == idx:
+                mapped_idx = len(clean)
+            if m.role != "system":
+                clean.append(m)
+        if idx >= len(messages):
+            mapped_idx = len(clean)
+        return clean, mapped_idx
+
     def _turn_siblings_for_index(self, idx: int) -> List[str]:
-        if not self._current_doc_key:
+        if not self._current_doc_key or idx < 0 or idx >= len(self._messages):
             return []
+        if self._messages[idx].role == "system":
+            return []
+        clean_msgs, clean_idx = self._clean_messages_and_index(self._messages, idx)
         siblings = self.history_manager.get_turn_siblings(
-            idx,
-            active_messages=self._messages,
+            clean_idx,
+            active_messages=clean_msgs,
             branch_id=self._active_branch_id,
             document_path=self._current_doc_key,
         )
         if siblings:
             return siblings
         # If the user edited the preceding prompt, divergence starts at user_idx.
-        if 0 <= idx < len(self._messages) and self._messages[idx].role == "assistant":
-            for k in range(idx - 1, -1, -1):
-                if self._messages[k].role == "user":
+        if self._messages[idx].role == "assistant":
+            for k in range(clean_idx - 1, -1, -1):
+                if clean_msgs[k].role == "user":
                     return self.history_manager.get_turn_siblings(
                         k,
-                        active_messages=self._messages,
+                        active_messages=clean_msgs,
                         branch_id=self._active_branch_id,
                         document_path=self._current_doc_key,
                     )
@@ -2353,6 +2411,9 @@ class AIChatDock(QDockWidget):
         if self._current_doc_key:
             self._messages = list(self.history_manager.switch_branch(branch_id, self._current_doc_key))
             self._active_branch_id = self.history_manager.get_active_branch_id(self._current_doc_key)
+            pending = self._pending_notices.pop((self._current_doc_key, self._active_branch_id), [])
+            if pending:
+                self._messages.extend(pending)
         else:
             self._active_branch_id = branch_id
         cur_job = self._current_job()
@@ -2406,6 +2467,7 @@ class AIChatDock(QDockWidget):
         job_key = (self._current_doc_key, self._active_branch_id)
         if job_key in self._active_jobs:
             self._stop_generation(job_key)
+        self._pending_notices.pop(job_key, None)
 
         if self._current_doc_key:
             self.history_manager.clear_branch(
@@ -2473,6 +2535,7 @@ class AIChatDock(QDockWidget):
         job_key = (self._current_doc_key, target_bid)
         if job_key in self._active_jobs:
             self._stop_generation(job_key)
+        self._pending_notices.pop(job_key, None)
 
         new_active = self.history_manager.delete_branch(target_bid, document_path=self._current_doc_key)
         if not new_active:
@@ -2498,8 +2561,9 @@ class AIChatDock(QDockWidget):
             return
         self._messages.pop(idx)
         if self._current_doc_key:
+            clean_msgs = [m for m in self._messages if m.role != "system"]
             self.history_manager.save_history(
-                self._messages, self._current_doc_key, branch_id=self._active_branch_id
+                clean_msgs, self._current_doc_key, branch_id=self._active_branch_id
             )
         self._render_messages()
         self._refresh_branch_bar()
@@ -2526,18 +2590,19 @@ class AIChatDock(QDockWidget):
             return
 
         if self._current_doc_key:
+            clean_msgs, clean_user_idx = self._clean_messages_and_index(self._messages, user_idx)
             new_branch_id = self.history_manager.create_fork(
-                user_idx,
+                clean_user_idx,
                 branch_name=branch_name,
                 source_branch_id=self._active_branch_id,
-                source_messages=self._messages,
+                source_messages=clean_msgs,
                 document_path=self._current_doc_key,
             )
         else:
             new_branch_id = f"b_{uuid.uuid4().hex[:8]}"
 
         self._active_branch_id = new_branch_id
-        self._messages = list(self._messages[:user_idx])
+        self._messages = [m for m in self._messages[:user_idx] if m.role != "system"]
         self._refresh_branch_bar()
         self._render_messages()
         self._dispatch_message(new_prompt, images=list(orig_msg.images or []))
@@ -2649,10 +2714,10 @@ class AIChatDock(QDockWidget):
         self._refresh_branch_bar()
         self._sync_generation_ui()
 
-        worker.chunkReceived.connect(lambda c, k=job_key, w=worker: self._on_job_chunk(k, w, c))
-        worker.reasoningReceived.connect(lambda r, k=job_key, w=worker: self._on_job_reasoning(k, w, r))
-        worker.finishedMeta.connect(lambda txt, meta, k=job_key, w=worker: self._on_job_finished(k, w, txt, meta))
-        worker.errorOccurred.connect(lambda err, k=job_key, w=worker: self._on_job_error(k, w, err))
+        worker.chunkReceived.connect(lambda c, j=job, w=worker: self._on_job_chunk(j.key, w, c))
+        worker.reasoningReceived.connect(lambda r, j=job, w=worker: self._on_job_reasoning(j.key, w, r))
+        worker.finishedMeta.connect(lambda txt, meta, j=job, w=worker: self._on_job_finished(j.key, w, txt, meta))
+        worker.errorOccurred.connect(lambda err, j=job, w=worker: self._on_job_error(j.key, w, err))
         worker.finished.connect(lambda w=worker: self._cleanup_worker_instance(w))
         worker.start()
 
@@ -2745,9 +2810,7 @@ class AIChatDock(QDockWidget):
             if is_current_view:
                 self._messages.append(notice_msg)
             elif job.doc_key:
-                self.history_manager.add_message(
-                    notice_msg, job.doc_key, branch_id=job.branch_id
-                )
+                self._pending_notices.setdefault(job_key, []).append(notice_msg)
 
         if is_current_view:
             self._render_messages()

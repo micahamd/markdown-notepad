@@ -628,18 +628,27 @@ class AISettings:
     
     def save(self) -> bool:
         """Save settings to config file with DPAPI-encrypted API secrets and restricted permissions."""
+        config_path = Path(self.CONFIG_FILE)
+        tmp_file = config_path.parent / f"{config_path.name}.{uuid.uuid4().hex[:6]}.tmp"
         try:
             to_save = dict(self.settings)
             for secret_key in _SECRET_KEYS:
                 val = to_save.get(secret_key, '')
                 if val:
                     to_save[secret_key] = _dpapi_protect(str(val))
-            with open(self.CONFIG_FILE, 'w', encoding='utf-8') as f:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(to_save, f, indent=2)
-            _restrict_file_permissions(Path(self.CONFIG_FILE), is_dir=False)
+            os.replace(tmp_file, config_path)
+            _restrict_file_permissions(config_path, is_dir=False)
             return True
         except Exception as e:
             print(f"Error saving AI settings: {e}")
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except Exception:
+                pass
             return False
     
     def get(self, key: str, default=None):
@@ -979,17 +988,81 @@ class ChatHistoryManager:
         self.HISTORY_DIR.mkdir(parents=True, exist_ok=True)
         _restrict_file_permissions(self.HISTORY_DIR, is_dir=True)
 
+    @staticmethod
+    def _normalize_document_key(document_path: str) -> str:
+        """Normalize filesystem paths consistently while leaving virtual keys intact."""
+        if document_path.startswith(('untitled:', 'sheet:')):
+            return document_path
+        return os.path.normcase(os.path.abspath(document_path))
+
     def _get_document_hash(self, document_path: Optional[str], content: str = "") -> str:
         """Generate unique hash for a document"""
         if document_path:
-            return hashlib.md5(document_path.encode()).hexdigest()[:16]
+            norm_path = self._normalize_document_key(document_path)
+            return hashlib.md5(norm_path.encode('utf-8')).hexdigest()[:16]
         elif content:
-            return hashlib.md5(content.encode()).hexdigest()[:16]
+            return hashlib.md5(content.encode('utf-8')).hexdigest()[:16]
         return "unsaved_default"
 
     def _get_history_file(self, doc_hash: str) -> Path:
         """Get the history file path for a document"""
         return self.HISTORY_DIR / f"{doc_hash}.json"
+
+    def migrate_document_history(self, old_path: str, new_path: str) -> bool:
+        """Copy/move a document's chat history (e.g. untitled tab) to its new saved path hash."""
+        if not old_path or not new_path:
+            return False
+        old_hash = self._get_document_hash(old_path)
+        new_hash = self._get_document_hash(new_path)
+        if old_hash == new_hash:
+            return False
+        old_file = self._get_history_file(old_hash)
+        new_file = self._get_history_file(new_hash)
+        if not old_file.exists():
+            return False
+
+        _, old_data = self._load_doc_data(old_path)
+        old_has_msgs = any(b.get('messages') for b in old_data.get('branches', {}).values())
+        now = datetime.now().isoformat()
+
+        if new_file.exists():
+            _, new_data = self._load_doc_data(new_path)
+            new_has_msgs = any(b.get('messages') for b in new_data.get('branches', {}).values())
+            if new_has_msgs:
+                if not old_has_msgs:
+                    try:
+                        old_file.unlink()
+                    except Exception:
+                        pass
+                    return False
+                for bid, bdata in old_data.get('branches', {}).items():
+                    if not bdata.get('messages'):
+                        continue
+                    target_bid = bid
+                    while target_bid in new_data['branches']:
+                        target_bid = f"b_{uuid.uuid4().hex[:8]}"
+                    bcopy = dict(bdata)
+                    bcopy['id'] = target_bid
+                    new_data['branches'][target_bid] = bcopy
+                    if bid == old_data.get('active_branch'):
+                        new_data['active_branch'] = target_bid
+                new_data['document_path'] = new_path
+                new_data['last_updated'] = now
+                self._write_doc_data(new_file, new_data)
+                try:
+                    old_file.unlink()
+                except Exception:
+                    pass
+                return True
+
+        old_data['document_path'] = new_path
+        old_data['last_updated'] = now
+        self._write_doc_data(new_file, old_data)
+        try:
+            old_file.unlink()
+        except Exception:
+            pass
+        return True
 
     @staticmethod
     def _empty_doc_data(document_path: Optional[str]) -> Dict[str, Any]:
@@ -1330,7 +1403,7 @@ class ChatHistoryManager:
                 (m.get('role', 'user'), m.get('content', ''))
                 for m in branches[cur_bid].get('messages', [])
             ]
-        if len(cur_pairs) < idx:
+        if len(cur_pairs) <= idx:
             return []
         target_prefix = cur_pairs[:idx]
 
@@ -1374,6 +1447,18 @@ class ImageProcessor:
     """Utility class for processing images for LLM APIs"""
     
     @staticmethod
+    def _to_rgb(img: 'Image.Image') -> 'Image.Image':
+        """Convert any PIL Image mode cleanly to RGB, compositing alpha over white."""
+        if img.mode == 'RGB':
+            return img
+        if 'A' in img.mode or (img.mode == 'P' and 'transparency' in getattr(img, 'info', {})):
+            rgba = img.convert('RGBA')
+            bg = Image.new('RGB', rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            return bg
+        return img.convert('RGB')
+
+    @staticmethod
     def encode_image_to_base64(image_path: str, max_size: tuple = (512, 512)) -> Optional[str]:
         """Load an image, resize it, and encode to base64"""
         if not PIL_AVAILABLE:
@@ -1381,9 +1466,8 @@ class ImageProcessor:
         
         try:
             with Image.open(image_path) as img:
-                # Convert to RGB if necessary
-                if img.mode in ('RGBA', 'P'):
-                    img = img.convert('RGB')
+                # Convert any non-RGB mode cleanly to RGB before JPEG encoding
+                img = ImageProcessor._to_rgb(img)
                 
                 # Resize maintaining aspect ratio
                 img.thumbnail(max_size, Image.Resampling.LANCZOS)
@@ -1415,8 +1499,7 @@ class ImageProcessor:
                 return base64_data
             
             # Convert and resize
-            if img.mode in ('RGBA', 'P'):
-                img = img.convert('RGB')
+            img = ImageProcessor._to_rgb(img)
             img.thumbnail(max_size, Image.Resampling.LANCZOS)
             
             # Re-encode
@@ -1668,12 +1751,42 @@ class AnthropicClient(LLMClient):
         model_name = model or "claude-sonnet-4-20250514"
         
         # Convert messages format if needed (handle both dict and ChatMessage)
-        api_messages = []
+        raw_messages = []
         for msg in messages:
             if isinstance(msg, dict):
-                api_messages.append(dict(msg))
+                role = msg.get('role', 'user')
+                content = msg.get('content', '')
             elif isinstance(msg, ChatMessage):
-                api_messages.append({"role": msg.role, "content": msg.content})
+                role = msg.role
+                content = msg.content
+            else:
+                continue
+            if role == "system":
+                continue
+            raw_messages.append({"role": role, "content": content})
+
+        # Coalesce consecutive same-role messages to satisfy Anthropic alternating-role validation
+        def _to_blocks(c: Any) -> List[Dict[str, Any]]:
+            if isinstance(c, list):
+                return list(c)
+            if isinstance(c, str) and c:
+                return [{"type": "text", "text": c}]
+            return []
+
+        api_messages = []
+        for item in raw_messages:
+            if api_messages and api_messages[-1].get('role') == item['role']:
+                prev_c = api_messages[-1].get('content', '')
+                cur_c = item.get('content', '')
+                if isinstance(prev_c, str) and isinstance(cur_c, str):
+                    if prev_c and cur_c:
+                        api_messages[-1]['content'] = f"{prev_c}\n\n{cur_c}"
+                    else:
+                        api_messages[-1]['content'] = prev_c or cur_c
+                else:
+                    api_messages[-1]['content'] = _to_blocks(prev_c) + _to_blocks(cur_c)
+            else:
+                api_messages.append(item)
         
         # Add images to the last user message if provided
         if images and api_messages:
@@ -1773,7 +1886,7 @@ class AnthropicClient(LLMClient):
         try:
             # Simple test message
             response = self.client.messages.create(
-                model="claude-3-5-haiku-20241022",
+                model=self.DEFAULT_MODELS[0],
                 messages=[{"role": "user", "content": "Hi"}],
                 max_tokens=10
             )
@@ -1918,7 +2031,7 @@ class GeminiClient(LLMClient):
             # Fetch models from Gemini API
             models = []
             for m in self.client.models.list():
-                for action in m.supported_actions:
+                for action in (getattr(m, 'supported_actions', None) or []):
                     if action == "generateContent":
                         # Extract just the model name (remove 'models/' prefix if present)
                         model_name = m.name
@@ -2482,23 +2595,7 @@ class DeepSeekClient(LLMClient):
                 'content': str(content or '')
             })
 
-        # Attach images as OpenAI-compatible image_url parts on the last user message
-        if images and api_messages:
-            for i in range(len(api_messages) - 1, -1, -1):
-                if api_messages[i].get('role') == 'user':
-                    text_content = api_messages[i].get('content', '')
-                    parts = []
-                    if text_content:
-                        parts.append({"type": "text", "text": str(text_content)})
-                    for img_b64 in images:
-                        parts.append({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/jpeg;base64,{img_b64}"
-                            }
-                        })
-                    api_messages[i]['content'] = parts
-                    break
+        # DeepSeek chat/reasoner endpoints are text-only and reject image_url parts with HTTP 400
         
         reasoning_parts: List[str] = []
         last_finish_reason: Optional[str] = None
@@ -2507,6 +2604,7 @@ class DeepSeekClient(LLMClient):
             stream_meta.setdefault("reasoning_chars", 0)
             stream_meta.setdefault("reasoning_text", "")
 
+        stream = None
         try:
             max_cap = 65536 if is_reasoner else 8192
             safe_max_tokens = max(1, min(int(max_tokens or max_cap), max_cap))
@@ -2549,6 +2647,13 @@ class DeepSeekClient(LLMClient):
         except Exception as e:
             raise RuntimeError(f"DeepSeek error: {str(e)}")
         finally:
+            if stream is not None:
+                close_fn = getattr(stream, 'close', None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
             if isinstance(stream_meta, dict):
                 stream_meta["finish_reason"] = last_finish_reason
                 stream_meta["reasoning_chars"] = sum(len(x) for x in reasoning_parts)
@@ -2603,6 +2708,8 @@ if sys.platform == 'win32':
             self._mode   = mode  # 'r' or 'w'
 
         def write(self, text: str) -> int:
+            if not self._handle:
+                raise OSError('PTY stream is closed')
             data    = text.encode('utf-8')
             written = _wt.DWORD(0)
             self._k32.WriteFile(self._handle, data, len(data),
@@ -2616,6 +2723,8 @@ if sys.platform == 'win32':
             """Block until data arrives; decode and return as str.
             Returns '' on EOF or error.
             """
+            if not self._handle:
+                return ''
             buf   = ctypes.create_string_buffer(self._READ_BUF)
             nread = _wt.DWORD(0)
             ok = self._k32.ReadFile(self._handle, buf, self._READ_BUF,
@@ -2668,84 +2777,119 @@ if sys.platform == 'win32':
             # ── Create two pipe pairs ─────────────────────────────────────
             # stdin  path: pty_in_write → [pipe] → pty_in_read  (PTY reads)
             # stdout path: pty_out_write → [PTY writes] → pty_out_read (we read)
-            pty_in_read   = _wt.HANDLE()
-            pty_in_write  = _wt.HANDLE()
-            pty_out_read  = _wt.HANDLE()
-            pty_out_write = _wt.HANDLE()
-            if not k32.CreatePipe(ctypes.byref(pty_in_read),
-                                  ctypes.byref(pty_in_write), None, 0):
-                raise OSError(ctypes.get_last_error(), 'CreatePipe(stdin) failed')
-            if not k32.CreatePipe(ctypes.byref(pty_out_read),
-                                  ctypes.byref(pty_out_write), None, 0):
-                raise OSError(ctypes.get_last_error(), 'CreatePipe(stdout) failed')
+            pty_in_read   = None
+            pty_in_write  = None
+            pty_out_read  = None
+            pty_out_write = None
+            hpc           = None
+            attr_list_initialized = False
+            attr_buf      = None
+            try:
+                _in_r, _in_w = _wt.HANDLE(), _wt.HANDLE()
+                if not k32.CreatePipe(ctypes.byref(_in_r),
+                                      ctypes.byref(_in_w), None, 0):
+                    raise OSError(ctypes.get_last_error(), 'CreatePipe(stdin) failed')
+                pty_in_read, pty_in_write = _in_r, _in_w
 
-            # ── CreatePseudoConsole ───────────────────────────────────────
-            # COORD is packed as c_uint32: low 16 bits = X (cols), high 16 = Y (rows)
-            k32.CreatePseudoConsole.argtypes = [
-                ctypes.c_uint32,                          # COORD (by value)
-                _wt.HANDLE, _wt.HANDLE, _wt.DWORD,        # hInput, hOutput, dwFlags
-                ctypes.POINTER(_wt.HANDLE),                # phPC
-            ]
-            k32.CreatePseudoConsole.restype = ctypes.HRESULT
-            hpc = _wt.HANDLE()
-            size_coord = ctypes.c_uint32((rows << 16) | (cols & 0xFFFF))
-            hr = k32.CreatePseudoConsole(
-                size_coord, pty_in_read, pty_out_write, 0, ctypes.byref(hpc))
-            if hr != 0:
-                raise OSError(f'CreatePseudoConsole failed: hr={hr:#010x}')
+                _out_r, _out_w = _wt.HANDLE(), _wt.HANDLE()
+                if not k32.CreatePipe(ctypes.byref(_out_r),
+                                      ctypes.byref(_out_w), None, 0):
+                    raise OSError(ctypes.get_last_error(), 'CreatePipe(stdout) failed')
+                pty_out_read, pty_out_write = _out_r, _out_w
 
-            # Close the ends now owned by the PTY (must happen BEFORE CreateProcess)
-            k32.CloseHandle(pty_in_read)
-            k32.CloseHandle(pty_out_write)
+                # ── CreatePseudoConsole ───────────────────────────────────────
+                # COORD is packed as c_uint32: low 16 bits = X (cols), high 16 = Y (rows)
+                k32.CreatePseudoConsole.argtypes = [
+                    ctypes.c_uint32,                          # COORD (by value)
+                    _wt.HANDLE, _wt.HANDLE, _wt.DWORD,        # hInput, hOutput, dwFlags
+                    ctypes.POINTER(_wt.HANDLE),                # phPC
+                ]
+                k32.CreatePseudoConsole.restype = ctypes.HRESULT
+                _hpc = _wt.HANDLE()
+                size_coord = ctypes.c_uint32((rows << 16) | (cols & 0xFFFF))
+                hr = k32.CreatePseudoConsole(
+                    size_coord, pty_in_read, pty_out_write, 0, ctypes.byref(_hpc))
+                if hr != 0:
+                    raise OSError(f'CreatePseudoConsole failed: hr={hr:#010x}')
+                hpc = _hpc
 
-            # ── PROC_THREAD_ATTRIBUTE_LIST ────────────────────────────────
-            attr_size = ctypes.c_size_t(0)
-            k32.InitializeProcThreadAttributeList(None, 1, 0,
-                                                  ctypes.byref(attr_size))
-            attr_buf = ctypes.create_string_buffer(attr_size.value)
-            k32.InitializeProcThreadAttributeList(attr_buf, 1, 0,
-                                                  ctypes.byref(attr_size))
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
-            k32.UpdateProcThreadAttribute(
-                attr_buf, 0,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                hpc,                          # lpValue = HPCON handle
-                ctypes.sizeof(_wt.HANDLE),    # cbSize
-                None, None,
-            )
+                # Close the ends now owned by the PTY (must happen BEFORE CreateProcess)
+                k32.CloseHandle(pty_in_read)
+                pty_in_read = None
+                k32.CloseHandle(pty_out_write)
+                pty_out_write = None
 
-            # ── STARTUPINFOEXW ────────────────────────────────────────────
-            si_ex = _STARTUPINFOEXW()
-            si_ex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
-            si_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+                # ── PROC_THREAD_ATTRIBUTE_LIST ────────────────────────────────
+                attr_size = ctypes.c_size_t(0)
+                k32.InitializeProcThreadAttributeList(None, 1, 0,
+                                                      ctypes.byref(attr_size))
+                attr_buf = ctypes.create_string_buffer(attr_size.value)
+                if not k32.InitializeProcThreadAttributeList(attr_buf, 1, 0,
+                                                          ctypes.byref(attr_size)):
+                    raise OSError(ctypes.get_last_error(), 'InitializeProcThreadAttributeList failed')
+                attr_list_initialized = True
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+                if not k32.UpdateProcThreadAttribute(
+                    attr_buf, 0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hpc,                          # lpValue = HPCON handle
+                    ctypes.sizeof(_wt.HANDLE),    # cbSize
+                    None, None,
+                ):
+                    raise OSError(ctypes.get_last_error(), 'UpdateProcThreadAttribute failed')
 
-            # ── CreateProcessW ────────────────────────────────────────────
-            EXTENDED_STARTUPINFO_PRESENT = 0x00080000
-            CREATE_UNICODE_ENVIRONMENT   = 0x00000400
-            env_dict = _os.environ.copy()
-            env_dict['NO_COLOR'] = '1'
-            env_dict['TERM']     = 'dumb'
-            env_block = '\x00'.join(f'{k}={v}' for k, v in env_dict.items()) + '\x00\x00'
-            env_wchar = ctypes.create_unicode_buffer(env_block)
+                # ── STARTUPINFOEXW ────────────────────────────────────────────
+                si_ex = _STARTUPINFOEXW()
+                si_ex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+                si_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
 
-            # Build properly escaped command line from validated tokens (never unvalidated string interpolation)
-            cmd_line = _sp.list2cmdline(_build_safe_popen_args(tokens))
+                # ── CreateProcessW ────────────────────────────────────────────
+                EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+                CREATE_UNICODE_ENVIRONMENT   = 0x00000400
+                env_dict = _os.environ.copy()
+                env_dict['NO_COLOR'] = '1'
+                env_dict['TERM']     = 'dumb'
+                env_block = '\x00'.join(f'{k}={v}' for k, v in env_dict.items()) + '\x00\x00'
+                env_wchar = ctypes.create_unicode_buffer(env_block)
 
-            pi = _PROCESS_INFORMATION()
-            ok = k32.CreateProcessW(
-                None, cmd_line,
-                None, None,
-                False,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                env_wchar, None,
-                ctypes.byref(si_ex),
-                ctypes.byref(pi),
-            )
-            k32.DeleteProcThreadAttributeList(attr_buf)
-            if not ok:
-                raise OSError(ctypes.get_last_error(),
-                              f'CreateProcessW failed for: {command}')
-            k32.CloseHandle(pi.hThread)
+                # Build properly escaped command line from validated tokens (never unvalidated string interpolation)
+                cmd_line = _sp.list2cmdline(_build_safe_popen_args(tokens))
+
+                pi = _PROCESS_INFORMATION()
+                ok = k32.CreateProcessW(
+                    None, cmd_line,
+                    None, None,
+                    False,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                    env_wchar, None,
+                    ctypes.byref(si_ex),
+                    ctypes.byref(pi),
+                )
+                k32.DeleteProcThreadAttributeList(attr_buf)
+                attr_list_initialized = False
+                if not ok:
+                    raise OSError(ctypes.get_last_error(),
+                                  f'CreateProcessW failed for: {command}')
+                k32.CloseHandle(pi.hThread)
+            except Exception:
+                if attr_list_initialized and attr_buf is not None:
+                    try:
+                        k32.DeleteProcThreadAttributeList(attr_buf)
+                    except Exception:
+                        pass
+                for h, closer in (
+                    (hpc, k32.ClosePseudoConsole),
+                    (pty_in_read, k32.CloseHandle),
+                    (pty_in_write, k32.CloseHandle),
+                    (pty_out_read, k32.CloseHandle),
+                    (pty_out_write, k32.CloseHandle),
+                ):
+                    if h:
+                        try:
+                            closer(h)
+                        except Exception:
+                            pass
+                raise
 
             self._k32       = k32
             self._hpc       = hpc
@@ -2757,6 +2901,8 @@ if sys.platform == 'win32':
             self.stdout = _WinPTYStream(k32, pty_out_read,  'r')
 
         def poll(self):
+            if not self._hprocess:
+                return 0
             STILL_ACTIVE = 259
             ec = _wt.DWORD()
             if self._k32.GetExitCodeProcess(self._hprocess, ctypes.byref(ec)):
@@ -2764,12 +2910,16 @@ if sys.platform == 'win32':
             return 0
 
         def terminate(self):
+            if not self._hprocess:
+                return
             try:
                 self._k32.TerminateProcess(self._hprocess, 1)
             except Exception:
                 pass
 
         def wait(self, timeout=None):
+            if not self._hprocess:
+                return
             ms = int(timeout * 1000) if timeout is not None else 0xFFFFFFFF
             self._k32.WaitForSingleObject(self._hprocess, ms)
 
@@ -2782,11 +2932,16 @@ if sys.platform == 'win32':
                 ('_hprocess', self._k32.CloseHandle),
             ):
                 h = getattr(self, attr, None)
+                setattr(self, attr, None)
                 if h:
                     try:
                         closer(h)
                     except Exception:
                         pass
+            if getattr(self, 'stdin', None) is not None:
+                self.stdin._handle = None
+            if getattr(self, 'stdout', None) is not None:
+                self.stdout._handle = None
 
 
 # =============================================================================
@@ -3388,6 +3543,7 @@ class CliClient(LLMClient):
 
     def __init__(self, command: str):
         self.command = command.strip()
+        self._lock = threading.Lock()
         self._process: Optional['subprocess.Popen'] = None
         self._out_queue: 'queue.Queue[Optional[str]]' = queue.Queue()
         self._reader_thread: Optional[threading.Thread] = None
@@ -3406,8 +3562,13 @@ class CliClient(LLMClient):
     def send_message_stream(self, messages, system_prompt='', max_tokens=1000000,
                             temperature=0.7, top_p=1.0, top_k=0,
                             images=None, model=None, on_chunk=None,
+                            cancel_event: Optional[threading.Event] = None,
                             **kwargs):
-        self._ensure_alive()
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        self._ensure_alive(cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            return
 
         # Extract last user message content (the CLI session owns its own context)
         last = messages[-1] if messages else {}
@@ -3415,14 +3576,19 @@ class CliClient(LLMClient):
 
         print(f"[DEBUG] CLI send_message_stream: sending '{content[:50]}...'")
 
-        # Write to CLI stdin
-        self._process.stdin.write(content + '\n')
-        self._process.stdin.flush()
+        # Write to CLI stdin under lock
+        with self._lock:
+            proc = self._process
+            out_q = self._out_queue
+        if proc is None or getattr(proc, 'stdin', None) is None:
+            raise RuntimeError("CLI session is not running.")
+        proc.stdin.write(content + '\n')
+        proc.stdin.flush()
 
         print(f"[DEBUG] CLI message sent, waiting for response...")
 
-        # Stream response until silence; yield each line
-        yield from self._iter_response()
+        # Stream response until silence or cancellation; yield each line
+        yield from self._iter_response(cancel_event=cancel_event, out_queue=out_q)
 
     def get_available_models(self) -> List[str]:
         return []  # model managed by the CLI session
@@ -3463,16 +3629,65 @@ class CliClient(LLMClient):
     # Session management                                                   #
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _close_process_handles(proc) -> None:
+        """Close ConPTY / PTY / pipe handles on *proc* even if already exited."""
+        if proc is None:
+            return
+        if hasattr(proc, 'close'):
+            try:
+                proc.close()
+            except Exception:
+                pass
+        pty_master = getattr(proc, '_pty_master', None)
+        if pty_master is not None:
+            try:
+                pty_master.close()
+            except Exception:
+                pass
+            proc._pty_master = None
+        for attr in ('stdin', 'stdout', 'stderr'):
+            stream = getattr(proc, attr, None)
+            close_fn = getattr(stream, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def _is_alive(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        with self._lock:
+            proc = self._process
+        return proc is not None and proc.poll() is None
 
-    def _ensure_alive(self):
-        if not self._is_alive():
-            self._start_session()
+    def _ensure_alive(self, cancel_event: Optional[threading.Event] = None):
+        out_q = None
+        with self._lock:
+            proc = self._process
+            if proc is None or proc.poll() is not None:
+                out_q = self._start_session_locked()
+        if out_q is not None:
+            self._drain(self.STARTUP_DRAIN_TIMEOUT, cancel_event=cancel_event, out_queue=out_q)
 
-    def _start_session(self):
+    def _start_session_locked(self) -> 'queue.Queue[Optional[str]]':
+        """Start a fresh CLI subprocess; caller must hold ``self._lock``."""
+        old_proc = self._process
+        self._process = None
+        if old_proc is not None:
+            try:
+                if old_proc.poll() is None:
+                    old_proc.terminate()
+                    try:
+                        old_proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._close_process_handles(old_proc)
+
         # Fresh queue for new session
-        self._out_queue = queue.Queue()
+        out_q: 'queue.Queue[Optional[str]]' = queue.Queue()
+        self._out_queue = out_q
         tokens = _tokenize_and_validate_cli_command(self.command)
         popen_args = _build_safe_popen_args(tokens)
         if sys.platform == 'win32':
@@ -3497,12 +3712,20 @@ class CliClient(LLMClient):
             import os as _os
             import io as _io
             master_fd, slave_fd = _pty.openpty()
-            proc = _sp.Popen(
-                popen_args, shell=False,
-                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                close_fds=True,
-                preexec_fn=_os.setsid,
-            )
+            try:
+                proc = _sp.Popen(
+                    popen_args, shell=False,
+                    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                    close_fds=True,
+                    preexec_fn=_os.setsid,
+                )
+            except Exception:
+                for fd in (master_fd, slave_fd):
+                    try:
+                        _os.close(fd)
+                    except OSError:
+                        pass
+                raise
             _os.close(slave_fd)
             _master_raw = _io.open(master_fd, 'r+b', buffering=0, closefd=True)
 
@@ -3524,50 +3747,64 @@ class CliClient(LLMClient):
             print('[DEBUG] CLI session started via POSIX pty')
 
         self._reader_thread = threading.Thread(
-            target=self._reader_loop, daemon=True, name='CliReader'
+            target=self._reader_loop, args=(self._process, out_q), daemon=True, name='CliReader'
         )
         self._reader_thread.start()
+        return out_q
+
+    def _start_session(self):
+        with self._lock:
+            out_q = self._start_session_locked()
         # Swallow welcome banner / initial prompt
-        self._drain(self.STARTUP_DRAIN_TIMEOUT)
+        self._drain(self.STARTUP_DRAIN_TIMEOUT, out_queue=out_q)
 
     def close_session(self):
-        """Terminate the CLI process cleanly."""
-        if self._is_alive():
-            try:
-                self._process.stdin.write('/exit\n')
-                self._process.stdin.flush()
-                self._process.wait(timeout=3)
-            except Exception:
-                pass
-            try:
-                self._process.terminate()
-            except Exception:
-                pass
-            # Release ConPTY handles (or pty master fd) if applicable
-            if hasattr(self._process, 'close'):
+        """Terminate the CLI process cleanly and release handles."""
+        with self._lock:
+            proc = self._process
+            self._process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
                 try:
-                    self._process.close()
+                    proc.stdin.write('/exit\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=3)
                 except Exception:
                     pass
-        self._process = None
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # Always close handles (including already-exited _WinPTY instances)
+        self._close_process_handles(proc)
 
     # ------------------------------------------------------------------ #
     # I/O helpers                                                          #
     # ------------------------------------------------------------------ #
 
-    def _reader_loop(self):
+    def _reader_loop(self, proc=None, out_q=None):
         """Background: read raw chunks from the PTY and queue them as-is.
 
         ANSI sequences are preserved here so that _iter_response can feed
         everything through a VT100 screen buffer and reason about the final
         rendered layout rather than the raw byte stream.
         """
+        if proc is None:
+            with self._lock:
+                proc = self._process
+        if out_q is None:
+            out_q = self._out_queue
         try:
             while True:
-                if self._process is None:
+                if proc is None:
                     break
                 try:
-                    stdout = self._process.stdout
+                    stdout = proc.stdout
                     if stdout is None:
                         break
                     # ConPTY path: read a full chunk without blocking on \n
@@ -3577,29 +3814,43 @@ class CliClient(LLMClient):
                         raw = stdout.read(1)
                     if not raw:
                         break
-                    self._out_queue.put(raw)  # raw (ANSI intact)
+                    out_q.put(raw)  # raw (ANSI intact)
                 except (AttributeError, ValueError, OSError):
                     break
         finally:
-            self._out_queue.put(None)  # EOF sentinel
+            out_q.put(None)  # EOF sentinel
 
-    def _drain(self, timeout: float) -> str:
+    def _drain(
+        self,
+        timeout: float,
+        cancel_event: Optional[threading.Event] = None,
+        out_queue: Optional['queue.Queue[Optional[str]]'] = None,
+    ) -> str:
         """Collect all pending output up to *timeout* seconds of silence."""
+        out_q = out_queue if out_queue is not None else self._out_queue
         buf: list = []
         t = timeout
+        deadline = time.monotonic() + t
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_step = min(0.25, remaining) if cancel_event is not None else remaining
             try:
-                ch = self._out_queue.get(timeout=t)
+                ch = out_q.get(timeout=wait_step)
                 if ch is None:
                     # EOF sentinel — re-queue so _iter_response() can also see it
-                    self._out_queue.put(None)
+                    out_q.put(None)
                     break
                 buf.append(ch)
                 # Use the short drain inter-chunk timeout (not SILENCE_TIMEOUT)
                 # so the welcome banner is consumed quickly.
                 t = self.DRAIN_INTER_CHUNK_TIMEOUT
+                deadline = time.monotonic() + t
             except queue.Empty:
-                break
+                continue
         return self._strip_ansi(''.join(buf))
 
     # ---- VT100 screen buffer ------------------------------------------ #
@@ -3770,7 +4021,11 @@ class CliClient(LLMClient):
             return True
         return False
 
-    def _iter_response(self):
+    def _iter_response(
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        out_queue: Optional['queue.Queue[Optional[str]]'] = None,
+    ):
         """Collect raw PTY output, render incrementally through VT100 screen.
 
         Timeout strategy:
@@ -3782,14 +4037,25 @@ class CliClient(LLMClient):
           rows on the rendered screen.  Once content has appeared, a 3 s gap
           means the response is complete.
         """
+        out_q = out_queue if out_queue is not None else self._out_queue
         screen = self._VT100Screen(cols=220, rows=50)
         got_content = False
         t = self.FIRST_TOKEN_TIMEOUT
         raw_chunks: list = []
+        deadline = time.monotonic() + t
 
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                print('[DEBUG] CLI generation cancelled via cancel_event')
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f'[DEBUG] Silence after {len(raw_chunks)} raw chunks '
+                      f'(got_content={got_content})')
+                break
+            wait_step = min(0.25, remaining) if cancel_event is not None else remaining
             try:
-                chunk = self._out_queue.get(timeout=t)
+                chunk = out_q.get(timeout=wait_step)
                 if chunk is None:
                     print(f'[DEBUG] CLI process exited after {len(raw_chunks)} raw chunks')
                     break
@@ -3804,13 +4070,13 @@ class CliClient(LLMClient):
                         t = self.SILENCE_TIMEOUT
                         print('[DEBUG] Content detected on screen, switching to short timeout')
                     # else: keep FIRST_TOKEN_TIMEOUT — AI hasn't started responding yet
+                deadline = time.monotonic() + t
             except queue.Empty:
-                print(f'[DEBUG] Silence after {len(raw_chunks)} raw chunks '
-                      f'(got_content={got_content})')
-                break
+                continue
 
-        if not raw_chunks:
-            print('[DEBUG] No data from CLI provider')
+        if (cancel_event is not None and cancel_event.is_set()) or not raw_chunks:
+            if not raw_chunks:
+                print('[DEBUG] No data from CLI provider')
             return
 
         # Final render and chrome extraction
@@ -6659,7 +6925,7 @@ class ChatSidebar(_TK_FRAME_BASE):
                 'images': images if images else None,
                 'model': active_model,
             }
-            if isinstance(client, AgyClient):
+            if isinstance(client, (AgyClient, CliClient)):
                 stream_kwargs['cancel_event'] = cancel
 
             gen = client.send_message_stream(messages, **stream_kwargs)

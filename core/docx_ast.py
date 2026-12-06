@@ -505,7 +505,15 @@ def _extract_hf_text_and_page_flag(xml_bytes: bytes, parser: etree.XMLParser) ->
         if line:
             para_texts.append(line)
 
-    return ' '.join(para_texts).strip(), has_page_field
+    text = ' '.join(para_texts).strip()
+    if has_page_field and text:
+        text = re.sub(
+            r'(?:\s*\|\s*(?:(?:page|p\.?)?\s*(?:of\s*)?)?|(?:^|\s)\b(?:(?:page|p\.?)\s*(?:of\s*)?|of\s*))$',
+            '',
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+    return text, has_page_field
 
 
 def _collect_body_sect_orients(body: Optional[etree._Element]) -> List[Optional[str]]:
@@ -963,10 +971,55 @@ def _extract_para_attrs(p_el: etree._Element) -> Tuple[Dict[str, Any], Optional[
     return attrs, style_id, num_info, ((sect_orient or '') if has_sect_break else None)
 
 
+def _extract_para_format_hints(p_el: etree._Element) -> Dict[str, Any]:
+    """Extract paragraph shading, left border, monospace rPr, and left indent hints."""
+    hints: Dict[str, Any] = {}
+    ppr = p_el.find(_wtag('pPr'))
+    if ppr is None:
+        return hints
+
+    shd = ppr.find(_wtag('shd'))
+    if shd is not None:
+        fill = (shd.get(_wtag('fill')) or '').strip().lower()
+        if fill and fill not in ('auto', 'clear', 'ffffff', 'none'):
+            hints['shd_fill'] = fill
+
+    pbdr = ppr.find(_wtag('pBdr'))
+    if pbdr is not None:
+        left_b = pbdr.find(_wtag('left'))
+        if left_b is not None:
+            bval = (left_b.get(_wtag('val')) or '').strip().lower()
+            if bval and bval not in ('none', 'nil'):
+                hints['left_border'] = True
+                hints['left_border_color'] = (left_b.get(_wtag('color')) or '').strip().lower()
+
+    prpr = ppr.find(_wtag('rPr'))
+    if prpr is not None:
+        rfonts = prpr.find(_wtag('rFonts'))
+        if rfonts is not None:
+            fn = (
+                rfonts.get(_wtag('ascii'))
+                or rfonts.get(_wtag('hAnsi'))
+                or rfonts.get(_wtag('cs'))
+                or ''
+            ).strip().lower()
+            if fn in _MONO_FONTS:
+                hints['mono_font'] = True
+
+    ind = ppr.find(_wtag('ind'))
+    if ind is not None:
+        left_twips = _safe_int(ind.get(_wtag('left')) or ind.get(_wtag('start')))
+        if left_twips and left_twips > 0:
+            hints['left_indent'] = left_twips
+
+    return hints
+
+
 def _make_paragraph_or_image_blocks(
     inline_nodes: List[dict],
     para_attrs: Dict[str, Any],
     style_name: str,
+    para_hints: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, dict]:
     """Return ('heading'|'blockquote'|'codeBlock'|'image'|'paragraph', block_dict)."""
     # Check if paragraph contains only image node(s)
@@ -1021,6 +1074,45 @@ def _make_paragraph_or_image_blocks(
         if plain:
             cb['content'] = [{'type': 'text', 'text': plain}]
         return 'codeBlock', cb
+
+    hints = para_hints or {}
+    text_nodes = [n for n in inline_nodes if n.get('type') == 'text']
+    shd_fill = hints.get('shd_fill', '')
+    all_code_runs = bool(text_nodes) and all(
+        any(m.get('type') == 'code' for m in (n.get('marks') or ()))
+        for n in text_nodes
+    )
+    if shd_fill and (
+        all_code_runs
+        or (not text_nodes and (hints.get('mono_font') or shd_fill in ('f4f4f4', 'f1f5f9')))
+    ):
+        plain = ''.join(
+            n.get('text', '') if n.get('type') == 'text' else ('\n' if n.get('type') == 'hardBreak' else '')
+            for n in inline_nodes
+        )
+        cb = {'type': 'codeBlock', 'attrs': {'language': ''}}
+        if plain:
+            cb['content'] = [{'type': 'text', 'text': plain}]
+        return 'codeBlock', cb
+
+    if hints.get('left_border'):
+        left_bdr_color = hints.get('left_border_color', '')
+        all_italic = bool(text_nodes) and all(
+            any(m.get('type') == 'italic' for m in (n.get('marks') or ()))
+            for n in text_nodes
+        )
+        if (
+            left_bdr_color in ('2563eb', '6366f1')
+            or all_italic
+            or not text_nodes
+            or hints.get('left_indent', 0) > 0
+        ):
+            p_blk = {'type': 'paragraph'}
+            if para_attrs:
+                p_blk['attrs'] = para_attrs
+            if inline_nodes:
+                p_blk['content'] = inline_nodes
+            return 'blockquote', p_blk
 
     p_blk = {'type': 'paragraph'}
     if para_attrs:
@@ -1201,6 +1293,20 @@ def _parse_table_element(
     return {'type': 'table', 'attrs': {'tableStyle': inferred_style}, 'content': pm_rows}
 
 
+def _iter_block_children(container: etree._Element):
+    """Yield direct block-level elements, recursively unwrapping <w:sdt><w:sdtContent>."""
+    for child in container:
+        tag = child.tag
+        if tag == _wtag('sdt'):
+            sdt_content = child.find(_wtag('sdtContent'))
+            if sdt_content is not None:
+                yield from _iter_block_children(sdt_content)
+        elif tag == _wtag('sdtContent'):
+            yield from _iter_block_children(child)
+        else:
+            yield child
+
+
 def _parse_block_children(
     container: etree._Element,
     zf: zipfile.ZipFile,
@@ -1260,8 +1366,22 @@ def _parse_block_children(
         item_node = {'type': 'listItem', 'content': [p_block]}
         list_stack[-1][2]['content'].append(item_node)
 
-    for child in container:
+    for child in _iter_block_children(container):
         tag = child.tag
+        if tag == _wtag('commentRangeStart'):
+            cid = child.get(_wtag('id'))
+            tid = cid_to_thread.get(cid or '')
+            if tid and tid not in active_comments:
+                active_comments.append(tid)
+            continue
+
+        if tag == _wtag('commentRangeEnd'):
+            cid = child.get(_wtag('id'))
+            tid = cid_to_thread.get(cid or '')
+            if tid and tid in active_comments:
+                active_comments.remove(tid)
+            continue
+
         if tag == _wtag('tbl'):
             _flush_lists()
             _flush_bq()
@@ -1278,6 +1398,7 @@ def _parse_block_children(
             continue
 
         para_attrs, style_id, num_info, sect_break_orient = _extract_para_attrs(child)
+        para_hints = _extract_para_format_hints(child)
         style_name = styles.get(style_id or '', style_id or '')
         if num_info is None and style_id and style_num_prs and style_id in style_num_prs:
             num_info = style_num_prs[style_id]
@@ -1337,7 +1458,9 @@ def _parse_block_children(
             if not seg and (len(segments) > 1 or sect_break_orient is not None):
                 continue
 
-            kind, blk = _make_paragraph_or_image_blocks(seg, dict(para_attrs), style_name)
+            kind, blk = _make_paragraph_or_image_blocks(
+                seg, dict(para_attrs), style_name, para_hints=para_hints
+            )
             if kind == 'blockquote':
                 _flush_code()
                 if active_bq is None:
@@ -1676,6 +1799,13 @@ def _build_ooxml_rpr(st: Dict[str, Any], defaults: Optional[Dict[str, Any]] = No
         sz.set(qn('w:val'), str(int(round(pt * 2))))
         rpr.append(sz)
         has_any = True
+    if st['highlight']:
+        wd_hl = _hex_to_wd_highlight(st['highlight'])
+        hl_val = getattr(wd_hl, 'xml_value', None) or 'yellow'
+        hl_el = OxmlElement('w:highlight')
+        hl_el.set(qn('w:val'), hl_val)
+        rpr.append(hl_el)
+        has_any = True
     if st['underline'] or defs.get('underline'):
         u_el = OxmlElement('w:u')
         u_el.set(qn('w:val'), 'single')
@@ -1825,6 +1955,22 @@ def _apply_paragraph_attrs(paragraph, attrs: Optional[dict]):
         paragraph.paragraph_format.space_after = Pt(float(sa))
 
 
+def _close_open_comments(comment_ctx: Optional[dict], fallback_paragraph=None):
+    """Close any open comment ranges on the last rendered paragraph (or fallback)."""
+    if comment_ctx is None:
+        return
+    active = comment_ctx.get('active_comments')
+    if active:
+        target_p = comment_ctx.get('last_paragraph')
+        if target_p is None:
+            target_p = fallback_paragraph
+        if target_p is not None:
+            for cid in list(active):
+                comments_manager.append_docx_comment_end(target_p, cid, comment_ctx)
+                active.remove(cid)
+    comment_ctx['last_paragraph'] = None
+
+
 def _render_inline_nodes(
     paragraph,
     nodes: List[dict],
@@ -1833,17 +1979,19 @@ def _render_inline_nodes(
     max_width_in: float,
     defaults: Optional[Dict[str, Any]] = None,
 ):
-    active_comments: List[str] = []
-
     def _sync_comments(target_ids: List[str]):
         if comment_ctx is None:
             return
+        active_comments = comment_ctx.setdefault('active_comments', [])
+        anchored = comment_ctx.setdefault('anchored', set())
+        started = comment_ctx.setdefault('started', set())
+        close_target = comment_ctx.get('last_paragraph') or paragraph
         for cid in list(active_comments):
             if cid not in target_ids:
-                comments_manager.append_docx_comment_end(paragraph, cid, comment_ctx)
+                comments_manager.append_docx_comment_end(close_target, cid, comment_ctx)
                 active_comments.remove(cid)
         for cid in target_ids:
-            if cid not in active_comments:
+            if cid not in active_comments and cid not in anchored and cid not in started:
                 comments_manager.append_docx_comment_start(paragraph, cid, comment_ctx)
                 active_comments.append(cid)
 
@@ -1853,12 +2001,12 @@ def _render_inline_nodes(
         ntype = node.get('type')
         marks = node.get('marks') or []
         st = _marks_to_style_dict(marks)
-        _sync_comments(st['comments'])
 
         if ntype == 'text':
             txt = node.get('text') or ''
             if not txt:
                 continue
+            _sync_comments(st['comments'])
             if st['deletion'] is not None:
                 _append_tracked_change_run(paragraph, 'del', txt, st['deletion'], st, tc_counter, defaults)
             elif st['insertion'] is not None:
@@ -1868,19 +2016,25 @@ def _render_inline_nodes(
             else:
                 run = paragraph.add_run(txt)
                 _apply_style_to_run(run, st, defaults=defaults)
+            if comment_ctx is not None:
+                comment_ctx['last_paragraph'] = paragraph
         elif ntype == 'hardBreak':
             paragraph.add_run().add_break()
         elif ntype == 'image':
+            _sync_comments(st['comments'])
             _add_image_to_paragraph(paragraph, node.get('attrs') or {}, max_width_in)
+            if comment_ctx is not None:
+                comment_ctx['last_paragraph'] = paragraph
         elif ntype == 'mathInline':
+            _sync_comments(st['comments'])
             latex = (node.get('attrs') or {}).get('latex') or ''.join(
                 c.get('text', '') for c in node.get('content', [])
             )
             run = paragraph.add_run(latex)
             run.font.name = 'Cambria Math'
             run.italic = True
-
-    _sync_comments([])
+            if comment_ctx is not None:
+                comment_ctx['last_paragraph'] = paragraph
 
 
 def _populate_list(
@@ -1965,6 +2119,65 @@ def _set_cell_shading(tc_pr, fill_hex_no_hash: str):
         )
     else:
         tc_pr.append(shd)
+
+
+def _style_blockquote_paragraph(p):
+    """Apply blockquote left-indent, spacing, and accent left border to ``p``."""
+    p.paragraph_format.left_indent = Inches(0.4)
+    p.paragraph_format.space_before = Pt(4)
+    p.paragraph_format.space_after = Pt(4)
+    p_pr = p._p.get_or_add_pPr()
+    p_bdr = OxmlElement('w:pBdr')
+    left_b = OxmlElement('w:left')
+    left_b.set(qn('w:val'), 'single')
+    left_b.set(qn('w:sz'), '18')
+    left_b.set(qn('w:space'), '8')
+    left_b.set(qn('w:color'), '2563EB')
+    p_bdr.append(left_b)
+    p_pr.append(p_bdr)
+
+
+def _render_code_block_paragraph(p, node: dict):
+    """Render a ProseMirror codeBlock node into paragraph ``p``."""
+    code_text = ''.join(
+        c.get('text', '') for c in (node.get('content') or []) if isinstance(c, dict)
+    )
+    p.paragraph_format.left_indent = Cm(0.5)
+    p.paragraph_format.space_before = Pt(4)
+    p.paragraph_format.space_after = Pt(4)
+    p_pr = p._p.get_or_add_pPr()
+    shd = OxmlElement('w:shd')
+    shd.set(qn('w:val'), 'clear')
+    shd.set(qn('w:color'), 'auto')
+    shd.set(qn('w:fill'), 'F4F4F4')
+    p_pr.append(shd)
+    run = p.add_run(code_text)
+    run.font.name = 'Consolas'
+    run.font.size = Pt(9)
+
+
+def _render_image_block_paragraph(p, attrs: dict, max_width_in: float):
+    """Render a block-level image node into paragraph ``p``."""
+    align = attrs.get('align') or 'center'
+    if align == 'left':
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    elif align == 'right':
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    else:
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _add_image_to_paragraph(p, attrs, max_width_in)
+
+
+def _render_math_block_paragraph(p, node: dict):
+    """Render a display mathBlock node into paragraph ``p``."""
+    attrs = node.get('attrs') or {}
+    latex = attrs.get('latex') or ''.join(
+        c.get('text', '') for c in (node.get('content') or []) if isinstance(c, dict)
+    )
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = p.add_run(latex)
+    run.font.name = 'Cambria Math'
+    run.italic = True
 
 
 def _populate_table(
@@ -2110,26 +2323,74 @@ def _populate_table(
             cell_defaults = None
 
         cell_blocks = cell_node.get('content') or [{'type': 'paragraph'}]
+        initial_p = docx_cell.paragraphs[0] if docx_cell.paragraphs else None
         first_p_used = False
+        cell_width = max_width_in / max_cols
+
+        def _next_cell_paragraph():
+            nonlocal first_p_used
+            if not first_p_used and initial_p is not None:
+                initial_p.text = ''
+                first_p_used = True
+                return initial_p
+            first_p_used = True
+            return docx_cell.add_paragraph()
+
+        def _discard_unused_initial_p():
+            nonlocal first_p_used
+            if not first_p_used and initial_p is not None:
+                parent_el = initial_p._element.getparent()
+                if parent_el is not None:
+                    parent_el.remove(initial_p._element)
+                first_p_used = True
 
         for blk in cell_blocks:
             btype = blk.get('type')
             if btype in ('paragraph', 'heading'):
-                p = docx_cell.paragraphs[0] if not first_p_used else docx_cell.add_paragraph()
-                if not first_p_used:
-                    p.text = ''
-                first_p_used = True
+                p = _next_cell_paragraph()
                 _apply_paragraph_attrs(p, blk.get('attrs'))
                 _render_inline_nodes(
-                    p, blk.get('content') or [], comment_ctx, tc_counter, max_width_in / max_cols, defaults=cell_defaults
+                    p, blk.get('content') or [], comment_ctx, tc_counter, cell_width, defaults=cell_defaults
                 )
+            elif btype == 'blockquote':
+                bq_defaults: Dict[str, Any] = {'italic': True, 'color_rgb': RGBColor(0x55, 0x55, 0x55)}
+                if cell_defaults and cell_defaults.get('bold'):
+                    bq_defaults['bold'] = True
+                for child in blk.get('content') or [{'type': 'paragraph'}]:
+                    if child.get('type') == 'paragraph':
+                        p = _next_cell_paragraph()
+                        _style_blockquote_paragraph(p)
+                        _apply_paragraph_attrs(p, child.get('attrs'))
+                        _render_inline_nodes(
+                            p, child.get('content') or [], comment_ctx, tc_counter, cell_width, defaults=bq_defaults
+                        )
+            elif btype == 'codeBlock':
+                p = _next_cell_paragraph()
+                _render_code_block_paragraph(p, blk)
+            elif btype == 'mathBlock':
+                p = _next_cell_paragraph()
+                _render_math_block_paragraph(p, blk)
+            elif btype == 'image':
+                p = _next_cell_paragraph()
+                _render_image_block_paragraph(p, blk.get('attrs') or {}, cell_width)
             elif btype in ('bulletList', 'orderedList', 'taskList'):
-                _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, max_width_in / max_cols)
-                first_p_used = True
+                before_cnt = len(docx_cell.paragraphs)
+                _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, cell_width)
+                if len(docx_cell.paragraphs) > before_cnt:
+                    _discard_unused_initial_p()
             elif btype == 'table':
+                _close_open_comments(comment_ctx)
                 _populate_table(
-                    docx_cell, blk, comment_ctx, tc_counter, max_width_in / max_cols, accent_hex=accent_hex
+                    docx_cell, blk, comment_ctx, tc_counter, cell_width, accent_hex=accent_hex
                 )
+                _discard_unused_initial_p()
+                # python-docx add_table() appends a mandatory trailing empty <w:p> after <w:tbl>;
+                # reuse it for the next cell block so no blank paragraph is left between table and text.
+                if docx_cell.paragraphs and not docx_cell.paragraphs[-1].text:
+                    initial_p = docx_cell.paragraphs[-1]
+                    first_p_used = False
+
+        _close_open_comments(comment_ctx)
 
 
 def _populate_blocks(
@@ -2165,18 +2426,7 @@ def _populate_blocks(
             for child in node.get('content') or [{'type': 'paragraph'}]:
                 if child.get('type') == 'paragraph':
                     p = doc.add_paragraph()
-                    p.paragraph_format.left_indent = Inches(0.4)
-                    p.paragraph_format.space_before = Pt(4)
-                    p.paragraph_format.space_after = Pt(4)
-                    p_pr = p._p.get_or_add_pPr()
-                    p_bdr = OxmlElement('w:pBdr')
-                    left_b = OxmlElement('w:left')
-                    left_b.set(qn('w:val'), 'single')
-                    left_b.set(qn('w:sz'), '18')
-                    left_b.set(qn('w:space'), '8')
-                    left_b.set(qn('w:color'), '2563EB')
-                    p_bdr.append(left_b)
-                    p_pr.append(p_bdr)
+                    _style_blockquote_paragraph(p)
                     _apply_paragraph_attrs(p, child.get('attrs'))
                     _render_inline_nodes(
                         p,
@@ -2188,22 +2438,8 @@ def _populate_blocks(
                     )
 
         elif ntype == 'codeBlock':
-            code_text = ''.join(
-                c.get('text', '') for c in (node.get('content') or []) if isinstance(c, dict)
-            )
             p = doc.add_paragraph()
-            p.paragraph_format.left_indent = Cm(0.5)
-            p.paragraph_format.space_before = Pt(4)
-            p.paragraph_format.space_after = Pt(4)
-            p_pr = p._p.get_or_add_pPr()
-            shd = OxmlElement('w:shd')
-            shd.set(qn('w:val'), 'clear')
-            shd.set(qn('w:color'), 'auto')
-            shd.set(qn('w:fill'), 'F4F4F4')
-            p_pr.append(shd)
-            run = p.add_run(code_text)
-            run.font.name = 'Consolas'
-            run.font.size = Pt(9)
+            _render_code_block_paragraph(p, node)
 
         elif ntype in ('bulletList', 'orderedList', 'taskList'):
             _populate_list(doc, node, 0, comment_ctx, tc_counter, cur_width)
@@ -2240,27 +2476,17 @@ def _populate_blocks(
 
         elif ntype == 'image':
             p = doc.add_paragraph()
-            align = attrs.get('align') or 'center'
-            if align == 'left':
-                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            elif align == 'right':
-                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            else:
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _add_image_to_paragraph(p, attrs, cur_width)
+            _render_image_block_paragraph(p, attrs, cur_width)
 
         elif ntype == 'mathBlock':
-            latex = attrs.get('latex') or ''.join(
-                c.get('text', '') for c in (node.get('content') or []) if isinstance(c, dict)
-            )
             p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run = p.add_run(latex)
-            run.font.name = 'Cambria Math'
-            run.italic = True
+            _render_math_block_paragraph(p, node)
 
         elif ntype == 'table':
+            _close_open_comments(comment_ctx)
             _populate_table(doc, node, comment_ctx, tc_counter, cur_width, accent_hex=accent_hex)
+
+    _close_open_comments(comment_ctx)
 
 
 def prosemirror_to_docx(payload: dict, output_path: str) -> bool:

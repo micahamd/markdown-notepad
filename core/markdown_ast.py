@@ -67,7 +67,7 @@ _MIME_BY_EXT = {
 }
 
 _INLINE_RE = re.compile(
-    r'(?P<code2>``[^`\n]+``)'
+    r'(?P<code2>``(?:(?!``)[^\n])+``)'
     r'|(?P<code1>`[^`\n]+`)'
     r'|(?P<cstart><!--\s*c:(?P<cstart_id>[A-Za-z0-9_-]+)\s*-->)'
     r'|(?P<cend><!--\s*/c:(?P<cend_id>[A-Za-z0-9_-]+)\s*-->)'
@@ -630,14 +630,19 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
         if m_odiv:
             align_val = m_odiv.group(1).lower()
             inner_lines: List[str] = []
-            trailing = m_odiv.group(2).strip()
-            if trailing:
+            trailing = m_odiv.group(2).lstrip()
+            if trailing.strip():
                 inner_lines.append(trailing)
             i += 1
-            while i < n and lines[i].strip().lower() != '</div>':
-                inner_lines.append(lines[i])
-                i += 1
-            if i < n and lines[i].strip().lower() == '</div>':
+            while i < n:
+                cur_line = lines[i]
+                if cur_line.rstrip().lower().endswith('</div>'):
+                    before = cur_line.rstrip()[:-6]
+                    if before.strip():
+                        inner_lines.append(before)
+                    i += 1
+                    break
+                inner_lines.append(cur_line)
                 i += 1
             inner_blks = _parse_blocks(inner_lines, base_path, active_comments)
             for b in inner_blks:
@@ -931,15 +936,15 @@ def _format_inline_marks(txt: str, marks: List[dict]) -> str:
         out = f'<sup>{out}</sup>'
     if has_sub:
         out = f'<sub>{out}</sub>'
+    css_parts: List[str] = []
     if hl_mark is not None:
         hl_c = _normalize_hex((hl_mark.get('attrs') or {}).get('color'))
         if hl_c and hl_c != '#fef08a':
-            out = f'<span style="background-color:{hl_c}">{out}</span>'
+            css_parts.append(f'background-color:{hl_c}')
         else:
             out = f'=={out}=='
     if ts_mark is not None:
         attrs = ts_mark.get('attrs') or {}
-        css_parts: List[str] = []
         c = _normalize_hex(attrs.get('color'))
         if c:
             css_parts.append(f'color:{c}')
@@ -949,8 +954,8 @@ def _format_inline_marks(txt: str, marks: List[dict]) -> str:
         fs = attrs.get('fontSize')
         if fs:
             css_parts.append(f'font-size:{fs}')
-        if css_parts:
-            out = f'<span style="{";".join(css_parts)}">{out}</span>'
+    if css_parts:
+        out = f'<span style="{";".join(css_parts)}">{out}</span>'
     if link_mark is not None:
         href = str((link_mark.get('attrs') or {}).get('href') or '')
         if href:
@@ -1154,14 +1159,14 @@ def _serialize_blocks_md(
             txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
             line = f'{"#" * level} {txt}'.rstrip()
             align = attrs.get('textAlign')
-            if align in ('center', 'right'):
+            if align in ('center', 'right', 'justify'):
                 line = f'<div align="{align}">{line}</div>'
             out_blocks.append(line)
 
         elif ntype == 'paragraph':
             txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
             align = attrs.get('textAlign')
-            if align in ('center', 'right'):
+            if align in ('center', 'right', 'justify'):
                 txt = f'<div align="{align}">{txt}</div>'
             out_blocks.append(txt)
 

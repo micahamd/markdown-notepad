@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _FENCE_OPEN_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\n]*)$')
 _TOKEN_RE = re.compile(r'\S+|\s+')
+_REWRITE_FENCE_LABELS = {'markdown', 'md', 'text', 'txt', 'rewrite', 'document', 'prose'}
 
 
 def _find_fenced_blocks(lines: List[str]) -> List[Tuple[int, int, str, str]]:
@@ -27,15 +28,37 @@ def _find_fenced_blocks(lines: List[str]) -> List[Tuple[int, int, str, str]]:
                 i += 1
                 continue
             close_re = re.compile(rf'^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$')
+            track_nested = info in _REWRITE_FENCE_LABELS
+            nested_stack: List[Tuple[re.Pattern, str]] = []
             start = i
             i += 1
             body_lines: List[str] = []
             closed = False
             while i < n:
-                if close_re.match(lines[i]):
-                    closed = True
-                    break
-                body_lines.append(lines[i])
+                line = lines[i]
+                if nested_stack:
+                    if nested_stack[-1][0].match(line):
+                        nested_stack.pop()
+                        body_lines.append(line)
+                        i += 1
+                        continue
+                else:
+                    if close_re.match(line):
+                        closed = True
+                        break
+                if track_nested and (not nested_stack or nested_stack[-1][1] in _REWRITE_FENCE_LABELS):
+                    inner_m = _FENCE_OPEN_RE.match(line)
+                    if inner_m:
+                        in_fence = inner_m.group(1)
+                        in_char = in_fence[0]
+                        in_len = len(in_fence)
+                        in_info = (inner_m.group(2) or '').strip().lower()
+                        if in_info and not (in_char == '`' and '`' in in_info):
+                            in_close_re = re.compile(
+                                rf'^[ \t]*{re.escape(in_char)}{{{in_len},}}[ \t]*$'
+                            )
+                            nested_stack.append((in_close_re, in_info))
+                body_lines.append(line)
                 i += 1
             if closed:
                 blocks.append((start, i, info, '\n'.join(body_lines)))
@@ -97,8 +120,7 @@ def extract_ai_rewrite_text(ai_response: str) -> str:
         # Pure single-fence wrapper or brief intro/outro around a labeled rewrite fence
         if not non_empty_outside:
             return body.strip()
-        rewrite_labels = {'markdown', 'md', 'text', 'txt', 'rewrite', 'document', 'prose'}
-        if info in rewrite_labels and len(non_empty_outside) <= 3 and len(body.strip()) >= len(text) * 0.4:
+        if info in _REWRITE_FENCE_LABELS and len(non_empty_outside) <= 3 and len(body.strip()) >= len(text) * 0.4:
             return body.strip()
 
     return text
@@ -174,7 +196,11 @@ def _normalize_comment_action(raw: Any) -> Optional[Dict[str, Any]]:
         if not cid:
             return None
         resolved = raw.get('resolved', True)
-        return {'action': 'resolve', 'comment_id': cid, 'resolved': bool(resolved)}
+        if isinstance(resolved, str):
+            resolved = resolved.strip().lower() in ('true', '1', 'yes')
+        else:
+            resolved = bool(resolved)
+        return {'action': 'resolve', 'comment_id': cid, 'resolved': resolved}
     if act == 'reopen':
         if not cid:
             return None

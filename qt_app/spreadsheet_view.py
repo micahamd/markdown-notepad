@@ -61,6 +61,7 @@ from spreadsheet_tab import (  # noqa: E402
     col_index_to_letter,
     col_letter_to_index,
     parse_cell_ref,
+    shift_formula_references,
 )
 
 
@@ -75,6 +76,8 @@ def format_cell_display(val: Any, style: Optional[Dict[str, Any]] = None) -> str
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         if fmt == "currency":
             dp = int(dec_places) if isinstance(dec_places, int) and dec_places >= 0 else 2
+            if val < 0:
+                return f"-${abs(val):,.{dp}f}"
             return f"${val:,.{dp}f}"
         if fmt == "percent":
             dp = int(dec_places) if isinstance(dec_places, int) and dec_places >= 0 else 1
@@ -86,7 +89,8 @@ def format_cell_display(val: Any, style: Optional[Dict[str, Any]] = None) -> str
         if isinstance(val, float):
             if val.is_integer():
                 return str(int(val))
-            return f"{val:.4f}".rstrip("0").rstrip(".")
+            formatted = f"{val:.4f}".rstrip("0").rstrip(".")
+            return "0" if formatted == "-0" else formatted
         return str(val)
 
     return str(val)
@@ -443,6 +447,113 @@ class FormulaTableModel(QAbstractTableModel):
         self._push_undo(snap_before)
         self.sheetModified.emit()
 
+    def sort_by_column(
+        self,
+        active_col: int,
+        ascending: bool = True,
+        bounds: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+        freeze_top_row: bool = False,
+    ) -> bool:
+        """Sort rows on *active_col* while preserving row integrity, styles, and undo history."""
+        if bounds is not None and bounds[1][0] > bounds[0][0]:
+            (sort_start_r, col_min), (sort_end_r, col_max) = bounds
+            col_span = (col_min, col_max)
+        else:
+            populated = list(self.engine.raw_cells.keys())
+            if not populated:
+                return False
+            sort_start_r = min(r for r, _ in populated)
+            sort_end_r = max(r for r, _ in populated)
+            col_span = (min(c for _, c in populated), max(c for _, c in populated))
+
+        if sort_end_r <= sort_start_r:
+            return False
+
+        if not (col_span[0] <= active_col <= col_span[1]):
+            col_span = (min(col_span[0], active_col), max(col_span[1], active_col))
+
+        has_header = False
+        if freeze_top_row and sort_start_r == 0:
+            has_header = True
+        else:
+            v0 = self.engine.get_value(sort_start_r, active_col)
+            v1 = self.engine.get_value(sort_start_r + 1, active_col)
+            st0 = self.engine.cell_styles.get((sort_start_r, active_col), {})
+            if st0.get("bold", False):
+                has_header = True
+            elif isinstance(v0, str) and not isinstance(v1, str):
+                has_header = True
+
+        first_data_r = sort_start_r + 1 if has_header else sort_start_r
+        if sort_end_r <= first_data_r:
+            return False
+
+        rows_data = []
+        for r in range(first_data_r, sort_end_r + 1):
+            val = self.engine.get_value(r, active_col)
+            raw_map = {c: self.engine.get_raw(r, c) for c in range(col_span[0], col_span[1] + 1)}
+            style_map = {
+                c: dict(self.engine.cell_styles.get((r, c), {}))
+                for c in range(col_span[0], col_span[1] + 1)
+            }
+            rows_data.append((r, val, raw_map, style_map))
+
+        def _sort_key(item):
+            v = item[1]
+            if isinstance(v, bool):
+                return (1, 0.0, "true" if v else "false")
+            if isinstance(v, (int, float)):
+                return (0, float(v), "")
+            if isinstance(v, str):
+                s = v.strip().replace("$", "").replace(",", "")
+                if s.endswith("%"):
+                    try:
+                        return (0, float(s[:-1].strip()) / 100.0, "")
+                    except ValueError:
+                        pass
+                try:
+                    return (0, float(s), "")
+                except ValueError:
+                    pass
+            return (1, 0.0, str(v).lower())
+
+        non_blank = [it for it in rows_data if it[1] is not None and it[1] != ""]
+        blank_rows = [it for it in rows_data if it[1] is None or it[1] == ""]
+        rows_sorted = sorted(non_blank, key=_sort_key, reverse=not ascending) + blank_rows
+
+        if all(orig_r == first_data_r + idx for idx, (orig_r, _, _, _) in enumerate(rows_sorted)):
+            return False
+
+        snap_before = self._snapshot()
+        new_cells = dict(self.engine.raw_cells)
+        new_styles = {k: dict(v) for k, v in self.engine.cell_styles.items()}
+
+        for target_idx, (orig_r, _, raw_map, style_map) in enumerate(rows_sorted):
+            target_r = first_data_r + target_idx
+            dr = target_r - orig_r
+            for c in range(col_span[0], col_span[1] + 1):
+                raw_val = raw_map.get(c, "")
+                if isinstance(raw_val, str) and raw_val.startswith("=") and dr != 0:
+                    shifted_val = shift_formula_references(raw_val, dr, 0)
+                else:
+                    shifted_val = raw_val
+                if shifted_val == "" or shifted_val is None:
+                    new_cells.pop((target_r, c), None)
+                else:
+                    new_cells[(target_r, c)] = shifted_val
+                if style_map.get(c):
+                    new_styles[(target_r, c)] = dict(style_map[c])
+                else:
+                    new_styles.pop((target_r, c), None)
+
+        self.engine.raw_cells = new_cells
+        self.engine.cell_styles = new_styles
+        self.engine.recalculate_all()
+        self._push_undo(snap_before)
+        self._emit_all_data_changed()
+        self.sheetModified.emit()
+        return True
+
 
 # =============================================================================
 # AI Spreadsheet Patch Confirmation Dialog
@@ -661,6 +772,9 @@ class QtSpreadsheetTab(QWidget):
     modifiedChanged = Signal(bool)
     selectionInfoChanged = Signal(str)
 
+    DEFAULT_COL_WIDTH = 92
+    DEFAULT_ROW_HEIGHT = 24
+
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.file_path: Optional[str] = None
@@ -669,6 +783,9 @@ class QtSpreadsheetTab(QWidget):
         self._is_dark: bool = False
         self._accent: Optional[str] = None
         self._separators: List[QLabel] = []
+        self._clipboard_origin: Optional[Tuple[int, int]] = None
+        self._clipboard_text: str = ""
+        self._clipboard_is_cut: bool = False
 
         self.model = FormulaTableModel(rows=200, cols=26, parent=self)
         self.model.sheetModified.connect(self._on_model_modified)
@@ -755,6 +872,16 @@ class QtSpreadsheetTab(QWidget):
 
         self._add_vsep(tb)
 
+        sort_az_btn = self._tb_btn("Sort A-Z", "Sort rows ascending by active column")
+        sort_az_btn.clicked.connect(lambda: self.sort_active_column(ascending=True))
+        tb.addWidget(sort_az_btn)
+
+        sort_za_btn = self._tb_btn("Sort Z-A", "Sort rows descending by active column")
+        sort_za_btn.clicked.connect(lambda: self.sort_active_column(ascending=False))
+        tb.addWidget(sort_za_btn)
+
+        self._add_vsep(tb)
+
         copy_md_btn = self._tb_btn("Copy Markdown Table", "Copy sheet as a Markdown table")
         copy_md_btn.clicked.connect(self._copy_markdown_table)
         tb.addWidget(copy_md_btn)
@@ -782,14 +909,46 @@ class QtSpreadsheetTab(QWidget):
 
         root.addLayout(fx_row)
 
+        # ---- Inline Find Bar (Ctrl+F) ----------------------------------
+        self.find_bar = QWidget(self)
+        find_layout = QHBoxLayout(self.find_bar)
+        find_layout.setContentsMargins(0, 2, 0, 2)
+        find_layout.setSpacing(6)
+
+        self._find_label = QLabel("Find:", self.find_bar)
+        find_layout.addWidget(self._find_label)
+
+        self.find_input = QLineEdit(self.find_bar)
+        self.find_input.setPlaceholderText("Find value or formula...")
+        self.find_input.returnPressed.connect(self._find_next)
+        self.find_input.installEventFilter(self)
+        find_layout.addWidget(self.find_input, 1)
+
+        self.find_next_btn = QPushButton("Find Next", self.find_bar)
+        self.find_next_btn.clicked.connect(self._find_next)
+        find_layout.addWidget(self.find_next_btn)
+
+        self.find_status_label = QLabel("", self.find_bar)
+        find_layout.addWidget(self.find_status_label)
+
+        self.find_close_btn = QToolButton(self.find_bar)
+        self.find_close_btn.setText("×")
+        self.find_close_btn.setToolTip("Close Find Bar (Esc)")
+        self.find_close_btn.setAutoRaise(True)
+        self.find_close_btn.clicked.connect(self.hide_find_bar)
+        find_layout.addWidget(self.find_close_btn)
+
+        self.find_bar.setVisible(False)
+        root.addWidget(self.find_bar)
+
         # ---- Main QTableView Grid --------------------------------------
         self.table_view = _SpreadsheetTableView(self)
         self.table_view.setModel(self.model)
         self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table_view.setAlternatingRowColors(False)
-        self.table_view.horizontalHeader().setDefaultSectionSize(92)
-        self.table_view.verticalHeader().setDefaultSectionSize(24)
+        self.table_view.horizontalHeader().setDefaultSectionSize(self.DEFAULT_COL_WIDTH)
+        self.table_view.verticalHeader().setDefaultSectionSize(self.DEFAULT_ROW_HEIGHT)
         self.table_view.horizontalHeader().setSectionsClickable(True)
         self.table_view.verticalHeader().setSectionsClickable(True)
 
@@ -856,11 +1015,15 @@ class QtSpreadsheetTab(QWidget):
             self._fx_badge.setStyleSheet("color: #64748b; font-style: italic; font-weight: bold;")
             sep_style = "color: #cbd5e1; padding: 0px 2px;"
         if acc:
-            self.formula_edit.setStyleSheet(
-                f"QLineEdit:focus {{ border: 1px solid {acc}; }}"
-            )
+            focus_css = f"QLineEdit:focus {{ border: 1px solid {acc}; }}"
+            self.formula_edit.setStyleSheet(focus_css)
+            self.find_input.setStyleSheet(focus_css)
         else:
             self.formula_edit.setStyleSheet("")
+            self.find_input.setStyleSheet("")
+        self.find_status_label.setStyleSheet(
+            "color: #94a3b8;" if self._is_dark else "color: #64748b;"
+        )
         for sep in self._separators:
             sep.setStyleSheet(sep_style)
 
@@ -871,10 +1034,9 @@ class QtSpreadsheetTab(QWidget):
         layout.addWidget(sep)
 
     def _setup_shortcuts(self) -> None:
-        undo_sc = QShortcut(QKeySequence.StandardKey.Undo, self)
-        undo_sc.activated.connect(self.undo)
-        redo_sc = QShortcut(QKeySequence.StandardKey.Redo, self)
-        redo_sc.activated.connect(self.redo)
+        find_sc = QShortcut(QKeySequence.StandardKey.Find, self)
+        find_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        find_sc.activated.connect(self.show_find_bar)
 
     def _select_initial_cell(self) -> None:
         idx = self.model.index(0, 0)
@@ -885,12 +1047,60 @@ class QtSpreadsheetTab(QWidget):
     # --------------------------------------------------------- Selection & Formula Bar
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self.formula_edit and event.type() == QEvent.Type.KeyPress:
-            if event.key() == Qt.Key.Key_Escape:
+        if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            if obj is self.formula_edit:
                 self._sync_formula_bar_from_current()
                 self.table_view.setFocus()
                 return True
+            if obj is self.find_input:
+                self.hide_find_bar()
+                return True
         return super().eventFilter(obj, event)
+
+    def show_find_bar(self) -> None:
+        """Show and focus the inline Find Bar."""
+        self.find_bar.setVisible(True)
+        self.find_input.setFocus()
+        self.find_input.selectAll()
+
+    def hide_find_bar(self) -> None:
+        """Hide the inline Find Bar and return focus to the table grid."""
+        self.find_bar.setVisible(False)
+        self.find_status_label.setText("")
+        self.table_view.setFocus()
+
+    def _find_next(self) -> None:
+        """Jump to the next populated cell whose display value or raw formula matches query."""
+        query = self.find_input.text().strip().lower()
+        if not query:
+            self.find_status_label.setText("")
+            return
+
+        matches: List[Tuple[int, int]] = []
+        for r, c in sorted(self.engine.raw_cells.keys()):
+            raw = self.engine.get_raw(r, c).lower()
+            val = self.engine.get_value(r, c)
+            st = self.engine.cell_styles.get((r, c), {})
+            disp = format_cell_display(val, st).lower()
+            if query in disp or query in raw:
+                matches.append((r, c))
+
+        if not matches:
+            self.find_status_label.setText("No match")
+            return
+
+        cur = self.table_view.currentIndex()
+        cur_pos = (cur.row(), cur.column()) if cur.isValid() else (-1, -1)
+        target = next((coord for coord in matches if coord > cur_pos), None)
+        wrapped = False
+        if target is None:
+            target = matches[0]
+            wrapped = True
+
+        self._restore_current_cell(target[0], target[1])
+        self.table_view.scrollTo(self.model.index(target[0], target[1]))
+        ref = cell_to_ref(target[0], target[1])
+        self.find_status_label.setText(f"{ref} (wrapped)" if wrapped else ref)
 
     def _selected_coords(self) -> List[Tuple[int, int]]:
         sel_model = self.table_view.selectionModel()
@@ -985,25 +1195,64 @@ class QtSpreadsheetTab(QWidget):
         if color.isValid():
             self._apply_style("fg", color.name())
 
+    def _restore_current_cell(self, row: int, col: int) -> None:
+        """Restore active index and selection to *(row, col)* and re-sync the formula bar."""
+        r = max(0, min(self.model.rowCount() - 1, row))
+        c = max(0, min(self.model.columnCount() - 1, col))
+        idx = self.model.index(r, c)
+        self.table_view.setCurrentIndex(idx)
+        sel_model = self.table_view.selectionModel()
+        if sel_model is not None:
+            sel_model.select(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self._sync_formula_bar_from_current()
+        self._emit_selection_info()
+
     def _insert_row_below(self) -> None:
         cur = self.table_view.currentIndex()
         r = cur.row() if cur.isValid() else (self.model.rowCount() - 1)
+        c = cur.column() if cur.isValid() else 0
         self.model.structural_edit("row", r + 1, 1)
+        self._restore_current_cell(r, c)
 
     def _delete_selected_rows(self) -> None:
+        cur = self.table_view.currentIndex()
+        r = cur.row() if cur.isValid() else 0
+        c = cur.column() if cur.isValid() else 0
         (min_r, _), (max_r, _) = self._selected_bounds()
         count = max_r - min_r + 1
         self.model.structural_edit("row", min_r, -count)
+        target_r = r if r < min_r else (min_r if r <= max_r else r - count)
+        self._restore_current_cell(target_r, c)
 
     def _insert_col_right(self) -> None:
         cur = self.table_view.currentIndex()
+        r = cur.row() if cur.isValid() else 0
         c = cur.column() if cur.isValid() else (self.model.columnCount() - 1)
         self.model.structural_edit("col", c + 1, 1)
+        self._restore_current_cell(r, c)
 
     def _delete_selected_cols(self) -> None:
+        cur = self.table_view.currentIndex()
+        r = cur.row() if cur.isValid() else 0
+        c = cur.column() if cur.isValid() else 0
         (_, min_c), (_, max_c) = self._selected_bounds()
         count = max_c - min_c + 1
         self.model.structural_edit("col", min_c, -count)
+        target_c = c if c < min_c else (min_c if c <= max_c else c - count)
+        self._restore_current_cell(r, target_c)
+
+    def sort_active_column(self, ascending: bool = True) -> bool:
+        """Sort rows on the active column ascending (*A-Z*) or descending (*Z-A*)."""
+        cur = self.table_view.currentIndex()
+        active_col = cur.column() if cur.isValid() else 0
+        bounds = self._selected_bounds()
+        freeze_top = bool(self.meta.get("freeze_top_row", False))
+        return self.model.sort_by_column(
+            active_col=active_col,
+            ascending=ascending,
+            bounds=bounds,
+            freeze_top_row=freeze_top,
+        )
 
     def _copy_markdown_table(self) -> None:
         md = engine_to_markdown_table(
@@ -1011,9 +1260,11 @@ class QtSpreadsheetTab(QWidget):
             max_rows=self.model.rowCount(),
             max_cols=self.model.columnCount(),
         )
+        if not md:
+            return
         cb = QApplication.clipboard()
         if cb is not None:
-            cb.setText(md or "")
+            cb.setText(md)
 
     # --------------------------------------------------------- Clipboard & Undo
 
@@ -1034,12 +1285,17 @@ class QtSpreadsheetTab(QWidget):
         for r in range(min_r, max_r + 1):
             row_vals = [self.engine.get_raw(r, c) for c in range(min_c, max_c + 1)]
             lines.append("\t".join(row_vals))
+        copied_text = "\n".join(lines)
+        self._clipboard_origin = (min_r, min_c)
+        self._clipboard_text = copied_text
+        self._clipboard_is_cut = False
         cb = QApplication.clipboard()
         if cb is not None:
-            cb.setText("\n".join(lines))
+            cb.setText(copied_text)
 
     def _cut_selection(self) -> None:
         self._copy_selection()
+        self._clipboard_is_cut = True
         self._clear_selected_cells()
 
     def _paste_clipboard(self) -> None:
@@ -1049,14 +1305,66 @@ class QtSpreadsheetTab(QWidget):
         text = cb.text()
         if not text:
             return
+        norm_text = text.replace("\r\n", "\n")
         cur = self.table_view.currentIndex()
         start_r = cur.row() if cur.isValid() else 0
         start_c = cur.column() if cur.isValid() else 0
+
+        is_internal_copy = (
+            self._clipboard_origin is not None
+            and norm_text == self._clipboard_text
+            and not self._clipboard_is_cut
+        )
+        rows_lines = norm_text.split("\n")
         updates: Dict[Tuple[int, int], str] = {}
-        for r_off, line in enumerate(text.splitlines()):
-            for c_off, val in enumerate(line.split("\t")):
-                updates[(start_r + r_off, start_c + c_off)] = val
+
+        if is_internal_copy and len(rows_lines) == 1 and "\t" not in rows_lines[0]:
+            coords = self._selected_coords()
+            src_r, src_c = self._clipboard_origin
+            raw_val = rows_lines[0]
+            if len(coords) > 1:
+                for r, c in coords:
+                    val = (
+                        shift_formula_references(raw_val, r - src_r, c - src_c)
+                        if raw_val.startswith("=")
+                        else raw_val
+                    )
+                    updates[(r, c)] = val
+            else:
+                dr = start_r - src_r
+                dc = start_c - src_c
+                val = (
+                    shift_formula_references(raw_val, dr, dc)
+                    if raw_val.startswith("=") and (dr != 0 or dc != 0)
+                    else raw_val
+                )
+                updates[(start_r, start_c)] = val
+        else:
+            if is_internal_copy:
+                dr = start_r - self._clipboard_origin[0]
+                dc = start_c - self._clipboard_origin[1]
+            else:
+                dr, dc = 0, 0
+            for r_off, line in enumerate(rows_lines):
+                for c_off, val in enumerate(line.split("\t")):
+                    if isinstance(val, str) and val.startswith("=") and (dr != 0 or dc != 0):
+                        val = shift_formula_references(val, dr, dc)
+                    updates[(start_r + r_off, start_c + c_off)] = val
+
+        if self._clipboard_is_cut and norm_text == self._clipboard_text:
+            self._clipboard_is_cut = False
         self.model.set_cells_batch(updates)
+
+    def _reset_header_sizes(self) -> None:
+        """Reset all horizontal and vertical header section sizes to defaults."""
+        h_hdr = self.table_view.horizontalHeader()
+        v_hdr = self.table_view.verticalHeader()
+        h_hdr.setDefaultSectionSize(self.DEFAULT_COL_WIDTH)
+        v_hdr.setDefaultSectionSize(self.DEFAULT_ROW_HEIGHT)
+        for c in range(self.model.columnCount()):
+            h_hdr.resizeSection(c, self.DEFAULT_COL_WIDTH)
+        for r in range(self.model.rowCount()):
+            v_hdr.resizeSection(r, self.DEFAULT_ROW_HEIGHT)
 
     # --------------------------------------------------------- Public File & AI API
 
@@ -1074,6 +1382,7 @@ class QtSpreadsheetTab(QWidget):
         self.meta = dict(meta or {})
         self.file_path = filepath
         self.model.reset_sheet(engine, rows=rows, cols=cols)
+        self._reset_header_sizes()
 
         # Apply saved column widths / row heights
         h_hdr = self.table_view.horizontalHeader()
@@ -1133,6 +1442,8 @@ class QtSpreadsheetTab(QWidget):
         self.file_path = None
         self.meta = {}
         self.model.reset_sheet(FormulaEngine(), rows=rows, cols=cols)
+        self._reset_header_sizes()
+        self.find_status_label.setText("")
         self._modified = False
         self.modifiedChanged.emit(False)
         self._select_initial_cell()

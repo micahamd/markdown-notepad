@@ -10,7 +10,7 @@ import mimetypes
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Ensure project root is importable when running `python qt_app/main.py` directly.
 _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
@@ -18,8 +18,9 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -42,7 +43,9 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSlider,
     QSpinBox,
+    QTableView,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -321,6 +324,8 @@ class NoteProcessorWindow(QMainWindow):
         self._tab_outlines: Dict[int, list] = {}
         self._tab_stats: Dict[int, dict] = {}
         self._import_workers: List[_DocumentImportWorker] = []
+        self._exporting_tabs: Set[int] = set()
+        self._session_loaded: bool = False
         self._theme_apply_pending: bool = False
         self._active_processes: Dict[str, str] = {}
         self._active_context_menu: Optional[QMenu] = None
@@ -413,7 +418,7 @@ class NoteProcessorWindow(QMainWindow):
         act_new_doc.triggered.connect(lambda: self.new_document_tab())
         file_menu.addAction(act_new_doc)
 
-        act_new_sheet = QAction("New &Spreadsheet", self)
+        act_new_sheet = QAction("New Spr&eadsheet", self)
         act_new_sheet.setShortcut(QKeySequence("Ctrl+Shift+N"))
         act_new_sheet.triggered.connect(lambda: self.new_spreadsheet_tab())
         file_menu.addAction(act_new_sheet)
@@ -485,7 +490,7 @@ class NoteProcessorWindow(QMainWindow):
         act_find.triggered.connect(lambda: self._handle_action("find_replace", None))
         edit_menu.addAction(act_find)
 
-        act_clear_fmt = QAction("Clear &Formatting", self)
+        act_clear_fmt = QAction("&Clear Formatting", self)
         act_clear_fmt.triggered.connect(lambda: self._handle_command("clearFormatting", None))
         edit_menu.addAction(act_clear_fmt)
 
@@ -503,7 +508,7 @@ class NoteProcessorWindow(QMainWindow):
         insert_menu.addAction("&Picture...", lambda: self._handle_action("insert_image", None))
         insert_menu.addSeparator()
         insert_menu.addAction("Page &Break", lambda: self._handle_action("insert_page_break", None))
-        sec_break_menu = insert_menu.addMenu("&Section Break")
+        sec_break_menu = insert_menu.addMenu("Se&ction Break")
         sec_break_menu.addAction(
             "Next Page (&Portrait)",
             lambda: self._handle_action("insert_section_break", "portrait"),
@@ -556,11 +561,11 @@ class NoteProcessorWindow(QMainWindow):
         review_menu.addSeparator()
         review_menu.addAction("&Accept Change", lambda: self._handle_action("accept_change", None))
         review_menu.addAction("&Reject Change", lambda: self._handle_action("reject_change", None))
-        review_menu.addAction("Accept &All Changes", lambda: self._handle_action("accept_all_changes", None))
+        review_menu.addAction("Accept All Chan&ges", lambda: self._handle_action("accept_all_changes", None))
         review_menu.addAction("Reject A&ll Changes", lambda: self._handle_action("reject_all_changes", None))
         review_menu.addSeparator()
 
-        self.act_view_comments = QAction("Comments && &Track Changes Pane", self)
+        self.act_view_comments = QAction("Comment&s && Track Changes Pane", self)
         self.act_view_comments.setCheckable(True)
         self.act_view_comments.triggered.connect(
             lambda checked: self._handle_action("toggle_comments_dock", bool(checked))
@@ -612,7 +617,7 @@ class NoteProcessorWindow(QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction("Toggle &Light / Dark Theme", lambda: self._handle_action("toggle_theme", None))
 
-        theme_sub = view_menu.addMenu("Theme &Preset")
+        theme_sub = view_menu.addMenu("&Theme Preset")
         self._theme_preset_menu = theme_sub
         self._rebuild_theme_preset_menu()
 
@@ -628,16 +633,16 @@ class NoteProcessorWindow(QMainWindow):
             lambda: self._handle_action("toggle_ai_dock", not self.ai_dock.isVisible()),
         )
         ai_menu.addAction(
-            "&Suggest Selection Rewrite (Track Changes)",
+            "Suggest Selection Re&write (Track Changes)",
             lambda: self._handle_action("ai_suggest_rewrite", None),
         )
-        ai_menu.addAction("AI &Settings...", lambda: self._handle_action("ai_settings", None))
+        ai_menu.addAction("AI S&ettings...", lambda: self._handle_action("ai_settings", None))
         ai_menu.addSeparator()
         ai_menu.addAction("&Read Selection Aloud", lambda: self._handle_action("tts_read_selection", None))
         ai_menu.addAction("Read &Document Aloud", lambda: self._handle_action("tts_read_doc", None))
         ai_menu.addAction("Read Last &AI Reply", lambda: self._handle_action("tts_read_ai", None))
         ai_menu.addAction("&Stop Dictation", lambda: self._handle_action("tts_stop", None))
-        ai_menu.addAction("&Dictation Properties...", lambda: self._handle_action("tts_properties", None))
+        ai_menu.addAction("Dictation &Properties...", lambda: self._handle_action("tts_properties", None))
 
         # ---- Help Menu ----
         help_menu = mb.addMenu("&Help")
@@ -681,7 +686,7 @@ class NoteProcessorWindow(QMainWindow):
         )
         self.view_mode_badge_btn.setStyleSheet(
             "QPushButton { border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; "
-            "padding: 1px 8px; background: transparent; color: inherit; } "
+            "padding: 1px 8px; background: transparent; } "
             "QPushButton:hover { background: rgba(255,255,255,0.14); }"
         )
         self.view_mode_badge_btn.clicked.connect(
@@ -998,6 +1003,13 @@ class NoteProcessorWindow(QMainWindow):
         tab.contextMenuRequested.connect(
             lambda pos, t=tab: self._show_word_context_menu(t, pos)
         )
+        if hasattr(tab, "fileUrlsDropped"):
+            tab.fileUrlsDropped.connect(self._on_file_urls_dropped)
+
+    def _on_file_urls_dropped(self, paths: list) -> None:
+        for path in paths or []:
+            if isinstance(path, str) and path and os.path.isfile(path):
+                self.open_file(path)
 
     def _wire_sheet_tab(self, tab: QtSpreadsheetTab) -> None:
         tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
@@ -1272,6 +1284,7 @@ class NoteProcessorWindow(QMainWindow):
 
         self.set_process_activity("export", False, f"Saved {os.path.basename(out_path)}")
 
+        old_key = tab.file_path or tab.source_file_path or f"untitled:{id(tab)}"
         tab.file_path = out_path
         tab.source_file_path = out_path
         tab.tab_title = os.path.basename(out_path)
@@ -1280,6 +1293,8 @@ class NoteProcessorWindow(QMainWindow):
         self._refresh_tab_title(tab)
         self._update_format_badge(tab)
         self._add_recent_file(out_path)
+        if old_key != out_path and hasattr(self.ai_dock, "migrate_document_key"):
+            self.ai_dock.migrate_document_key(old_key, out_path)
         self.ai_dock.on_active_document_changed(out_path, is_spreadsheet=False)
         self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return True
@@ -1307,13 +1322,17 @@ class NoteProcessorWindow(QMainWindow):
             else:
                 out_path += ".xlsx"
 
+        old_key = tab.file_path or f"sheet:{id(tab)}"
         ok = tab.save_file(out_path)
         if ok:
             tab.tab_title = os.path.basename(out_path)  # type: ignore[attr-defined]
             self._refresh_tab_title(tab)
             self._update_format_badge(tab)
             self._add_recent_file(out_path)
-            self.ai_dock.on_active_document_changed(out_path, is_spreadsheet=True)
+            new_key = tab.file_path or out_path
+            if old_key != new_key and hasattr(self.ai_dock, "migrate_document_key"):
+                self.ai_dock.migrate_document_key(old_key, new_key)
+            self.ai_dock.on_active_document_changed(new_key, is_spreadsheet=True)
             self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return ok
 
@@ -1341,7 +1360,12 @@ class NoteProcessorWindow(QMainWindow):
         if not out_path.lower().endswith(".pdf"):
             out_path += ".pdf"
 
+        doc_id = id(doc)
+
         def _on_pdf_done(finished_path: str, success: bool) -> None:
+            self._exporting_tabs.discard(doc_id)
+            if doc._is_closed:
+                return
             if success:
                 self.set_process_activity(
                     "export", False, f"Exported PDF: {os.path.basename(finished_path)}"
@@ -1350,6 +1374,7 @@ class NoteProcessorWindow(QMainWindow):
                 self.set_process_activity("export", False, "")
                 QMessageBox.warning(self, "Export PDF Failed", f"Could not write PDF to:\n{finished_path}")
 
+        self._exporting_tabs.add(doc_id)
         self.set_process_activity("export", True, "Exporting PDF...")
         doc.export_pdf(out_path, callback=_on_pdf_done)
 
@@ -1447,6 +1472,10 @@ class NoteProcessorWindow(QMainWindow):
         if isinstance(widget, WordDocumentTab):
             self._tab_outlines.pop(id(widget), None)
             self._tab_stats.pop(id(widget), None)
+            if id(widget) in self._exporting_tabs:
+                self._exporting_tabs.discard(id(widget))
+                if not self._exporting_tabs:
+                    self.set_process_activity("export", False, "")
             widget._mark_closed()
         self.tab_widget.removeTab(index)
         widget.deleteLater()
@@ -1456,8 +1485,14 @@ class NoteProcessorWindow(QMainWindow):
             self.format_badge_label.setText("—")
             self._update_tc_badge(False, 0)
             self.navigator_dock.update_outline([])
+            self.navigator_dock.update_stats({})
             self.comments_dock.update_comments([])
             self.comments_dock.update_track_changes([])
+            self.comments_dock.set_track_changes_enabled(False)
+            if hasattr(self.comments_dock, "reset_selection_state"):
+                self.comments_dock.reset_selection_state()
+            self.ribbon.syncSelectionState({"trackChangesEnabled": False})
+            self._sync_dock_ui_state(source_split=False)
             self.ai_dock.on_active_document_changed(None, is_spreadsheet=False)
             self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
 
@@ -1465,6 +1500,8 @@ class NoteProcessorWindow(QMainWindow):
         tab = self._current_tab()
         if tab is None:
             return
+        if hasattr(self.comments_dock, "reset_selection_state"):
+            self.comments_dock.reset_selection_state()
         self._refresh_tab_title(tab)
         self._update_format_badge(tab)
 
@@ -1475,6 +1512,7 @@ class NoteProcessorWindow(QMainWindow):
             self.ribbon.syncViewMode(view_mode)
             self._sync_status_view_mode(view_mode)
             self.ribbon.syncPageSetup(tab._page_setup)
+            self.settings["zoom_pct"] = int(tab._zoom_pct)
             self.ribbon.syncZoom(tab._zoom_pct)
             self._sync_status_zoom_widgets(tab._zoom_pct)
             self.ribbon.syncDockToggles(source_split=tab.source_pane.isVisible())
@@ -1501,8 +1539,12 @@ class NoteProcessorWindow(QMainWindow):
             self.stats_label.setText("Spreadsheet Ready")
             self._update_tc_badge(False, 0)
             self.navigator_dock.update_outline([])
+            self.navigator_dock.update_stats({})
             self.comments_dock.update_comments([])
             self.comments_dock.update_track_changes([])
+            self.comments_dock.set_track_changes_enabled(False)
+            self.ribbon.syncSelectionState({"trackChangesEnabled": False})
+            self._sync_dock_ui_state(source_split=False)
             doc_key = tab.file_path or f"sheet:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=True)
 
@@ -1521,6 +1563,23 @@ class NoteProcessorWindow(QMainWindow):
     # ------------------------------------------------------------------ Word & Sheet Signal Handlers
 
     def _on_word_selection_state(self, tab: WordDocumentTab, state: dict) -> None:
+        cur_page = state.get("currentPage") if isinstance(state, dict) else None
+        total_pages = state.get("pageCount") if isinstance(state, dict) else None
+        if cur_page is not None or total_pages is not None:
+            cached = dict(self._tab_stats.get(id(tab)) or {})
+            if total_pages is not None:
+                try:
+                    cached["pages"] = max(1, int(total_pages))
+                except (TypeError, ValueError):
+                    pass
+            if cur_page is not None:
+                try:
+                    pages_bound = max(1, int(cached.get("pages") or 1))
+                    cached["currentPage"] = max(1, min(pages_bound, int(cur_page)))
+                except (TypeError, ValueError):
+                    pass
+            self._tab_stats[id(tab)] = cached
+
         if tab is not self._current_word_tab():
             return
         self.ribbon.syncSelectionState(state)
@@ -1529,6 +1588,16 @@ class NoteProcessorWindow(QMainWindow):
         self.comments_dock.set_track_changes_enabled(tc_on)
         self._update_tc_badge(tc_on, len(tab._track_changes))
 
+        if cur_page is not None or total_pages is not None:
+            cached = self._tab_stats.get(id(tab)) or {}
+            words = int(cached.get("words") or 0)
+            chars = int(cached.get("chars") or 0)
+            pages = max(1, int(cached.get("pages") or 1))
+            cp = max(1, min(pages, int(cached.get("currentPage") or 1)))
+            self.stats_label.setText(
+                f"Page {cp} of {pages} | Words: {words:,} | Chars: {chars:,}"
+            )
+
     def _on_word_outline(self, tab: WordDocumentTab, outline: list) -> None:
         self._tab_outlines[id(tab)] = list(outline or [])
         if tab is not self._current_word_tab():
@@ -1536,18 +1605,23 @@ class NoteProcessorWindow(QMainWindow):
         self.navigator_dock.update_outline(outline)
 
     def _on_word_stats(self, tab: WordDocumentTab, stats: dict) -> None:
-        self._tab_stats[id(tab)] = dict(stats or {})
+        prev = self._tab_stats.get(id(tab)) or {}
+        merged = dict(stats or {})
+        if "currentPage" not in merged and "currentPage" in prev:
+            merged["currentPage"] = prev["currentPage"]
+        self._tab_stats[id(tab)] = merged
         if tab is not self._current_word_tab():
             return
-        words = int(stats.get("words") or 0)
-        chars = int(stats.get("chars") or 0)
-        pages = max(1, int(stats.get("pages") or 1))
-        cur_page = max(1, min(pages, int(stats.get("currentPage") or 1)))
+        words = int(merged.get("words") or 0)
+        chars = int(merged.get("chars") or 0)
+        pages = max(1, int(merged.get("pages") or 1))
+        cur_page = max(1, min(pages, int(merged.get("currentPage") or 1)))
         self.stats_label.setText(
             f"Page {cur_page} of {pages} | Words: {words:,} | Chars: {chars:,}"
         )
-        merged_stats = {**dict(stats), **dict(tab._page_setup)}
+        merged_stats = {**merged, **dict(tab._page_setup)}
         merged_stats["pages"] = pages
+        merged_stats["currentPage"] = cur_page
         self.navigator_dock.update_stats(merged_stats)
 
     def _on_word_track_changes(self, tab: WordDocumentTab, changes: list) -> None:
@@ -1571,6 +1645,23 @@ class NoteProcessorWindow(QMainWindow):
     # ------------------------------------------------------------------ Ribbon Command & Action Routing
 
     def _handle_command(self, cmd: str, args: Any) -> None:
+        if cmd in ("undo", "redo"):
+            fw = QApplication.focusWidget() or self.focusWidget()
+            if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit)):
+                in_proxy = False
+                parent_w = fw.parentWidget()
+                while parent_w is not None:
+                    if isinstance(parent_w, (QWebEngineView, QTableView)):
+                        in_proxy = True
+                        break
+                    parent_w = parent_w.parentWidget()
+                if not in_proxy:
+                    if cmd == "undo":
+                        fw.undo()
+                    else:
+                        fw.redo()
+                    return
+
         sheet = self._current_sheet_tab()
         if sheet is not None:
             if cmd == "undo":
@@ -1686,6 +1777,17 @@ class NoteProcessorWindow(QMainWindow):
             dlg.exec()
             return
 
+        if action == "find_replace":
+            sheet = self._current_sheet_tab()
+            if sheet is not None:
+                if hasattr(sheet, "show_find_bar"):
+                    sheet.show_find_bar()
+                return
+            doc = self._current_word_tab()
+            if doc is not None:
+                doc.show_find_bar()
+            return
+
         # Word-document-specific actions
         doc = self._current_word_tab()
         if doc is None:
@@ -1732,13 +1834,16 @@ class NoteProcessorWindow(QMainWindow):
             self._navigate_comment(doc, -1)
         elif action == "next_comment":
             self._navigate_comment(doc, 1)
-        elif action == "delete_active_comment":
-            cid = str(
-                getattr(self.comments_dock, "_highlighted_comment_id", None) or ""
-            ).strip()
-            if not cid and doc.is_ready:
+        elif action in ("delete_active_comment", "delete_comment"):
+            cid = ""
+            if doc.is_ready:
                 snap = doc.get_context_snapshot_sync()
-                cid = str(snap.get("activeCommentId") or "").strip()
+                if isinstance(snap, dict):
+                    cid = str(snap.get("activeCommentId") or "").strip()
+            if not cid:
+                cid = str(
+                    getattr(self.comments_dock, "_highlighted_comment_id", None) or ""
+                ).strip()
             if cid:
                 self._on_comment_thread_deleted(cid)
         elif action == "toggle_track_changes":
@@ -1816,6 +1921,11 @@ class NoteProcessorWindow(QMainWindow):
 
     def _resolve_active_change_id(self, doc: WordDocumentTab) -> Optional[str]:
         if doc.is_ready:
+            snap = doc.get_context_snapshot_sync()
+            if isinstance(snap, dict):
+                snap_cid = str(snap.get("activeChangeId") or "").strip()
+                if snap_cid:
+                    return snap_cid
             cid = doc._run_js_sync(
                 """(() => {
                     const sel = window.getSelection && window.getSelection();
@@ -2214,11 +2324,30 @@ class NoteProcessorWindow(QMainWindow):
 
         return (None, "", "", False)
 
-    def _provide_ai_context_size(self) -> Tuple[Optional[str], int, bool]:
+    def _provide_ai_context_size(self, include_comments: bool = True) -> Tuple[Optional[str], int, bool]:
         doc = self._current_word_tab()
         if doc is not None:
             doc_key = doc.file_path or doc.source_file_path or f"untitled:{id(doc)}"
-            return (doc_key, doc.get_cached_char_count(), False)
+            char_count = doc.get_cached_char_count()
+            comments = list(getattr(doc, "_comments", None) or [])
+            if include_comments and comments:
+                for c in comments:
+                    if not isinstance(c, dict):
+                        continue
+                    char_count += (
+                        len(str(c.get("text") or ""))
+                        + len(str(c.get("quote") or ""))
+                        + len(str(c.get("author") or ""))
+                        + 32
+                    )
+                    for r in c.get("replies") or []:
+                        if isinstance(r, dict):
+                            char_count += (
+                                len(str(r.get("text") or ""))
+                                + len(str(r.get("author") or ""))
+                                + 20
+                            )
+            return (doc_key, char_count, False)
 
         sheet = self._current_sheet_tab()
         if sheet is not None:
@@ -2465,91 +2594,74 @@ class NoteProcessorWindow(QMainWindow):
     def _tts_read_selection(self, explicit_text: Optional[str] = None) -> None:
         if not self._tts_ensure_available():
             return
+
+        text_to_speak = (explicit_text or "").strip()
+        clean_md = True
+
+        if not text_to_speak:
+            doc = self._current_word_tab()
+            if doc is not None:
+                text_to_speak = doc.get_selected_text_sync().strip()
+                if not text_to_speak:
+                    QMessageBox.information(
+                        self,
+                        "Read Selection",
+                        "Please select text in the document to read aloud.",
+                    )
+                    return
+            else:
+                sheet = self._current_sheet_tab()
+                if sheet is not None:
+                    coords = sheet._selected_coords()
+                    vals = [
+                        str(sheet.engine.get_value(r, c) or "")
+                        for r, c in coords
+                        if sheet.engine.get_value(r, c) not in (None, "")
+                    ]
+                    text_to_speak = ", ".join(vals).strip()
+                    clean_md = False
+                    if not text_to_speak:
+                        QMessageBox.information(self, "Read Selection", "Selected cells are empty.")
+                        return
+                else:
+                    return
+
         self.set_process_activity("dictation", True, "Preparing dictation...")
         self.ribbon.setDictationState(True, "Preparing dictation...")
         QApplication.processEvents()
-
-        explicit_clean = (explicit_text or "").strip()
-        if explicit_clean:
-            started = self.tts_manager.speak(explicit_clean, clean_markdown=True, tag="selection")
-            if not started:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-            return
-
-        doc = self._current_word_tab()
-        if doc is not None:
-            sel = doc.get_selected_text_sync().strip()
-            if not sel:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-                QMessageBox.information(
-                    self,
-                    "Read Selection",
-                    "Please select text in the document to read aloud.",
-                )
-                return
-            started = self.tts_manager.speak(sel, clean_markdown=True, tag="selection")
-            if not started:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-            return
-
-        sheet = self._current_sheet_tab()
-        if sheet is not None:
-            coords = sheet._selected_coords()
-            vals = [
-                str(sheet.engine.get_value(r, c) or "")
-                for r, c in coords
-                if sheet.engine.get_value(r, c) not in (None, "")
-            ]
-            txt = ", ".join(vals).strip()
-            if not txt:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-                QMessageBox.information(self, "Read Selection", "Selected cells are empty.")
-                return
-            started = self.tts_manager.speak(txt, clean_markdown=False, tag="selection")
-            if not started:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-            return
-
-        self.set_process_activity("dictation", False)
-        self.ribbon.setDictationState(False)
+        started = self.tts_manager.speak(text_to_speak, clean_markdown=clean_md, tag="selection")
+        if not started:
+            self.set_process_activity("dictation", False)
+            self.ribbon.setDictationState(False)
 
     def _tts_read_document(self) -> None:
         if not self._tts_ensure_available():
             return
+
+        text_to_speak = ""
+        doc = self._current_word_tab()
+        if doc is not None:
+            text_to_speak = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+            if not text_to_speak.strip():
+                QMessageBox.information(self, "Read Document", "The document is empty.")
+                return
+        else:
+            sheet = self._current_sheet_tab()
+            if sheet is not None:
+                text_to_speak = sheet.get_ai_context()
+                if not text_to_speak.strip():
+                    QMessageBox.information(self, "Read Document", "The spreadsheet is empty.")
+                    return
+            else:
+                return
+
         self.set_process_activity("dictation", True, "Preparing document dictation...")
         self.ribbon.setDictationState(True, "Preparing document dictation...")
         QApplication.processEvents()
-
-        doc = self._current_word_tab()
-        if doc is not None:
-            md = doc.get_markdown_sync(include_deleted=False, include_comments=False)
-            if not md.strip():
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-                QMessageBox.information(self, "Read Document", "The document is empty.")
-                return
-            started = self.tts_manager.speak(md, clean_markdown=True, tag="document")
-            if not started:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-            return
-
-        sheet = self._current_sheet_tab()
-        if sheet is not None:
-            ctx = sheet.get_ai_context()
-            started = self.tts_manager.speak(ctx, clean_markdown=True, tag="document")
-            if not started:
-                self.set_process_activity("dictation", False)
-                self.ribbon.setDictationState(False)
-            return
-
-        self.set_process_activity("dictation", False)
-        self.ribbon.setDictationState(False)
+        started = self.tts_manager.speak(text_to_speak, clean_markdown=True, tag="document")
+        if not started:
+            self.set_process_activity("dictation", False)
+            self.ribbon.setDictationState(False)
 
     def _tts_read_last_ai(self) -> None:
         if not self._tts_ensure_available():
@@ -2628,6 +2740,47 @@ class NoteProcessorWindow(QMainWindow):
         if hasattr(self.comments_dock, "apply_theme"):
             self.comments_dock.apply_theme(dark, accent=accent)
 
+        # Update status bar badges with contrasting border & foreground against status_bg
+        fallback_pal = THEME_PALETTES["Midnight Slate"] if dark else THEME_PALETTES["Royal Purple"]
+        status_bg = str(self.settings.get("status_bg") or fallback_pal["status_bg"])
+        status_fg = str(self.settings.get("status_fg") or fallback_pal["status_fg"])
+        sb_col = QColor(status_bg)
+        is_light_sb = False
+        if sb_col.isValid():
+            lum = (0.299 * sb_col.red() + 0.587 * sb_col.green() + 0.114 * sb_col.blue()) / 255.0
+            is_light_sb = lum > 0.55
+        badge_border = "rgba(15,23,42,0.35)" if is_light_sb else "rgba(255,255,255,0.35)"
+        badge_hover = "rgba(15,23,42,0.10)" if is_light_sb else "rgba(255,255,255,0.14)"
+        pill_bg = "rgba(15,23,42,0.08)" if is_light_sb else "rgba(255,255,255,0.10)"
+
+        if hasattr(self, "view_mode_badge_btn"):
+            self.view_mode_badge_btn.setStyleSheet(
+                f"QPushButton {{ border: 1px solid {badge_border}; border-radius: 4px; "
+                f"padding: 1px 8px; background: transparent; color: {status_fg}; }} "
+                f"QPushButton:hover {{ background: {badge_hover}; }}"
+            )
+        if hasattr(self, "format_badge_label"):
+            self.format_badge_label.setStyleSheet(
+                f"border: 1px solid {badge_border}; border-radius: 4px; "
+                f"padding: 1px 6px; font-weight: 600; color: {status_fg};"
+            )
+        if hasattr(self, "tc_badge_label"):
+            self.tc_badge_label.setStyleSheet(
+                f"border: 1px solid {badge_border}; border-radius: 4px; "
+                f"padding: 1px 6px; color: {status_fg};"
+            )
+        if hasattr(self, "activity_pill"):
+            self.activity_pill.setStyleSheet(
+                f"QWidget#ProcessActivityPill {{ border: 1px solid {badge_border}; "
+                f"border-radius: 4px; background: {pill_bg}; }} "
+                f"QProgressBar {{ border: 1px solid {badge_border}; border-radius: 3px; background: transparent; }} "
+                f"QProgressBar::chunk {{ background: {accent}; border-radius: 2px; }}"
+            )
+        if hasattr(self, "activity_label"):
+            self.activity_label.setStyleSheet(
+                f"font-weight: 600; color: {status_fg}; background: transparent;"
+            )
+
         for idx in range(self.tab_widget.count()):
             w = self.tab_widget.widget(idx)
             if isinstance(w, QtSpreadsheetTab) and hasattr(w, "apply_theme"):
@@ -2653,7 +2806,8 @@ class NoteProcessorWindow(QMainWindow):
             doc.set_zoom(clamped)
 
     def _step_zoom(self, delta: int) -> None:
-        cur = int(self.settings.get("zoom_pct", 100))
+        doc = self._current_word_tab()
+        cur = int(doc._zoom_pct) if doc is not None else int(self.settings.get("zoom_pct", 100))
         self._set_zoom(cur + delta)
 
     # ------------------------------------------------------------------ Recent Files & Session
@@ -2707,8 +2861,9 @@ class NoteProcessorWindow(QMainWindow):
             empty_act.setEnabled(False)
             return
         for p in existing:
+            label = f"{os.path.basename(p)}  —  {p}".replace("&", "&&")
             self.recent_menu.addAction(
-                f"{os.path.basename(p)}  —  {p}",
+                label,
                 lambda _chk=False, fp=p: self.open_file(fp),
             )
         self.recent_menu.addSeparator()
@@ -2727,8 +2882,10 @@ class NoteProcessorWindow(QMainWindow):
         try:
             mgr = session_manager.get_session_manager()
             if not mgr.has_saved_session():
+                self._session_loaded = True
                 return 0
             state = mgr.load_session()
+            self._session_loaded = True
             if not state.caching_enabled:
                 return 0
             for tab_st in state.tabs:
@@ -2747,23 +2904,30 @@ class NoteProcessorWindow(QMainWindow):
             return
         try:
             mgr = session_manager.get_session_manager()
+            if not self._session_loaded:
+                mgr.load_session()
+                self._session_loaded = True
             if not mgr.is_caching_enabled():
                 return
             mgr.state.tabs = []
+            cur_widget_idx = self.tab_widget.currentIndex()
+            saved_active_idx = 0
             for idx in range(self.tab_widget.count()):
                 w = self.tab_widget.widget(idx)
                 fp = getattr(w, "file_path", None)
                 if not fp:
                     continue
                 tab_type = "spreadsheet" if isinstance(w, QtSpreadsheetTab) else "document"
-                mgr.add_tab(
+                saved_idx = mgr.add_tab(
                     session_manager.TabState(
                         file_path=fp,
                         is_modified=self._tab_is_modified(w),
                         tab_type=tab_type,
                     )
                 )
-            mgr.set_active_tab(max(0, self.tab_widget.currentIndex()))
+                if idx == cur_widget_idx:
+                    saved_active_idx = saved_idx
+            mgr.set_active_tab(saved_active_idx)
             mgr.save_session()
         except Exception:
             pass
@@ -2857,6 +3021,13 @@ class NoteProcessorWindow(QMainWindow):
             self.ai_dock.cleanup()
         except Exception:
             pass
+
+        for worker in list(self._import_workers):
+            try:
+                if worker.isRunning():
+                    worker.wait(1500)
+            except Exception:
+                pass
 
         for tab in self._iter_word_tabs():
             tab._mark_closed()

@@ -122,6 +122,7 @@ class DictationPropertiesQtDialog(QDialog):
         self.result: Optional[Any] = None
         self._saved_committed = False
         self._busy_training = False
+        self._closing = False
 
         self._initial_snapshot: Dict[str, Any] = {}
         if self.manager is not None and hasattr(self.manager, "settings"):
@@ -145,10 +146,20 @@ class DictationPropertiesQtDialog(QDialog):
     # ------------------------------------------------------------------ Thread-safe bridges
 
     def _emit_status_threadsafe(self, msg: str) -> None:
-        self._statusSignal.emit(str(msg))
+        if self._closing:
+            return
+        try:
+            self._statusSignal.emit(str(msg))
+        except RuntimeError:
+            pass
 
     def _emit_speaking_threadsafe(self, speaking: bool) -> None:
-        self._speakingSignal.emit(bool(speaking))
+        if self._closing:
+            return
+        try:
+            self._speakingSignal.emit(bool(speaking))
+        except RuntimeError:
+            pass
 
     def _on_status_ui(self, msg: str) -> None:
         self._status_lbl.setText(msg)
@@ -614,12 +625,23 @@ class DictationPropertiesQtDialog(QDialog):
                 )
             except Exception as exc:
                 err = str(exc)
-            self._trainFinishedSignal.emit(rec, err)
+                if self.manager is not None and hasattr(self.manager, "_emit_status"):
+                    try:
+                        self.manager._emit_status(f"TTS error: {err}")
+                    except Exception:
+                        pass
+            if not self._closing:
+                try:
+                    self._trainFinishedSignal.emit(rec, err)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_train_finished_ui(self, record: Any, err: str) -> None:
         self._busy_training = False
+        if self._closing:
+            return
         self._train_btn.setEnabled(True)
         if err:
             self._status_lbl.setText("Voice cloning failed.")
@@ -715,6 +737,7 @@ class DictationPropertiesQtDialog(QDialog):
         self.accept()
 
     def _cleanup(self) -> None:
+        self._closing = True
         if self.manager is not None:
             try:
                 self.manager.remove_status_listener(self._emit_status_threadsafe)
@@ -726,7 +749,7 @@ class DictationPropertiesQtDialog(QDialog):
                     self.manager.stop()
                 except Exception:
                     pass
-            if not self._saved_committed and self._initial_snapshot:
+            if not self._saved_committed and self._initial_snapshot and not self._busy_training:
                 try:
                     with self.manager._settings_lock:
                         for k, v in self._initial_snapshot.items():

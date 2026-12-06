@@ -1,8 +1,9 @@
 import { Extension, Mark, Node, mergeAttributes } from '@tiptap/core';
 import Image from '@tiptap/extension-image';
-import Table from '@tiptap/extension-table';
+import Table, { TableView } from '@tiptap/extension-table';
 import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
+import type { Node as PMNode } from '@tiptap/pm/model';
 import katex from 'katex';
 
 export const TABLE_STYLES = ['modern', 'word-grid', 'apa', 'striped', 'accent-header'] as const;
@@ -27,7 +28,7 @@ declare module '@tiptap/core' {
       setTableStyle: (tableStyle: string) => ReturnType;
     };
     pageBreak: {
-      setPageBreak: (orientation?: 'portrait' | 'landscape' | null) => ReturnType;
+      setPageBreak: (orientation?: string | null) => ReturnType;
     };
     sectionBreak: {
       setSectionBreak: (orientation?: 'portrait' | 'landscape') => ReturnType;
@@ -217,7 +218,29 @@ export const ParagraphLayout = Extension.create({
 // 3. CustomTable, CustomTableCell & CustomTableHeader
 // ---------------------------------------------------------------------------
 
+class StyledTableView extends TableView {
+  constructor(node: PMNode, cellMinWidth: number) {
+    super(node, cellMinWidth);
+    this.table.setAttribute('data-table-style', String(node.attrs?.tableStyle || 'modern'));
+  }
+
+  update(node: PMNode): boolean {
+    const ok = super.update(node);
+    if (ok) {
+      this.table.setAttribute('data-table-style', String(node.attrs?.tableStyle || 'modern'));
+    }
+    return ok;
+  }
+}
+
 export const CustomTable = Table.extend({
+  addOptions() {
+    return {
+      ...this.parent?.(),
+      View: StyledTableView,
+    };
+  },
+
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -227,6 +250,10 @@ export const CustomTable = Table.extend({
         renderHTML: (attrs) => ({ 'data-table-style': attrs.tableStyle || 'modern' }),
       },
     };
+  },
+
+  addNodeView() {
+    return ({ node }) => new StyledTableView(node, this.options.cellMinWidth);
   },
 
   addCommands() {
@@ -366,13 +393,10 @@ export const ResizableImage = Image.extend({
 
         if (a.width) {
           img.style.width = `${a.width}px`;
+          img.style.height = 'auto';
         } else {
           img.style.width = '';
-        }
-        if (a.height) {
-          img.style.height = `${a.height}px`;
-        } else {
-          img.style.height = '';
+          img.style.height = a.height ? `${a.height}px` : '';
         }
 
         const align = a.align || 'center';
@@ -404,7 +428,7 @@ export const ResizableImage = Image.extend({
         latestW = Math.max(32, Math.round(startW + dx));
         latestH = Math.max(24, Math.round(latestW / aspectRatio));
         img.style.width = `${latestW}px`;
-        img.style.height = `${latestH}px`;
+        img.style.height = 'auto';
       };
 
       const onMouseUp = () => {
@@ -511,11 +535,11 @@ export const PageBreak = Node.create({
   addCommands() {
     return {
       setPageBreak:
-        () =>
+        (orientation?: string | null) =>
         ({ commands }) => {
           return commands.insertContent({
             type: this.name,
-            attrs: { orientation: null },
+            attrs: { orientation: orientation ?? null },
           });
         },
     };
@@ -749,7 +773,7 @@ function renderKatexSafe(latex: string, displayMode: boolean): string {
       strict: false,
     });
   } catch {
-    return expr;
+    return expr.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 }
 

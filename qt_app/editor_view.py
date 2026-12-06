@@ -22,7 +22,17 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QContextMenuEvent, QKeySequence, QPageLayout, QPageSize, QShortcut
+from PySide6.QtGui import (
+    QContextMenuEvent,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeySequence,
+    QPageLayout,
+    QPageSize,
+    QShortcut,
+    QShowEvent,
+)
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
@@ -233,14 +243,45 @@ class EditorBridge(QObject):
 
 
 class _WordWebEngineView(QWebEngineView):
-    """QWebEngineView subclass forwarding context menu events to a custom Qt QMenu."""
+    """QWebEngineView subclass forwarding context menu and local file drop events to Qt."""
 
     contextMenuRequested = Signal(QPoint)
+    fileUrlsDropped = Signal(list)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         pos = QPoint(event.globalPos())
         event.accept()
         QTimer.singleShot(0, lambda p=pos: self.contextMenuRequested.emit(p))
+
+    @staticmethod
+    def _extract_local_file_urls(mime_data) -> List[str]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        return [
+            u.toLocalFile()
+            for u in mime_data.urls()
+            if u.isLocalFile() and u.toLocalFile()
+        ]
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._extract_local_file_urls(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if self._extract_local_file_urls(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = self._extract_local_file_urls(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.fileUrlsDropped.emit(paths)
+            return
+        super().dropEvent(event)
 
 
 class WordDocumentTab(QWidget):
@@ -254,6 +295,7 @@ class WordDocumentTab(QWidget):
     trackChangesUpdated = Signal(list)
     commentClicked = Signal(str)
     contextMenuRequested = Signal(QPoint)
+    fileUrlsDropped = Signal(list)
 
     def __init__(
         self,
@@ -363,6 +405,7 @@ class WordDocumentTab(QWidget):
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.web_view = _WordWebEngineView(self.splitter)
         self.web_view.contextMenuRequested.connect(self.contextMenuRequested)
+        self.web_view.fileUrlsDropped.connect(self.fileUrlsDropped)
         self.splitter.addWidget(self.web_view)
 
         self.source_pane = QWidget(self.splitter)
@@ -418,7 +461,7 @@ class WordDocumentTab(QWidget):
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
         settings.setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
         )
         self.web_view.setPage(self._page)
 
@@ -437,6 +480,10 @@ class WordDocumentTab(QWidget):
         self.web_view.loadFinished.connect(self._apply_native_zoom)
 
         self.web_view.setUrl(QUrl("app://editor/index.html"))
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self.flush_pending_theme()
 
     def closeEvent(self, event) -> None:
         self._mark_closed()
@@ -470,12 +517,16 @@ class WordDocumentTab(QWidget):
             self.set_view_mode(self._view_mode)
 
         if self._pending_payload is not None:
+            was_dirty = self.is_modified
             pending = self._pending_payload
             self._pending_payload = None
             self.load_payload(pending)
+            if was_dirty:
+                self.is_modified = True
+                self.modifiedChanged.emit(True)
         elif self._page_setup != DEFAULT_PAGE_SETUP:
             self._run_js(
-                f"window.editorAPI && window.editorAPI.setPageSetup({json.dumps(self._page_setup)});"
+                f"window.editorAPI && window.editorAPI.setPageSetup({json.dumps(self._page_setup)}, false);"
             )
 
         self.ready.emit()
@@ -948,10 +999,13 @@ class WordDocumentTab(QWidget):
     def set_page_setup(self, setup: dict) -> None:
         merged = {**self._page_setup, **dict(setup or {})}
         self._page_setup = merged
-        if self.is_ready:
-            self._run_js(
-                f"window.editorAPI && window.editorAPI.setPageSetup({json.dumps(merged)});"
-            )
+        if not self.is_ready:
+            if self._pending_payload is not None:
+                self._pending_payload["page_setup"] = copy.deepcopy(merged)
+            return
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.setPageSetup({json.dumps(merged)});"
+        )
 
     def set_track_changes(self, enabled: bool) -> None:
         self._track_changes_enabled = bool(enabled)
@@ -1016,11 +1070,14 @@ class WordDocumentTab(QWidget):
 
     def set_comments_meta(self, comments: list) -> None:
         self._comments = copy.deepcopy(list(comments or []))
-        if self.is_ready:
-            self._run_js(
-                "window.editorAPI && window.editorAPI.setCommentsMeta("
-                f"{json.dumps(self._comments)});"
-            )
+        if not self.is_ready:
+            if self._pending_payload is not None:
+                self._pending_payload["comments"] = copy.deepcopy(self._comments)
+            return
+        self._run_js(
+            "window.editorAPI && window.editorAPI.setCommentsMeta("
+            f"{json.dumps(self._comments)});"
+        )
 
     def scroll_to_comment(self, comment_id: str) -> None:
         self._run_js(

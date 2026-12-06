@@ -471,7 +471,37 @@ class TTSSettings:
                     safe_path.unlink()
             except Exception:
                 pass
-        self.custom_voices = [v for v in self.custom_voices if v.get("id") != voice_id]
+        remaining = [v for v in self.custom_voices if v.get("id") != voice_id]
+        source_audio = str(target.get("source_audio") or "").strip()
+        if source_audio:
+            try:
+                vdir_resolved = Path(vdir).resolve()
+                raw_src = Path(source_audio)
+                src_path = raw_src.resolve() if raw_src.is_absolute() else (vdir_resolved / raw_src).resolve()
+                if (
+                    src_path.name.startswith("mic_sample_")
+                    and src_path.suffix.lower() == ".wav"
+                    and os.path.commonpath([str(vdir_resolved), str(src_path)]) == str(vdir_resolved)
+                    and src_path.is_file()
+                ):
+                    still_used = False
+                    for other in remaining:
+                        other_src = str(other.get("source_audio") or "").strip()
+                        if not other_src:
+                            continue
+                        try:
+                            op = Path(other_src)
+                            other_resolved = op.resolve() if op.is_absolute() else (vdir_resolved / op).resolve()
+                            if other_resolved == src_path:
+                                still_used = True
+                                break
+                        except Exception:
+                            continue
+                    if not still_used:
+                        src_path.unlink()
+            except Exception:
+                pass
+        self.custom_voices = remaining
         if self.voice_type == "custom" and self.voice_id == voice_id:
             self.voice_type = "preset"
             self.voice_id = "en_female_narrator"
@@ -735,6 +765,7 @@ class ReverbTTSManager:
         self._session_id = 0
         self._cancel_event: Optional[threading.Event] = None
         self._current_tag: Optional[Any] = None
+        self._pending_temp_wavs: List[str] = []
 
         self._state_listeners: List[Callable[[bool], None]] = []
         self._status_listeners: List[Callable[[str], None]] = []
@@ -1203,6 +1234,7 @@ class ReverbTTSManager:
                         raise RuntimeError(f"Audio playback failed: {e}") from e
 
             if WINSOUND_AVAILABLE and winsound is not None:
+                self._cleanup_pending_temp_wavs()
                 tmp_wav: Optional[str] = None
                 try:
                     clipped = np.clip(np.asarray(audio_arr, dtype=np.float32), -1.0, 1.0)
@@ -1227,6 +1259,10 @@ class ReverbTTSManager:
                     if tmp_wav and os.path.exists(tmp_wav):
                         try:
                             os.unlink(tmp_wav)
+                        except PermissionError:
+                            with self._state_lock:
+                                if tmp_wav not in self._pending_temp_wavs:
+                                    self._pending_temp_wavs.append(tmp_wav)
                         except Exception:
                             pass
                 return
@@ -1269,17 +1305,22 @@ class ReverbTTSManager:
         """Start non-blocking background dictation for `text`. Returns False if nothing to speak."""
         self.stop()
 
+        with self._settings_lock:
+            skip_code_blocks = self.settings.skip_code_blocks
+            max_chars_per_chunk = self.settings.max_chars_per_chunk
+            max_input_chars = self.settings.max_input_chars
+
         prep_msg = "Preparing text for dictation..."
         self._emit_status(prep_msg)
         if status_cb:
             status_cb(prep_msg)
 
         raw = text or ""
-        spoken = clean_markdown_for_speech(raw, skip_code_blocks=self.settings.skip_code_blocks) if clean_markdown else raw.strip()
+        spoken = clean_markdown_for_speech(raw, skip_code_blocks=skip_code_blocks) if clean_markdown else raw.strip()
         chunks = split_into_dictation_chunks(
             spoken,
-            max_chars_per_chunk=self.settings.max_chars_per_chunk,
-            max_input_chars=self.settings.max_input_chars,
+            max_chars_per_chunk=max_chars_per_chunk,
+            max_input_chars=max_input_chars,
         )
         if not chunks:
             msg = "Nothing readable to dictate."
@@ -1398,6 +1439,27 @@ class ReverbTTSManager:
         t_cons.start()
         return True
 
+    def _cleanup_pending_temp_wavs(self) -> None:
+        """Best-effort cleanup of temporary winsound WAV files locked during playback."""
+        with self._state_lock:
+            candidates = list(self._pending_temp_wavs)
+            self._pending_temp_wavs.clear()
+        still_locked: List[str] = []
+        for path in candidates:
+            if not path or not os.path.exists(path):
+                continue
+            try:
+                os.unlink(path)
+            except PermissionError:
+                still_locked.append(path)
+            except Exception:
+                pass
+        if still_locked:
+            with self._state_lock:
+                for path in still_locked:
+                    if path not in self._pending_temp_wavs:
+                        self._pending_temp_wavs.append(path)
+
     def speak_preview(
         self,
         sample_text: Optional[str] = None,
@@ -1405,12 +1467,15 @@ class ReverbTTSManager:
         on_complete: Optional[Callable[[bool], None]] = None,
     ) -> bool:
         """Speak a short preview line in the currently selected voice and language."""
-        txt = (sample_text or "").strip() or LANGUAGE_SAMPLES.get(self.settings.language, LANGUAGE_SAMPLES["en"])
+        with self._settings_lock:
+            lang = self.settings.language
+        txt = (sample_text or "").strip() or LANGUAGE_SAMPLES.get(lang, LANGUAGE_SAMPLES["en"])
         return self.speak(txt, clean_markdown=False, tag="preview", status_cb=status_cb, on_complete=on_complete)
 
     def stop(self) -> None:
         """Immediately halt ongoing dictation synthesis and audio playback."""
         with self._state_lock:
+            self._session_id += 1
             ev = self._cancel_event
             self._cancel_event = None
             was_speaking = self._is_speaking
@@ -1421,6 +1486,7 @@ class ReverbTTSManager:
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except Exception:
                 pass
+        self._cleanup_pending_temp_wavs()
         if was_speaking:
             self._set_speaking(False, tag=None)
             self._emit_status("Dictation stopped")
@@ -1428,6 +1494,7 @@ class ReverbTTSManager:
     def shutdown(self) -> None:
         """Stop playback cleanly on application exit."""
         self.stop()
+        self._cleanup_pending_temp_wavs()
 
 
 _tts_manager_singleton: Optional[ReverbTTSManager] = None

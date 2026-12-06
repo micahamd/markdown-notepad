@@ -260,10 +260,16 @@ function measureAndUpdate(view: EditorView): void {
         pageRanges.push({ page: pageNum, from: currentPageStart, to: offset });
         pageNum += 1;
         currentPageStart = offset;
-        acc = blockH > bodyHeight ? blockH % bodyHeight : blockH;
+        if (blockH > bodyHeight) {
+          pageNum += Math.floor(blockH / bodyHeight);
+          acc = blockH % bodyHeight;
+        } else {
+          acc = blockH;
+        }
       } else {
         acc += blockH;
         if (acc > bodyHeight) {
+          pageNum += Math.floor(acc / bodyHeight);
           acc = acc % bodyHeight;
         }
       }

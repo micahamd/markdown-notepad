@@ -511,8 +511,167 @@ def _adjust_formula_for_structural_edit(formula: str, axis: str, boundary: int, 
     return _transform_outside_strings(formula, pattern, _repl)
 
 
+def _rewrite_trailing_percents(chunk: str) -> str:
+    """Rewrite Excel trailing percentage operators (50%, A1%, (...)%) to (/100)."""
+    if "%" not in chunk:
+        return chunk
+    s = chunk
+    i = 0
+    num_or_ident_re = re.compile(
+        r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$"
+    )
+    while i < len(s):
+        ch = s[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < len(s):
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "%":
+            start_idx = None
+            if i > 0 and s[i - 1] == ")":
+                depth = 0
+                j = i - 1
+                while j >= 0:
+                    if s[j] == ")":
+                        depth += 1
+                    elif s[j] == "(":
+                        depth -= 1
+                        if depth == 0:
+                            start_idx = j
+                            break
+                    j -= 1
+                if start_idx is not None:
+                    ident_m = re.search(r"[A-Za-z_][A-Za-z0-9_]*$", s[:start_idx])
+                    if ident_m:
+                        start_idx = ident_m.start()
+            elif i > 0 and (s[i - 1].isalnum() or s[i - 1] == "_"):
+                m = num_or_ident_re.search(s[:i])
+                if m:
+                    start_idx = m.start()
+            if start_idx is not None:
+                inner = s[start_idx:i]
+                replacement = f"({inner}/100)"
+                s = s[:start_idx] + replacement + s[i + 1:]
+                i = start_idx + len(replacement)
+                continue
+        i += 1
+    return s
+
+
+def _wrap_unary_minus_before_pow(chunk: str) -> str:
+    """Wrap unary minus before '^' so Excel precedence (-2^2 == 4) is preserved."""
+    if "-" not in chunk or "^" not in chunk:
+        return chunk
+    s = chunk
+    i = 0
+    num_re = re.compile(r"^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+    while i < len(s):
+        ch = s[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < len(s):
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-":
+            p = i - 1
+            while p >= 0 and s[p].isspace():
+                p -= 1
+            if p >= 0 and s[p] not in "(,[+-*/^&=<>!":
+                i += 1
+                continue
+            j = i + 1
+            while j < len(s) and (s[j].isspace() or s[j] in "+-"):
+                j += 1
+            if j >= len(s):
+                i += 1
+                continue
+            end_op = None
+            if s[j] == "(":
+                depth = 0
+                k = j
+                while k < len(s):
+                    if s[k] in ("'", '"'):
+                        q = s[k]
+                        k += 1
+                        while k < len(s):
+                            if s[k] == "\\":
+                                k += 2
+                                continue
+                            if s[k] == q:
+                                break
+                            k += 1
+                    elif s[k] == "(":
+                        depth += 1
+                    elif s[k] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end_op = k + 1
+                            break
+                    k += 1
+            elif s[j].isalpha() or s[j] == "_":
+                k = j + 1
+                while k < len(s) and (s[k].isalnum() or s[k] == "_"):
+                    k += 1
+                k_ws = k
+                while k_ws < len(s) and s[k_ws].isspace():
+                    k_ws += 1
+                if k_ws < len(s) and s[k_ws] == "(":
+                    depth = 0
+                    m_idx = k_ws
+                    while m_idx < len(s):
+                        if s[m_idx] in ("'", '"'):
+                            q = s[m_idx]
+                            m_idx += 1
+                            while m_idx < len(s):
+                                if s[m_idx] == "\\":
+                                    m_idx += 2
+                                    continue
+                                if s[m_idx] == q:
+                                    break
+                                m_idx += 1
+                        elif s[m_idx] == "(":
+                            depth += 1
+                        elif s[m_idx] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                end_op = m_idx + 1
+                                break
+                        m_idx += 1
+                else:
+                    end_op = k
+            elif s[j].isdigit() or s[j] == ".":
+                m_num = num_re.match(s[j:])
+                if m_num:
+                    end_op = j + m_num.end()
+            if end_op is not None:
+                k = end_op
+                while k < len(s) and s[k].isspace():
+                    k += 1
+                if k < len(s) and s[k] == "^":
+                    s = s[:i] + f"({s[i:end_op]})" + s[end_op:]
+                    i += 2
+                    continue
+        i += 1
+    return s
+
+
 def preprocess_excel_formula(expr: str) -> str:
-    """Transform Excel formula syntax ($A$1, $E:$E, $1:$5, <>, =, ^, ranges) to AST-evaluable Python."""
+    """Transform Excel formula syntax ($A$1, $E:$E, $1:$5, <>, =, ^, %, ranges) to AST-evaluable Python."""
     cleaned = expr.strip()
     if not cleaned:
         return ""
@@ -534,22 +693,11 @@ def preprocess_excel_formula(expr: str) -> str:
         row_range_pat = re.compile(r"(?<![A-Za-z0-9_])\$?([1-9][0-9]*):\$?([1-9][0-9]*)(?![A-Za-z0-9_(])")
         chunk = row_range_pat.sub(lambda m: f"_ROWRANGE_({int(m.group(1))}, {int(m.group(2))})", chunk)
 
-        # 2. Caret ^ -> **
-        chunk = chunk.replace("^", "**")
-
-        # 3. Not equal <> -> !=
-        chunk = chunk.replace("<>", "!=")
-
-        # 4. Standalone = -> == (while preserving <=, >=, !=, ==)
-        chunk = re.sub(r'(?<![<>!=])=(?![=])', '==', chunk)
-
-        # 5. Strip $ from remaining single cell references $A$1, A$1, $A1 -> A1
+        # 2. Strip $ from remaining single cell references $A$1, A$1, $A1 -> A1
         single_ref_pat = re.compile(r'(?<![A-Za-z0-9_])\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)(?![A-Za-z0-9_(])')
-        def _strip_dollar(m):
-            return f"{m.group(1)}{m.group(2)}"
-        chunk = single_ref_pat.sub(_strip_dollar, chunk)
+        chunk = single_ref_pat.sub(lambda m: f"{m.group(1)}{m.group(2)}", chunk)
 
-        # 6. Translate #REF! and standard error literals so Python AST doesn't treat '#' as a comment
+        # 3. Translate #REF! and standard error literals so Python AST doesn't treat '#' as a comment
         chunk = chunk.replace("#REF!", "__EXCEL_REF_ERR__")
         chunk = chunk.replace("#DIV/0!", "__EXCEL_DIV0_ERR__")
         chunk = chunk.replace("#VALUE!", "__EXCEL_VALUE_ERR__")
@@ -557,6 +705,21 @@ def preprocess_excel_formula(expr: str) -> str:
         chunk = chunk.replace("#CIRC!", "__EXCEL_CIRC_ERR__")
         chunk = chunk.replace("#N/A", "__EXCEL_NA_ERR__")
         chunk = chunk.replace("#ERROR!", "__EXCEL_GENERIC_ERR__")
+
+        # 4. Rewrite trailing percentage operators (50%, A1%, (...)%) -> (/100)
+        chunk = _rewrite_trailing_percents(chunk)
+
+        # 5. Preserve Excel unary-minus precedence before '^' (-2^2 -> (-2)**2)
+        chunk = _wrap_unary_minus_before_pow(chunk)
+
+        # 6. Caret ^ -> **
+        chunk = chunk.replace("^", "**")
+
+        # 7. Not equal <> -> !=
+        chunk = chunk.replace("<>", "!=")
+
+        # 8. Standalone = -> == (while preserving <=, >=, !=, ==)
+        chunk = re.sub(r'(?<![<>!=])=(?![=])', '==', chunk)
 
         return chunk
 
@@ -651,6 +814,14 @@ class ToolTip:
 # =============================================================================
 # Formula Engine & Evaluator
 # =============================================================================
+
+class _CircularReferenceError(BaseException):
+    """Internal control-flow signal raised when evaluating a circular cell reference."""
+
+    def __init__(self, target_coord: Tuple[int, int]):
+        self.target_coord = target_coord
+        super().__init__(f"Circular reference at {target_coord}")
+
 
 class FormulaEngine:
     """Safe, AST-based Excel formula evaluator with circular dependency detection."""
@@ -771,6 +942,27 @@ class FormulaEngine:
                 return x
         return None
 
+    @staticmethod
+    def _parse_numeric_str(raw_str: str) -> Optional[float]:
+        """Parse numeric string (handling $, commas, and trailing %) into a finite float."""
+        if "_" in raw_str:
+            return None
+        s = raw_str.strip().replace("$", "").replace(",", "")
+        if not s:
+            return None
+        is_pct = s.endswith("%")
+        if is_pct:
+            s = s[:-1].strip()
+            if not s:
+                return None
+        try:
+            f = float(s)
+            if is_pct:
+                f /= 100.0
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
+
     def _to_numbers(self, args: Any) -> List[float]:
         """Extract all finite numeric values from args, converting string numbers if valid."""
         flat = self._flatten_values(args)
@@ -783,15 +975,9 @@ class FormulaEngine:
                 if math.isfinite(f):
                     nums.append(f)
             elif isinstance(x, str):
-                if "_" in x:
-                    continue
-                s = x.strip().replace("$", "").replace(",", "")
-                try:
-                    f = float(s)
-                    if math.isfinite(f):
-                        nums.append(f)
-                except ValueError:
-                    pass
+                f = self._parse_numeric_str(x)
+                if f is not None:
+                    nums.append(f)
         return nums
 
     def _to_scalar_number(self, val: Any) -> Optional[float]:
@@ -809,16 +995,9 @@ class FormulaEngine:
             f = float(val)
             return f if math.isfinite(f) else None
         if isinstance(val, str):
-            if "_" in val:
-                return None
-            s = val.strip().replace("$", "").replace(",", "")
-            if not s:
+            if not val.strip():
                 return 0.0
-            try:
-                f = float(s)
-                return f if math.isfinite(f) else None
-            except ValueError:
-                return None
+            return self._parse_numeric_str(val)
         return None
 
     def _safe_pow(self, base: float, exp: float) -> Union[float, str]:
@@ -1541,7 +1720,7 @@ class FormulaEngine:
         """Recursively evaluate cell, detecting circular references and memoizing results."""
         # Circular reference check MUST precede cache lookup
         if (row, col) in self._eval_stack:
-            return self.ERROR_CIRC
+            raise _CircularReferenceError((row, col))
 
         if (row, col) in self.computed_values:
             return self.computed_values[(row, col)]
@@ -1578,6 +1757,12 @@ class FormulaEngine:
         self._eval_stack.add((row, col))
         try:
             computed = self._eval_formula(raw_str[1:], row, col)
+        except _CircularReferenceError as exc:
+            self.computed_values[(row, col)] = self.ERROR_CIRC
+            if exc.target_coord == (row, col):
+                computed = self.ERROR_CIRC
+            else:
+                raise
         except Exception:
             computed = self.ERROR_GENERIC
         finally:
@@ -1585,9 +1770,7 @@ class FormulaEngine:
 
         if computed is _BLANK:
             computed = ""
-        # Avoid poisoning computed_values with #CIRC! while outer cells remain on _eval_stack
-        if not (computed == self.ERROR_CIRC and self._eval_stack):
-            self.computed_values[(row, col)] = computed
+        self.computed_values[(row, col)] = computed
         return computed
 
     def recalculate_all(self):
@@ -6294,6 +6477,33 @@ class SpreadsheetPatchParser:
     )
     _RANGE_LINE_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:SET\s+)?([A-Za-z]{1,3}[1-9][0-9]*):([A-Za-z]{1,3}[1-9][0-9]*)\s*[:=]\s*(.+)$", re.IGNORECASE)
     _LINE_RE = re.compile(r"^\s*(?:[-*•]\s+)?(?:SET\s+)?([A-Za-z]{1,3}[1-9][0-9]*)\s*[:=]\s*(.+)$", re.IGNORECASE)
+    _NUMERIC_LIKE_RE = re.compile(
+        r"^[+-]?\$?(?:\d{1,3}(?:,\d{3})+|\d+|\.\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?%?$"
+    )
+    _EXCEL_ERR_AT_RE = re.compile(r"^#(?:REF!|DIV/0!|VALUE!|NAME\?|CIRC!|N/A|ERROR!)")
+
+    @classmethod
+    def _strip_formula_comment(cls, expr: str) -> str:
+        """Strip trailing '# comment' text outside quoted strings and Excel error tokens."""
+        in_quote = None
+        i = 0
+        n = len(expr)
+        while i < n:
+            ch = expr[i]
+            if in_quote is not None:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in ('"', "'"):
+                    in_quote = ch
+                elif ch == "#":
+                    if not cls._EXCEL_ERR_AT_RE.match(expr[i:]):
+                        return expr[:i].strip()
+            i += 1
+        return expr.strip()
 
     @classmethod
     def _find_specific_blocks(cls, text: str) -> List[str]:
@@ -6343,19 +6553,23 @@ class SpreadsheetPatchParser:
                 v = v[1:-1].strip().replace("\\'", "'")
         else:
             # Starts with "="
-            # Check if this is an accidental prose line with leading = (e.g. "= 0.5 points because...")
-            # or a genuine formula (e.g. "=SUM(C1:C10)" or "=C3*100")
+            # Strip trailing '# comment' before ast.parse so comments aren't silently accepted
+            # and verify this is a genuine formula rather than prose with a leading '='
             is_formula = False
+            clean_expr = ""
             try:
-                expr = v[1:].strip()
+                expr = SpreadsheetPatchParser._strip_formula_comment(v[1:].strip())
                 if expr:
                     prep = preprocess_excel_formula(expr)
                     ast.parse(prep, mode="eval")
                     is_formula = True
+                    clean_expr = expr
             except Exception:
                 is_formula = False
 
-            if not is_formula:
+            if is_formula:
+                v = "=" + clean_expr
+            else:
                 # If it has leading '= ' or '==' or looks like prose, strip spurious leading '='
                 stripped = re.sub(r"^=+\s*", "", v)
                 if stripped:
@@ -6383,6 +6597,7 @@ class SpreadsheetPatchParser:
             last_single_coord = None
             for line in lines:
                 if not line:
+                    last_single_coord = None
                     continue
                 # If line is a markdown table row, reset continuation
                 if line.startswith("|") and line.endswith("|"):
@@ -6425,11 +6640,19 @@ class SpreadsheetPatchParser:
                         last_single_coord = None
                     continue
 
-                # Continuation line for the preceding single cell
+                # Continuation line for the preceding single cell (only for unquoted prose text)
                 if last_single_coord is not None and last_single_coord in block_line_patches:
-                    clean_cont = line.strip()
-                    if clean_cont:
-                        block_line_patches[last_single_coord] += " " + clean_cont
+                    prev_val = block_line_patches[last_single_coord].strip()
+                    is_closed_quote = len(prev_val) >= 2 and (
+                        (prev_val.startswith('"') and prev_val.endswith('"'))
+                        or (prev_val.startswith("'") and prev_val.endswith("'"))
+                    )
+                    if prev_val.startswith("=") or cls._NUMERIC_LIKE_RE.match(prev_val) or is_closed_quote:
+                        last_single_coord = None
+                    else:
+                        clean_cont = line.strip()
+                        if clean_cont:
+                            block_line_patches[last_single_coord] += " " + clean_cont
 
             # If explicit cell lines were found, prioritize them and avoid table fallbacks
             if block_line_patches:

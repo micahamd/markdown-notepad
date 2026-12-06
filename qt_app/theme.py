@@ -371,6 +371,7 @@ def build_qt_stylesheet(settings: Dict[str, Any]) -> str:
     chevron_icon = (_ICONS_DIR / ("chevron-down-light.png" if dark else "chevron-down-dark.png")).as_posix()
     dropdown_bg = _shade_hex(ribbon_bg, 0.14 if dark else -0.06)
     dropdown_hover_bg = hover_bg
+    status_hover_bg = _shade_hex(status_bg, 0.14 if _hex_luminance(status_bg) < 128.0 else -0.10)
 
     return f"""
 QMainWindow, QDialog {{
@@ -526,8 +527,6 @@ QPushButton#PrimaryButton:hover {{
 QDockWidget {{
     background-color: {panel_bg};
     color: {fg};
-    titlebar-close-icon: none;
-    titlebar-normal-icon: none;
 }}
 
 QDockWidget::title {{
@@ -635,6 +634,25 @@ QStatusBar QLabel {{
     padding: 0px 6px;
 }}
 
+QStatusBar QPushButton {{
+    background-color: transparent;
+    color: {status_fg};
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 1px 8px;
+}}
+
+QStatusBar QPushButton:hover {{
+    background-color: {status_hover_bg};
+    color: {status_fg};
+    border-color: {border};
+}}
+
+QStatusBar QPushButton:pressed {{
+    background-color: {pressed_bg};
+    color: {status_fg};
+}}
+
 QScrollBar:vertical {{
     background-color: {scroll_track};
     width: 10px;
@@ -724,7 +742,18 @@ QListWidget::item:selected, QTreeWidget::item:selected {{
     font-weight: 600;
 }}
 
+QCheckBox, QRadioButton {{
+    color: {fg};
+    spacing: 6px;
+    background: transparent;
+}}
+
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {muted_fg};
+}}
+
 QGroupBox {{
+    color: {fg};
     border: 1px solid {border};
     border-radius: 6px;
     margin-top: 10px;
@@ -733,6 +762,7 @@ QGroupBox {{
 }}
 
 QGroupBox::title {{
+    color: {fg};
     subcontrol-origin: margin;
     left: 10px;
     padding: 0 4px;
