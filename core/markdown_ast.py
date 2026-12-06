@@ -98,7 +98,18 @@ _INLINE_RE = re.compile(
 def _normalize_hex(val: Optional[str]) -> Optional[str]:
     if not val or not isinstance(val, str):
         return None
-    m = re.fullmatch(r'#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})', val.strip())
+    s = val.strip()
+    rgb_m = re.fullmatch(
+        r'rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[0-9.]+)?\s*\)',
+        s,
+        re.IGNORECASE,
+    )
+    if rgb_m:
+        r = max(0, min(255, int(rgb_m.group(1))))
+        g = max(0, min(255, int(rgb_m.group(2))))
+        b = max(0, min(255, int(rgb_m.group(3))))
+        return f'#{r:02x}{g:02x}{b:02x}'
+    m = re.fullmatch(r'#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})', s)
     if not m:
         return None
     h = m.group(1).lower()
@@ -145,6 +156,12 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
                         pass
                 if 'different_first_page' in parsed_json:
                     setup['different_first_page'] = bool(parsed_json['different_first_page'])
+                if 'header_text' in parsed_json:
+                    setup['header_text'] = str(parsed_json.get('header_text') or '')
+                if 'footer_text' in parsed_json:
+                    setup['footer_text'] = str(parsed_json.get('footer_text') or '')
+                if 'show_page_numbers' in parsed_json:
+                    setup['show_page_numbers'] = bool(parsed_json['show_page_numbers'])
                 for mk in ('margin_left_in', 'margin_right_in'):
                     if parsed_json.get(mk) is not None:
                         try:
@@ -189,6 +206,15 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
                     setup['different_first_page'] = True
                 elif vl in ('false', '0', 'no'):
                     setup['different_first_page'] = False
+            elif key == 'header_text':
+                setup['header_text'] = val
+            elif key == 'footer_text':
+                setup['footer_text'] = val
+            elif key == 'show_page_numbers':
+                if vl in ('true', '1', 'yes'):
+                    setup['show_page_numbers'] = True
+                elif vl in ('false', '0', 'no'):
+                    setup['show_page_numbers'] = False
             elif key == 'margin_left_in':
                 try:
                     vf = float(val)
@@ -1058,6 +1084,9 @@ def _is_non_default_setup(page_setup: dict) -> bool:
         or str(page_setup.get('type') or 'continuous') != 'continuous'
         or cols != 1
         or bool(page_setup.get('different_first_page', False))
+        or bool(str(page_setup.get('header_text') or '').strip())
+        or bool(str(page_setup.get('footer_text') or '').strip())
+        or (page_setup.get('show_page_numbers') is False)
         or page_setup.get('margin_left_in') is not None
         or page_setup.get('margin_right_in') is not None
     )
@@ -1096,6 +1125,14 @@ def _format_doc_layout_line(page_setup: dict) -> str:
             parts.append(f'margin_right_in={float(mr):g}')
         except (TypeError, ValueError):
             pass
+    hdr_txt = str(page_setup.get('header_text') or '').strip()
+    if hdr_txt:
+        parts.append('header_text="' + hdr_txt.replace('"', "'") + '"')
+    ftr_txt = str(page_setup.get('footer_text') or '').strip()
+    if ftr_txt:
+        parts.append('footer_text="' + ftr_txt.replace('"', "'") + '"')
+    if page_setup.get('show_page_numbers') is False:
+        parts.append('show_page_numbers=false')
     return f'<!-- doc-layout: {", ".join(parts)} -->'
 
 

@@ -138,7 +138,7 @@ class CommentsReviewDock(QDockWidget):
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(6)
 
-        self.author_btn = QPushButton(f"Author: {self._author_name}", tab)
+        self.author_btn = QPushButton(f"Author: {self._author_name}".replace("&", "&&"), tab)
         self.author_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.author_btn.setToolTip("Change reviewer author name")
         self.author_btn.clicked.connect(self.set_author_requested.emit)
@@ -251,14 +251,17 @@ class CommentsReviewDock(QDockWidget):
         accent = self._accent or ("#8b5cf6" if self._is_dark else "#7c3aed")
         q_acc = QColor(accent)
         if q_acc.isValid():
+            lum = 0.299 * q_acc.red() + 0.587 * q_acc.green() + 0.114 * q_acc.blue()
+            acc_fg = "#0f172a" if lum > 150.0 else "#ffffff"
             hover_accent = (
                 q_acc.lighter(115).name() if self._is_dark else q_acc.darker(115).name()
             )
         else:
+            acc_fg = "#ffffff"
             hover_accent = accent
 
         self.add_comment_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {accent}; color: #ffffff; border: none; "
+            f"QPushButton {{ background-color: {accent}; color: {acc_fg}; border: none; "
             "border-radius: 4px; padding: 4px 10px; font-weight: 600; font-size: 11px; }"
             f"QPushButton:hover {{ background-color: {hover_accent}; }}"
         )
@@ -273,7 +276,7 @@ class CommentsReviewDock(QDockWidget):
             filter_style = (
                 "QPushButton { background-color: #1e293b; color: #e2e8f0; "
                 "border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
-                f"QPushButton:checked {{ background-color: {accent}; color: #ffffff; "
+                f"QPushButton:checked {{ background-color: {accent}; color: {acc_fg}; "
                 f"border-color: {accent}; font-weight: 600; }}"
             )
             self.accept_all_btn.setStyleSheet(
@@ -297,7 +300,7 @@ class CommentsReviewDock(QDockWidget):
             filter_style = (
                 "QPushButton { border: 1px solid #d1d5db; border-radius: 4px; "
                 "padding: 3px 8px; font-size: 11px; }"
-                f"QPushButton:checked {{ background-color: {accent}; color: #ffffff; "
+                f"QPushButton:checked {{ background-color: {accent}; color: {acc_fg}; "
                 f"border-color: {accent}; font-weight: 600; }}"
             )
             self.accept_all_btn.setStyleSheet(
@@ -318,7 +321,7 @@ class CommentsReviewDock(QDockWidget):
     def set_author_name(self, name: str) -> None:
         cleaned = (name or "").strip() or "Reviewer"
         self._author_name = cleaned
-        self.author_btn.setText(f"Author: {cleaned}")
+        self.author_btn.setText(f"Author: {cleaned}".replace("&", "&&"))
 
     def update_comments(self, comments: list) -> None:
         self._comments = copy.deepcopy(list(comments or []))
@@ -516,7 +519,7 @@ class CommentsReviewDock(QDockWidget):
         else:
             quote_text = "(Unanchored comment)"
 
-        quote_btn = QPushButton(quote_text, card)
+        quote_btn = QPushButton(quote_text.replace("&", "&&"), card)
         quote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         quote_btn.setToolTip("Jump to commented text")
         quote_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -579,12 +582,12 @@ class CommentsReviewDock(QDockWidget):
         reply_input.setPlaceholderText("Write a reply...")
         post_btn = QPushButton("Post", reply_row_widget)
         post_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        post_btn.setStyleSheet(act_style)
         if self._is_dark:
             reply_input.setStyleSheet(
                 "QLineEdit { background-color: #0f172a; color: #e2e8f0; "
                 "border: 1px solid #475569; border-radius: 4px; padding: 3px 6px; }"
             )
-            post_btn.setStyleSheet(act_style)
 
         def _submit_reply() -> None:
             txt = reply_input.text().strip()
@@ -676,12 +679,12 @@ class CommentsReviewDock(QDockWidget):
         del_btn.setToolTip("Delete reply")
         if self._is_dark:
             del_btn.setStyleSheet(
-                "QPushButton { border: none; color: #94a3b8; font-weight: 700; font-size: 12px; background: transparent; }"
+                "QPushButton { border: none; padding: 0px; color: #94a3b8; font-weight: 700; font-size: 12px; background: transparent; }"
                 "QPushButton:hover { color: #f87171; }"
             )
         else:
             del_btn.setStyleSheet(
-                "QPushButton { border: none; color: #6b7280; font-weight: 700; font-size: 12px; }"
+                "QPushButton { border: none; padding: 0px; color: #6b7280; font-weight: 700; font-size: 12px; background: transparent; }"
                 "QPushButton:hover { color: #b91c1c; }"
             )
         del_btn.clicked.connect(

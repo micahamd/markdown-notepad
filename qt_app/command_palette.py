@@ -268,9 +268,9 @@ class CommandPaletteDialog(QDialog):
         root.addWidget(self.hint_label)
 
         self.search_input.textChanged.connect(self._refresh_results)
-        self.list_widget.itemDoubleClicked.connect(self._on_item_activated)
         self.list_widget.itemActivated.connect(self._on_item_activated)
 
+        self._activated = False
         self.apply_theme(self._dark, self._accent)
         self._refresh_results("")
         self.search_input.setFocus()
@@ -416,6 +416,8 @@ class CommandPaletteDialog(QDialog):
         self._activate_selected()
 
     def _activate_selected(self) -> None:
+        if self._activated:
+            return
         item = self.list_widget.currentItem()
         if item is None and self.list_widget.count() > 0:
             item = self.list_widget.item(0)
@@ -426,6 +428,7 @@ class CommandPaletteDialog(QDialog):
         if not isinstance(entry, CommandEntry):
             return
 
+        self._activated = True
         self.selected_entry = entry
         self.accept()
         if callable(entry.callback):

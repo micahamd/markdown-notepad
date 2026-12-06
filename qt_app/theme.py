@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -169,21 +169,24 @@ def _shade_hex(hex_color: str, factor: float) -> str:
     return f"#{max(0, min(255, nr)):02x}{max(0, min(255, ng)):02x}{max(0, min(255, nb)):02x}"
 
 
+def _contrast_fg(hex_color: str) -> str:
+    """Return high-contrast foreground text color for a filled background hex."""
+    return "#0f172a" if _hex_luminance(hex_color) > 150.0 else "#ffffff"
+
+
 def is_dark_theme(settings: Dict[str, Any]) -> bool:
     """Detect whether the settings describe a dark theme."""
     if not isinstance(settings, dict):
         return False
     theme_name = str(settings.get("theme_name") or "").strip().lower()
+    vbg = str(settings.get("visual_bg") or "").strip()
+    if vbg.startswith("#") and QColor(vbg).isValid():
+        return _hex_luminance(vbg) < 128.0
     if any(tok in theme_name for tok in ("dark", "midnight", "nocturne", "night", "obsidian", "charcoal")):
         return True
     if any(tok in theme_name for tok in ("light", "royal purple", "classic blue", "paper", "emerald", "warm paper")):
-        # Still verify visual_bg in case the user customized background manually
-        vbg = str(settings.get("visual_bg") or "").strip()
-        if vbg.startswith("#"):
-            return _hex_luminance(vbg) < 128.0
         return False
-    vbg = str(settings.get("visual_bg") or "#ffffff").strip()
-    return _hex_luminance(vbg) < 128.0
+    return False
 
 
 def load_app_settings(settings_path: Path | None = None) -> Dict[str, Any]:
@@ -328,22 +331,25 @@ def build_web_theme_payload(settings: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def build_qt_stylesheet(settings: Dict[str, Any]) -> str:
-    """Generate a modern Qt QSS stylesheet matching the active Light/Dark palette."""
+def _derive_qt_tokens(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Derive consistent Qt chrome, surface, foreground, and accent tokens."""
     dark = is_dark_theme(settings)
     fallback = THEME_PALETTES["Midnight Slate"] if dark else THEME_PALETTES["Royal Purple"]
 
     ribbon_bg = str(settings.get("ribbon_bg") or fallback["ribbon_bg"])
     desk_bg = str(settings.get("desk_bg") or fallback["desk_bg"])
     surface_bg = str(settings.get("visual_bg") or fallback["visual_bg"])
-    fg = str(settings.get("visual_fg") or fallback["visual_fg"])
+    paper_fg = str(settings.get("visual_fg") or fallback["visual_fg"])
     accent = str(settings.get("accent") or settings.get("accent_purple") or fallback["accent"])
     status_bg = str(settings.get("status_bg") or fallback["status_bg"])
     status_fg = str(settings.get("status_fg") or fallback["status_fg"])
 
-    if dark:
+    chrome_dark = _hex_luminance(ribbon_bg) < 128.0 or dark
+    fg = "#e2e8f0" if (chrome_dark and _hex_luminance(paper_fg) < 128.0) else paper_fg
+
+    if chrome_dark:
         panel_bg = _shade_hex(ribbon_bg, -0.06)
-        input_bg = _shade_hex(surface_bg, -0.08)
+        input_bg = _shade_hex(surface_bg if dark else ribbon_bg, -0.08)
         hover_bg = _shade_hex(ribbon_bg, 0.12)
         pressed_bg = _shade_hex(accent, -0.35)
         border = _shade_hex(ribbon_bg, 0.22)
@@ -368,6 +374,101 @@ def build_qt_stylesheet(settings: Dict[str, Any]) -> str:
         table_alt = _shade_hex(ribbon_bg, 0.45)
         table_hdr = ribbon_bg
 
+    return {
+        "dark": dark,
+        "chrome_dark": chrome_dark,
+        "ribbon_bg": ribbon_bg,
+        "desk_bg": desk_bg,
+        "surface_bg": surface_bg,
+        "fg": fg,
+        "accent": accent,
+        "accent_fg": _contrast_fg(accent),
+        "status_bg": status_bg,
+        "status_fg": status_fg,
+        "panel_bg": panel_bg,
+        "input_bg": input_bg,
+        "hover_bg": hover_bg,
+        "pressed_bg": pressed_bg,
+        "border": border,
+        "muted_fg": muted_fg,
+        "checked_bg": checked_bg,
+        "checked_border": checked_border,
+        "scroll_track": scroll_track,
+        "scroll_thumb": scroll_thumb,
+        "table_alt": table_alt,
+        "table_hdr": table_hdr,
+    }
+
+
+def build_qt_palette(settings: Dict[str, Any]) -> QPalette:
+    """Build an application QPalette matching the active theme so native widgets stay legible."""
+    t = _derive_qt_tokens(settings)
+    pal = QPalette()
+
+    win_col = QColor(t["panel_bg"])
+    base_col = QColor(t["input_bg"])
+    alt_col = QColor(t["table_alt"])
+    fg_col = QColor(t["fg"])
+    muted_col = QColor(t["muted_fg"])
+    btn_col = QColor(t["panel_bg"])
+    acc_col = QColor(t["accent"])
+    acc_fg_col = QColor(t["accent_fg"])
+    border_col = QColor(t["border"])
+    link_col = QColor("#93c5fd" if t["chrome_dark"] else t["accent"])
+
+    for grp in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        pal.setColor(grp, QPalette.ColorRole.Window, win_col)
+        pal.setColor(grp, QPalette.ColorRole.WindowText, fg_col)
+        pal.setColor(grp, QPalette.ColorRole.Base, base_col)
+        pal.setColor(grp, QPalette.ColorRole.AlternateBase, alt_col)
+        pal.setColor(grp, QPalette.ColorRole.Text, fg_col)
+        pal.setColor(grp, QPalette.ColorRole.PlaceholderText, muted_col)
+        pal.setColor(grp, QPalette.ColorRole.Button, btn_col)
+        pal.setColor(grp, QPalette.ColorRole.ButtonText, fg_col)
+        pal.setColor(grp, QPalette.ColorRole.ToolTipBase, win_col)
+        pal.setColor(grp, QPalette.ColorRole.ToolTipText, fg_col)
+        pal.setColor(grp, QPalette.ColorRole.Highlight, acc_col)
+        pal.setColor(grp, QPalette.ColorRole.HighlightedText, acc_fg_col)
+        pal.setColor(grp, QPalette.ColorRole.Link, link_col)
+        pal.setColor(grp, QPalette.ColorRole.LinkVisited, acc_col)
+        pal.setColor(grp, QPalette.ColorRole.Mid, border_col)
+        pal.setColor(grp, QPalette.ColorRole.Dark, border_col.darker(120))
+        pal.setColor(grp, QPalette.ColorRole.Light, win_col.lighter(115))
+
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, win_col)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, muted_col)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, win_col)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, muted_col)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, btn_col)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, muted_col)
+    return pal
+
+
+def build_qt_stylesheet(settings: Dict[str, Any]) -> str:
+    """Generate a modern Qt QSS stylesheet matching the active Light/Dark palette."""
+    t = _derive_qt_tokens(settings)
+    dark = t["chrome_dark"]
+    ribbon_bg = t["ribbon_bg"]
+    desk_bg = t["desk_bg"]
+    surface_bg = t["surface_bg"]
+    fg = t["fg"]
+    accent = t["accent"]
+    accent_fg = t["accent_fg"]
+    status_bg = t["status_bg"]
+    status_fg = t["status_fg"]
+    panel_bg = t["panel_bg"]
+    input_bg = t["input_bg"]
+    hover_bg = t["hover_bg"]
+    pressed_bg = t["pressed_bg"]
+    border = t["border"]
+    muted_fg = t["muted_fg"]
+    checked_bg = t["checked_bg"]
+    checked_border = t["checked_border"]
+    scroll_track = t["scroll_track"]
+    scroll_thumb = t["scroll_thumb"]
+    table_alt = t["table_alt"]
+    table_hdr = t["table_hdr"]
+
     chevron_icon = (_ICONS_DIR / ("chevron-down-light.png" if dark else "chevron-down-dark.png")).as_posix()
     dropdown_bg = _shade_hex(ribbon_bg, 0.14 if dark else -0.06)
     dropdown_hover_bg = hover_bg
@@ -379,6 +480,80 @@ QMainWindow, QDialog {{
     color: {fg};
     font-family: "Segoe UI", "Calibri", sans-serif;
     font-size: 9.5pt;
+}}
+
+QMenuBar {{
+    background-color: {ribbon_bg};
+    color: {fg};
+    border-bottom: 1px solid {border};
+    padding: 1px 4px;
+}}
+
+QMenuBar::item {{
+    background-color: transparent;
+    color: {fg};
+    padding: 4px 10px;
+    border-radius: 4px;
+}}
+
+QMenuBar::item:selected {{
+    background-color: {hover_bg};
+    color: {fg};
+}}
+
+QMenuBar::item:pressed {{
+    background-color: {pressed_bg};
+    color: {fg};
+}}
+
+QMenuBar::item:disabled {{
+    color: {muted_fg};
+}}
+
+QLabel {{
+    color: {fg};
+    background-color: transparent;
+}}
+
+QLabel:disabled {{
+    color: {muted_fg};
+}}
+
+QLabel#MutedHint {{
+    color: {muted_fg};
+    font-size: 11px;
+    background-color: transparent;
+}}
+
+QToolTip {{
+    background-color: {panel_bg};
+    color: {fg};
+    border: 1px solid {border};
+    padding: 4px 8px;
+    border-radius: 4px;
+}}
+
+QFrame[frameShape="6"], QFrame#findReplaceBar {{
+    background-color: {panel_bg};
+    color: {fg};
+    border: 1px solid {border};
+    border-radius: 6px;
+}}
+
+QScrollArea {{
+    background-color: {panel_bg};
+    color: {fg};
+    border: 1px solid {border};
+    border-radius: 4px;
+}}
+
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+    color: {fg};
+}}
+
+QSplitter::handle {{
+    background-color: {border};
 }}
 
 QWidget#RibbonHost {{
@@ -546,9 +721,15 @@ QPushButton:checked {{
     color: {accent if not dark else "#ffffff"};
 }}
 
+QPushButton:disabled {{
+    background-color: {panel_bg};
+    color: {muted_fg};
+    border-color: {border};
+}}
+
 QPushButton#PrimaryButton {{
     background-color: {accent};
-    color: #ffffff;
+    color: {accent_fg};
     border: 1px solid {accent};
     font-weight: 600;
 }}
@@ -578,11 +759,21 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
     border-radius: 4px;
     padding: 4px 7px;
     selection-background-color: {accent};
-    selection-color: #ffffff;
+    selection-color: {accent_fg};
+}}
+
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {{
+    background-color: {panel_bg};
+    color: {muted_fg};
 }}
 
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 1px solid {accent};
+}}
+
+QTableView QLineEdit {{
+    padding: 0px 3px;
+    border-radius: 0px;
 }}
 
 QComboBox {{
@@ -590,8 +781,22 @@ QComboBox {{
     color: {fg};
     border: 1px solid {border};
     border-radius: 4px;
-    padding: 2px 26px 2px 7px;
+    padding: 1px 4px 1px 5px;
     min-height: 22px;
+}}
+
+QComboBox:disabled {{
+    background-color: {panel_bg};
+    color: {muted_fg};
+}}
+
+QComboBox QLineEdit {{
+    padding: 0px 2px;
+    border: none;
+    background: transparent;
+    color: {fg};
+    selection-background-color: {accent};
+    selection-color: {accent_fg};
 }}
 
 QComboBox:hover {{
@@ -601,7 +806,7 @@ QComboBox:hover {{
 QComboBox::drop-down {{
     subcontrol-origin: border;
     subcontrol-position: top right;
-    width: 22px;
+    width: 20px;
     background-color: {dropdown_bg};
     border-left: 1px solid {border};
     border-top-right-radius: 4px;
@@ -623,7 +828,7 @@ QComboBox QAbstractItemView {{
     color: {fg};
     border: 1px solid {border};
     selection-background-color: {accent};
-    selection-color: #ffffff;
+    selection-color: {accent_fg};
     outline: 0;
 }}
 
@@ -636,13 +841,20 @@ QMenu {{
 }}
 
 QMenu::item {{
+    color: {fg};
+    background-color: transparent;
     padding: 6px 20px 6px 12px;
     border-radius: 4px;
 }}
 
 QMenu::item:selected {{
     background-color: {accent};
-    color: #ffffff;
+    color: {accent_fg};
+}}
+
+QMenu::item:disabled {{
+    color: {muted_fg};
+    background-color: transparent;
 }}
 
 QMenu::separator {{
@@ -739,7 +951,7 @@ QTableView {{
     gridline-color: {border};
     border: 1px solid {border};
     selection-background-color: {accent};
-    selection-color: #ffffff;
+    selection-color: {accent_fg};
 }}
 
 QTableView QHeaderView::section {{
@@ -750,6 +962,13 @@ QTableView QHeaderView::section {{
     border-bottom: 1px solid {border};
     padding: 4px 8px;
     font-weight: 600;
+}}
+
+QTableView QTableCornerButton::section {{
+    background-color: {table_hdr};
+    border: none;
+    border-right: 1px solid {border};
+    border-bottom: 1px solid {border};
 }}
 
 QListWidget, QTreeWidget {{
@@ -775,6 +994,10 @@ QListWidget::item:selected, QTreeWidget::item:selected {{
     font-weight: 600;
 }}
 
+QListWidget::item:disabled, QTreeWidget::item:disabled {{
+    color: {muted_fg};
+}}
+
 QCheckBox, QRadioButton {{
     color: {fg};
     spacing: 6px;
@@ -783,6 +1006,72 @@ QCheckBox, QRadioButton {{
 
 QCheckBox:disabled, QRadioButton:disabled {{
     color: {muted_fg};
+}}
+
+QCheckBox::indicator, QRadioButton::indicator {{
+    width: 14px;
+    height: 14px;
+    background-color: {input_bg};
+    border: 1px solid {border};
+}}
+
+QCheckBox::indicator {{
+    border-radius: 3px;
+}}
+
+QRadioButton::indicator {{
+    border-radius: 8px;
+}}
+
+QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
+    border-color: {accent};
+}}
+
+QCheckBox::indicator:checked {{
+    background-color: {accent};
+    border-color: {accent};
+}}
+
+QRadioButton::indicator:checked {{
+    background-color: {accent};
+    border: 3px solid {input_bg};
+}}
+
+QSlider::groove:horizontal {{
+    height: 4px;
+    background-color: {border};
+    border-radius: 2px;
+}}
+
+QSlider::sub-page:horizontal {{
+    background-color: {accent};
+    border-radius: 2px;
+}}
+
+QSlider::handle:horizontal {{
+    background-color: {accent};
+    border: 2px solid {panel_bg};
+    width: 14px;
+    height: 14px;
+    margin: -5px 0px;
+    border-radius: 7px;
+}}
+
+QSlider::handle:horizontal:hover {{
+    background-color: {_shade_hex(accent, 0.14 if dark else -0.14)};
+}}
+
+QProgressBar {{
+    background-color: {input_bg};
+    color: {fg};
+    border: 1px solid {border};
+    border-radius: 4px;
+    text-align: center;
+}}
+
+QProgressBar::chunk {{
+    background-color: {accent};
+    border-radius: 3px;
 }}
 
 QGroupBox {{

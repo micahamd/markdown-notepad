@@ -73,6 +73,7 @@ from qt_app.theme import (
     THEME_PALETTES,
     ThemeCustomizerDialog,
     apply_palette,
+    build_qt_palette,
     build_qt_stylesheet,
     build_web_theme_payload,
     is_dark_theme,
@@ -894,6 +895,11 @@ class NoteProcessorWindow(QMainWindow):
 
         self.zoom_slider.valueChanged.connect(lambda val: self._set_zoom(int(val)))
         self.zoom_combo.textActivated.connect(self._on_status_zoom_text)
+        if self.zoom_combo.lineEdit() is not None:
+            self.zoom_combo.lineEdit().setCursorPosition(0)
+            self.zoom_combo.lineEdit().returnPressed.connect(
+                lambda: self._on_status_zoom_text(self.zoom_combo.currentText())
+            )
 
     def set_process_activity(self, key: str, active: bool, message: str = "") -> None:
         """Show or clear a persistent non-expiring status-bar activity indicator."""
@@ -1067,6 +1073,8 @@ class NoteProcessorWindow(QMainWindow):
             self.zoom_combo.setCurrentIndex(idx)
         else:
             self.zoom_combo.setCurrentText(label)
+        if self.zoom_combo.lineEdit() is not None:
+            self.zoom_combo.lineEdit().setCursorPosition(0)
         self.zoom_combo.blockSignals(False)
 
     def _on_status_zoom_text(self, txt: str) -> None:
@@ -1180,6 +1188,18 @@ class NoteProcessorWindow(QMainWindow):
     def _wire_sheet_tab(self, tab: QtSpreadsheetTab) -> None:
         tab.modifiedChanged.connect(lambda _d, t=tab: self._refresh_tab_title(t))
         tab.selectionInfoChanged.connect(lambda info, t=tab: self._on_sheet_selection_info(t, info))
+
+        def _sync_sheet_undo_redo() -> None:
+            if self._current_sheet_tab() is tab:
+                self.ribbon.syncSelectionState(
+                    {
+                        "trackChangesEnabled": False,
+                        "canUndo": tab.model.can_undo(),
+                        "canRedo": tab.model.can_redo(),
+                    }
+                )
+
+        tab.model.sheetModified.connect(_sync_sheet_undo_redo)
 
     # ------------------------------------------------------------------ File Open / Save / Export
 
@@ -1430,8 +1450,8 @@ class NoteProcessorWindow(QMainWindow):
     ) -> bool:
         fmt_label = "Markdown" if is_markdown else "Word (.docx)"
         self.set_process_activity("export", True, f"Saving {fmt_label}...")
-        payload = tab.get_payload_sync()
         try:
+            payload = tab.get_payload_sync(strict=True)
             if is_markdown:
                 md_text = prosemirror_to_markdown(
                     payload,
@@ -1445,7 +1465,8 @@ class NoteProcessorWindow(QMainWindow):
                 prosemirror_to_docx(payload, out_path)
         except Exception as exc:
             self.set_process_activity("export", False, "")
-            QMessageBox.critical(self, "Save Failed", f"Could not save '{out_path}':\n{exc}")
+            if not self._headless:
+                QMessageBox.critical(self, "Save Failed", f"Could not save '{out_path}':\n{exc}")
             return False
 
         self.set_process_activity("export", False, f"Saved {os.path.basename(out_path)}")
@@ -1697,6 +1718,10 @@ class NoteProcessorWindow(QMainWindow):
             self.comments_dock.update_track_changes(tab._track_changes)
             self.comments_dock.set_track_changes_enabled(tab._track_changes_enabled)
             self._update_tc_badge(tab._track_changes_enabled, len(tab._track_changes))
+            if isinstance(getattr(tab, "_last_selection_state", None), dict):
+                self.ribbon.syncSelectionState(tab._last_selection_state)
+            else:
+                self.ribbon.syncSelectionState({"trackChangesEnabled": tab._track_changes_enabled})
 
             cached_ol = self._tab_outlines.get(id(tab), [])
             self.navigator_dock.update_outline(cached_ol)
@@ -1718,7 +1743,13 @@ class NoteProcessorWindow(QMainWindow):
             self.comments_dock.update_comments([])
             self.comments_dock.update_track_changes([])
             self.comments_dock.set_track_changes_enabled(False)
-            self.ribbon.syncSelectionState({"trackChangesEnabled": False})
+            self.ribbon.syncSelectionState(
+                {
+                    "trackChangesEnabled": False,
+                    "canUndo": tab.model.can_undo(),
+                    "canRedo": tab.model.can_redo(),
+                }
+            )
             self._sync_dock_ui_state(source_split=False)
             doc_key = tab.file_path or f"sheet:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=True)
@@ -1826,7 +1857,7 @@ class NoteProcessorWindow(QMainWindow):
                 in_proxy = False
                 parent_w = fw.parentWidget()
                 while parent_w is not None:
-                    if isinstance(parent_w, (QWebEngineView, QTableView)):
+                    if isinstance(parent_w, QWebEngineView):
                         in_proxy = True
                         break
                     parent_w = parent_w.parentWidget()
@@ -2127,8 +2158,6 @@ class NoteProcessorWindow(QMainWindow):
             self._insert_caption_dialog(doc)
         elif action == "insert_cross_ref":
             self._insert_cross_ref_dialog(doc)
-        elif action == "find_replace":
-            doc.show_find_bar()
         elif action == "ai_suggest_rewrite":
             self._trigger_ai_rewrite_prompt(doc)
 
@@ -2204,6 +2233,15 @@ class NoteProcessorWindow(QMainWindow):
             cur_doc = self._current_word_tab()
             if cur_doc is not None:
                 cur_doc.trigger_web_action(web_action)
+                return
+            sheet = self._current_sheet_tab()
+            if sheet is not None:
+                if web_action == QWebEnginePage.WebAction.Copy:
+                    sheet._copy_selection()
+                elif web_action == QWebEnginePage.WebAction.Paste:
+                    sheet._paste_clipboard()
+                elif web_action == QWebEnginePage.WebAction.SelectAll:
+                    sheet.table_view.selectAll()
 
         def _send_selection_to_ai() -> None:
             if selected_text.strip():
@@ -2904,6 +2942,7 @@ class NoteProcessorWindow(QMainWindow):
                 dlg = AIDiffPreviewDialog(
                     diff_result,
                     dark=is_dark_theme(self.settings),
+                    accent=self._active_accent(),
                     parent=self,
                 )
                 if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -3224,18 +3263,23 @@ class NoteProcessorWindow(QMainWindow):
     def _do_apply_theme_to_window(self) -> None:
         self._theme_apply_pending = False
         qss = build_qt_stylesheet(self.settings)
+        pal = build_qt_palette(self.settings)
         app = QApplication.instance()
         if app is not None and hasattr(app, "setStyleSheet"):
+            if hasattr(app, "setPalette"):
+                app.setPalette(pal)
             app.setStyleSheet(qss)
             if self.styleSheet():
                 self.setStyleSheet("")
         else:
+            self.setPalette(pal)
             self.setStyleSheet(qss)
 
         dark = is_dark_theme(self.settings)
         accent = self._active_accent()
         theme_name = str(self.settings.get("theme_name") or "")
-        self.ribbon.syncTheme(dark, theme_name=theme_name, accent=accent)
+        theme_fg = str(self.settings.get("visual_fg") or "")
+        self.ribbon.syncTheme(dark, theme_name=theme_name, accent=accent, fg=theme_fg)
         self._rebuild_theme_preset_menu()
         if hasattr(self.ai_dock, "apply_theme"):
             self.ai_dock.apply_theme(dark, accent=accent)

@@ -382,7 +382,7 @@ def _node_plain_text(node: Any) -> str:
         return str((node.get('attrs') or {}).get('latex') or '')
     if ntype == 'crossRef':
         attrs = node.get('attrs') or {}
-        return str(attrs.get('label') or attrs.get('text') or attrs.get('target') or '')
+        return str(attrs.get('display') or attrs.get('label') or attrs.get('targetId') or attrs.get('text') or attrs.get('target') or '')
     if ntype == 'image':
         attrs = node.get('attrs') or {}
         return str(attrs.get('alt') or attrs.get('caption') or attrs.get('src') or '')
@@ -1095,6 +1095,18 @@ def compute_ast_track_changes(
                     merged_rows.append(i_row)
                     any_changed = True
             if merged_rows:
+                row_widths = [
+                    sum(max(1, int((c.get('attrs') or {}).get('colspan') or 1)) for c in (r.get('content') or []))
+                    for r in merged_rows
+                ]
+                max_cols = max(row_widths, default=0)
+                if max_cols > 0:
+                    for r, w in zip(merged_rows, row_widths):
+                        if w < max_cols:
+                            cells = list(r.get('content') or [])
+                            for _ in range(max_cols - w):
+                                cells.append({'type': 'tableCell', 'content': [{'type': 'paragraph'}]})
+                            r['content'] = cells
                 out_tbl['content'] = merged_rows
             before_txt = _node_plain_text(orig_blk)
             after_txt = _node_plain_text(rev_blk)

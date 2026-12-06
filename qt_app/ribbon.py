@@ -361,7 +361,7 @@ class WordRibbon(QWidget):
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         btn.setIconSize(QSize(24, 24))
-        btn.setFixedHeight(60)
+        btn.setFixedHeight(64)
         btn.setMinimumWidth(52)
         btn.setProperty("ribbonSize", "large")
         if popup_mode is not None:
@@ -552,14 +552,18 @@ class WordRibbon(QWidget):
             "Toggle Light / Dark Theme — click to toggle mode, or click arrow for presets & customizer",
             popup_mode=QToolButton.ToolButtonPopupMode.MenuButtonPopup,
         )
+        self._qa_theme_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._qa_theme_btn.clicked.connect(lambda: self.actionTriggered.emit("toggle_theme", None))
         theme_menu = QMenu(self._qa_theme_btn)
         theme_menu.setToolTipsVisible(True)
+        self._qa_theme_preset_actions: Dict[str, QAction] = {}
         for preset_name in THEME_PALETTES.keys():
-            theme_menu.addAction(
+            act = theme_menu.addAction(
                 preset_name.replace("&", "&&"),
                 lambda _chk=False, p=preset_name: self.actionTriggered.emit("apply_theme_preset", p),
             )
+            act.setCheckable(True)
+            self._qa_theme_preset_actions[preset_name] = act
         theme_menu.addSeparator()
         theme_menu.addAction("Customize Theme Colors...", lambda: self.actionTriggered.emit("customize_theme", None))
         self._qa_theme_btn.setMenu(theme_menu)
@@ -616,6 +620,13 @@ class WordRibbon(QWidget):
         self._font_family_cb.textActivated.connect(
             lambda fam: self.commandTriggered.emit("setFontFamily", {"fontFamily": fam.strip()})
         )
+        if self._font_family_cb.lineEdit() is not None:
+            self._font_family_cb.lineEdit().setCursorPosition(0)
+            self._font_family_cb.lineEdit().returnPressed.connect(
+                lambda: self.commandTriggered.emit(
+                    "setFontFamily", {"fontFamily": self._font_family_cb.currentText().strip()}
+                )
+            )
         font_top.addWidget(self._font_family_cb)
 
         self._font_size_cb = QComboBox(page)
@@ -627,6 +638,11 @@ class WordRibbon(QWidget):
         self._font_size_cb.setFixedWidth(68)
         self._font_size_cb.setToolTip("Font Size (pt)")
         self._font_size_cb.textActivated.connect(self._on_font_size_selected)
+        if self._font_size_cb.lineEdit() is not None:
+            self._font_size_cb.lineEdit().setCursorPosition(0)
+            self._font_size_cb.lineEdit().returnPressed.connect(
+                lambda: self._on_font_size_selected(self._font_size_cb.currentText())
+            )
         font_top.addWidget(self._font_size_cb)
         grp_font.body_layout.addLayout(font_top)
 
@@ -1060,7 +1076,7 @@ class WordRibbon(QWidget):
         self._margin_cb = QComboBox(page)
         self._margin_cb.addItems(["Normal", "Narrow", "Wide"])
         self._margin_cb.setFixedHeight(26)
-        self._margin_cb.setFixedWidth(92)
+        self._margin_cb.setFixedWidth(104)
         self._margin_cb.setToolTip("Page Margins (Normal 1 in, Narrow 0.5 in, Wide 1.5 in)")
         self._margin_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit("page_margin_changed", val)
@@ -1073,7 +1089,7 @@ class WordRibbon(QWidget):
         self._columns_cb.addItem("2 Columns", 2)
         self._columns_cb.addItem("3 Columns", 3)
         self._columns_cb.setFixedHeight(26)
-        self._columns_cb.setFixedWidth(100)
+        self._columns_cb.setFixedWidth(114)
         self._columns_cb.setToolTip("Page Text Columns (1, 2, or 3 columns)")
         self._columns_cb.currentIndexChanged.connect(self._on_columns_selected)
 
@@ -1129,7 +1145,7 @@ class WordRibbon(QWidget):
         self._layout_view_mode_cb = QComboBox(page)
         self._layout_view_mode_cb.addItems(["Print Layout", "Continuous"])
         self._layout_view_mode_cb.setFixedHeight(26)
-        self._layout_view_mode_cb.setFixedWidth(116)
+        self._layout_view_mode_cb.setFixedWidth(126)
         self._layout_view_mode_cb.setToolTip("Document View Mode — Paginated Print Layout or Continuous scroll")
         self._layout_view_mode_cb.textActivated.connect(
             lambda val: self.actionTriggered.emit(
@@ -1213,6 +1229,7 @@ class WordRibbon(QWidget):
         self._zoom_cb.setToolTip("Document Zoom Level — pick a preset or type 50%–200%")
         self._zoom_cb.textActivated.connect(self._on_zoom_selected)
         if self._zoom_cb.lineEdit() is not None:
+            self._zoom_cb.lineEdit().setCursorPosition(0)
             self._zoom_cb.lineEdit().returnPressed.connect(self._on_zoom_selected)
         z_row.addWidget(self._zoom_cb)
 
@@ -1583,6 +1600,8 @@ class WordRibbon(QWidget):
         self._font_family_cb.blockSignals(True)
         try:
             self._font_family_cb.setCurrentText(primary_family or "Calibri")
+            if self._font_family_cb.lineEdit() is not None:
+                self._font_family_cb.lineEdit().setCursorPosition(0)
         finally:
             self._font_family_cb.blockSignals(False)
 
@@ -1591,6 +1610,8 @@ class WordRibbon(QWidget):
         self._font_size_cb.blockSignals(True)
         try:
             self._font_size_cb.setCurrentText(num_str or "11")
+            if self._font_size_cb.lineEdit() is not None:
+                self._font_size_cb.lineEdit().setCursorPosition(0)
         finally:
             self._font_size_cb.blockSignals(False)
 
@@ -1701,14 +1722,18 @@ class WordRibbon(QWidget):
             if idx >= 0:
                 self._zoom_cb.setCurrentIndex(idx)
             self._zoom_cb.setCurrentText(label)
+            if self._zoom_cb.lineEdit() is not None:
+                self._zoom_cb.lineEdit().setCursorPosition(0)
         finally:
             self._zoom_cb.blockSignals(False)
 
-    def syncTheme(self, is_dark: bool, theme_name: str = "", accent: str = "") -> None:
-        """Update theme toggle button caption, table picker accent, and vector icon tinting."""
+    def syncTheme(self, is_dark: bool, theme_name: str = "", accent: str = "", fg: str = "") -> None:
+        """Update theme toggle button caption, preset checks, table picker accent, and vector icon tinting."""
         self._is_dark = bool(is_dark)
         pal = THEME_PALETTES.get(theme_name)
-        if pal is not None:
+        if fg and QColor(fg).isValid():
+            self._theme_fg = fg
+        elif pal is not None:
             self._theme_fg = pal["visual_fg"]
         else:
             self._theme_fg = "#e2e8f0" if self._is_dark else "#1e293b"
@@ -1719,6 +1744,12 @@ class WordRibbon(QWidget):
 
         label = theme_name or ("Dark" if is_dark else "Light")
         self._qa_theme_btn.setText(f"Theme: {label}")
+        self._qa_theme_btn.setMinimumWidth(0)
+        self._qa_theme_btn.setMinimumWidth(self._qa_theme_btn.sizeHint().width() + 2)
+        self._qa_theme_btn.updateGeometry()
+        if hasattr(self, "_qa_theme_preset_actions"):
+            for p_name, act in self._qa_theme_preset_actions.items():
+                act.setChecked(p_name == theme_name)
         if accent and hasattr(self, "_table_picker"):
             self._table_picker.set_accent(accent)
         self._refresh_icons()
@@ -1773,9 +1804,10 @@ class WordRibbon(QWidget):
             if stage_text:
                 for btn in (self._qa_read_btn, self._home_read_btn, self._tts_read_sel_btn):
                     btn.setToolTip(stage_text)
+            danger_col = "#f87171" if self._is_dark else "#dc2626"
             for stop_btn in stop_buttons:
                 stop_btn.setStyleSheet(
-                    "QToolButton { color: #dc2626; font-weight: 700; border-color: #dc2626; }"
+                    f"QToolButton {{ color: {danger_col}; font-weight: 700; border-color: {danger_col}; }}"
                 )
         else:
             self._qa_read_btn.setText("Read")

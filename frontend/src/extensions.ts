@@ -268,17 +268,8 @@ export const ParagraphLayout = Extension.create({
           },
           indent: {
             default: null,
-            parseHTML: (element) => {
-              const raw = element.style.marginLeft;
-              if (!raw) return null;
-              const num = parseFloat(raw);
-              return Number.isFinite(num) ? num : null;
-            },
-            renderHTML: (attributes) => {
-              if (attributes.indent === 0 || attributes.indent === '0') return {};
-              const css = _formatPtOrCss(attributes.indent);
-              return css ? { style: `margin-left: ${css}` } : {};
-            },
+            parseHTML: () => null,
+            renderHTML: () => ({}),
           },
         },
       },
@@ -400,6 +391,29 @@ export const CustomTable = Table.extend({
   },
 });
 
+function _isLightBackground(raw: unknown): boolean {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return false;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (s.startsWith('#')) {
+    let hex = s.slice(1);
+    if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+    if (hex.length !== 6) return false;
+    r = parseInt(hex.slice(0, 2), 16);
+    g = parseInt(hex.slice(2, 4), 16);
+    b = parseInt(hex.slice(4, 6), 16);
+  } else {
+    const m = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+    if (!m) return false;
+    r = Number(m[1]);
+    g = Number(m[2]);
+    b = Number(m[3]);
+  }
+  return 0.299 * r + 0.587 * g + 0.114 * b > 150;
+}
+
 export const CustomTableCell = TableCell.extend({
   addAttributes() {
     return {
@@ -409,7 +423,11 @@ export const CustomTableCell = TableCell.extend({
         parseHTML: (element) => element.style.backgroundColor || element.getAttribute('data-background-color') || null,
         renderHTML: (attributes) => {
           if (!attributes.backgroundColor) return {};
-          return { style: `background-color: ${attributes.backgroundColor}` };
+          const attrs: Record<string, string> = { style: `background-color: ${attributes.backgroundColor}` };
+          if (_isLightBackground(attributes.backgroundColor)) {
+            attrs['data-bg-luma'] = 'light';
+          }
+          return attrs;
         },
       },
     };
@@ -425,7 +443,11 @@ export const CustomTableHeader = TableHeader.extend({
         parseHTML: (element) => element.style.backgroundColor || element.getAttribute('data-background-color') || null,
         renderHTML: (attributes) => {
           if (!attributes.backgroundColor) return {};
-          return { style: `background-color: ${attributes.backgroundColor}` };
+          const attrs: Record<string, string> = { style: `background-color: ${attributes.backgroundColor}` };
+          if (_isLightBackground(attributes.backgroundColor)) {
+            attrs['data-bg-luma'] = 'light';
+          }
+          return attrs;
         },
       },
     };
@@ -1245,6 +1267,15 @@ export const Caption = Node.create({
     ];
   },
 
+  addKeyboardShortcuts() {
+    return {
+      Enter: () => {
+        if (!this.editor.isActive(this.name)) return false;
+        return this.editor.chain().splitBlock().setNode('paragraph').run();
+      },
+    };
+  },
+
   addCommands() {
     return {
       insertCaption:
@@ -1418,7 +1449,10 @@ export const CaptionNumberingExtension = Extension.create({
               const label = normalizeCaptionLabel(node.attrs.label);
               const nextNum = (counts[label] || 0) + 1;
               counts[label] = nextNum;
-              const cid = String(node.attrs.captionId || '').trim() || `cap-${pos}`;
+              let cid = String(node.attrs.captionId || '').trim() || `cap-${pos}`;
+              if (captionMap.has(cid)) {
+                cid = nextCaptionId();
+              }
               captionMap.set(cid, { label, number: nextNum });
 
               if (

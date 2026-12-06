@@ -1,6 +1,6 @@
 import { Editor, Extension, Mark, mergeAttributes } from '@tiptap/core';
 import { Mark as PMMark, Node as PMNode } from '@tiptap/pm/model';
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { NodeSelection, Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -142,7 +142,7 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
      */
     const markRangeDeletedOrRemoveInsertions = (
       doc: PMNode,
-      tr: any,
+      tr: Transaction,
       from: number,
       to: number,
       delMark: PMMark,
@@ -151,13 +151,13 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
     ): number => {
       if (from >= to) return from;
       const ops: Array<{ from: number; to: number; kind: 'delete-node' | 'mark-del' }> = [];
-      doc.nodesBetween(from, to, (node, pos) => {
+      doc.nodesBetween(from, to, (node, pos, parent) => {
         if (!node.isText) return;
         const s = Math.max(from, pos);
         const e = Math.min(to, pos + node.nodeSize);
         if (s >= e) return;
         const hasIns = node.marks.some((m) => m.type.name === insTypeName);
-        if (hasIns) {
+        if (hasIns || (parent && !parent.type.allowsMarkType(delMark.type))) {
           ops.push({ from: s, to: e, kind: 'delete-node' });
         } else {
           const hasDel = node.marks.some((m) => m.type.name === delTypeName);
@@ -233,11 +233,11 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             });
 
             const targetParent = tr.doc.resolve(insertPos).parent;
-            // Inherit inline formatting marks at cursor (excluding insertion/deletion and disallowed marks)
-            const baseMarks = state.doc
-              .resolve(from)
-              .marks()
-              .filter((m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type));
+            // Inherit storedMarks or inline formatting marks at cursor
+            const sourceMarks = state.storedMarks ?? state.doc.resolve(from).marks();
+            const baseMarks = sourceMarks.filter(
+              (m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type)
+            );
 
             const finalMarks = targetParent.type.allowsMarkType(insType) ? [...baseMarks, insMark] : baseMarks;
             const textNode = state.schema.text(text, finalMarks);
@@ -253,6 +253,7 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             if (event.ctrlKey || event.metaKey || event.altKey) return false;
 
             const { state } = view;
+            if (state.selection instanceof NodeSelection) return false;
             const insType = state.schema.marks.insertion;
             const delType = state.schema.marks.deletion;
             if (!insType || !delType) return false;
@@ -262,6 +263,12 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             const date = nowIsoUtc();
 
             if (!empty) {
+              let hasText = false;
+              state.doc.nodesBetween(from, to, (n) => {
+                if (n.isText) hasText = true;
+              });
+              if (!hasText) return false;
+
               const tr = state.tr;
               const delMark = delType.create({
                 changeId: nextChangeId('del'),
@@ -286,6 +293,7 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             }
 
             const $from = state.selection.$from;
+            if (!$from.parent.type.allowsMarkType(delType)) return false;
             if (event.key === 'Backspace') {
               if ($from.parentOffset <= 0) return false;
               const beforeNode = $from.nodeBefore;
@@ -431,10 +439,10 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
               date,
             });
             const targetParent = tr.doc.resolve(insertPos).parent;
-            const baseMarks = state.doc
-              .resolve(from)
-              .marks()
-              .filter((m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type));
+            const sourceMarks = state.storedMarks ?? state.doc.resolve(from).marks();
+            const baseMarks = sourceMarks.filter(
+              (m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type)
+            );
             const pasteMarks = targetParent.type.allowsMarkType(insType) ? [...baseMarks, insMark] : baseMarks;
 
             const normalizedPlain = plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -534,7 +542,8 @@ function applyChangeDecision(editor: Editor, targetChangeId: string | null, mode
     if (!node.isText) return;
     for (const mark of node.marks) {
       if (mark.type !== insType && mark.type !== delType) continue;
-      const cid = String(mark.attrs.changeId || '');
+      const kind: 'insertion' | 'deletion' = mark.type === insType ? 'insertion' : 'deletion';
+      const cid = String(mark.attrs.changeId || `${kind}-${pos}`);
       if (targetChangeId !== null && cid !== targetChangeId) continue;
 
       if (mark.type === insType) {
@@ -724,6 +733,88 @@ export function applySuggestionHunks(
 
   view.dispatch(tr);
   return true;
+}
+
+export function applyTrackedTextReplacement(
+  editor: Editor,
+  tr: Transaction,
+  from: number,
+  to: number,
+  replacement: string
+): number {
+  const { schema } = editor.state;
+  const insType = schema.marks.insertion;
+  const delType = schema.marks.deletion;
+  if (!insType || !delType) {
+    if (replacement) {
+      tr.insertText(replacement, from, to);
+      return from + replacement.length;
+    }
+    tr.delete(from, to);
+    return from;
+  }
+
+  const tcStorage = (editor.storage as unknown as Record<string, { author?: string }>).trackChanges;
+  const author = tcStorage?.author || 'User';
+  const date = nowIsoUtc();
+
+  const mappedFrom = tr.mapping.map(from);
+  const mappedTo = tr.mapping.map(to);
+  let insertPos = mappedFrom;
+
+  if (mappedFrom < mappedTo) {
+    const ops: Array<{ from: number; to: number; delIns: boolean }> = [];
+    tr.doc.nodesBetween(mappedFrom, mappedTo, (node, pos, parent) => {
+      if (!node.isText) return;
+      const s = Math.max(mappedFrom, pos);
+      const e = Math.min(mappedTo, pos + node.nodeSize);
+      if (s >= e) return;
+      const hasIns = node.marks.some((m) => m.type === insType);
+      const disallows = parent ? !parent.type.allowsMarkType(delType) : false;
+      if (hasIns || disallows) {
+        ops.push({ from: s, to: e, delIns: true });
+      } else if (!node.marks.some((m) => m.type === delType)) {
+        ops.push({ from: s, to: e, delIns: false });
+      }
+    });
+    const delMark = delType.create({ changeId: nextChangeId('del'), author, date });
+    for (let i = ops.length - 1; i >= 0; i -= 1) {
+      const op = ops[i];
+      if (op.delIns) {
+        tr.delete(op.from, op.to);
+      } else {
+        tr.addMark(op.from, op.to, delMark);
+      }
+    }
+    insertPos = tr.mapping.map(mappedTo);
+  }
+
+  if (!replacement) return insertPos;
+
+  const targetParent = tr.doc.resolve(Math.min(insertPos, tr.doc.content.size)).parent;
+  const insMark = insType.create({ changeId: nextChangeId('ins'), author, date });
+  const baseMarks = (editor.state.storedMarks ?? tr.doc.resolve(Math.min(mappedFrom, tr.doc.content.size)).marks()).filter(
+    (m) => m.type !== insType && m.type !== delType && targetParent.type.allowsMarkType(m.type)
+  );
+  const marks = targetParent.type.allowsMarkType(insType) ? [...baseMarks, insMark] : baseMarks;
+
+  if (targetParent.type.name === 'codeBlock') {
+    tr.insert(insertPos, schema.text(replacement, marks));
+    return insertPos + replacement.length;
+  }
+
+  const lines = replacement.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const nodes: PMNode[] = [];
+  const hardBreakType = schema.nodes.hardBreak;
+  lines.forEach((ln, idx) => {
+    if (ln) nodes.push(schema.text(ln, marks));
+    if (idx < lines.length - 1 && hardBreakType) nodes.push(hardBreakType.create());
+  });
+  if (nodes.length > 0) {
+    tr.insert(insertPos, nodes);
+    return insertPos + nodes.reduce((sum, n) => sum + n.nodeSize, 0);
+  }
+  return insertPos;
 }
 
 export function applyStructuredTrackChanges(

@@ -62,7 +62,6 @@ class NavigatorDock(QDockWidget):
         self._list.setAlternatingRowColors(False)
         self._list.setWordWrap(True)
         self._list.itemClicked.connect(self._on_item_activated)
-        self._list.itemActivated.connect(self._on_item_activated)
         layout.addWidget(self._list, 1)
 
         # Document & Page Setup Summary Card

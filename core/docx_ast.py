@@ -131,6 +131,16 @@ def _normalize_hex(val: Optional[str]) -> Optional[str]:
     if not val or not isinstance(val, str):
         return None
     s = val.strip()
+    rgb_m = re.fullmatch(
+        r'rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[0-9.]+)?\s*\)',
+        s,
+        re.IGNORECASE,
+    )
+    if rgb_m:
+        r = max(0, min(255, int(rgb_m.group(1))))
+        g = max(0, min(255, int(rgb_m.group(2))))
+        b = max(0, min(255, int(rgb_m.group(3))))
+        return f'#{r:02x}{g:02x}{b:02x}'
     if not s.startswith('#'):
         s = '#' + s
     m = re.fullmatch(r'#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})', s)
@@ -1019,7 +1029,11 @@ def _parse_paragraph_segments(
                         'date': child.get(_wtag('date')) or '',
                     },
                 }
-                _walk_container(child, extra_marks + [ins_mark])
+                filtered_marks = [
+                    m for m in extra_marks
+                    if m.get('type') not in ('insertion', 'deletion')
+                ]
+                _walk_container(child, filtered_marks + [ins_mark])
             elif tag == _wtag('del'):
                 del_id = child.get(_wtag('id')) or ''
                 del_mark = {
@@ -1030,7 +1044,11 @@ def _parse_paragraph_segments(
                         'date': child.get(_wtag('date')) or '',
                     },
                 }
-                _walk_container(child, extra_marks + [del_mark])
+                filtered_marks = [
+                    m for m in extra_marks
+                    if m.get('type') not in ('insertion', 'deletion')
+                ]
+                _walk_container(child, filtered_marks + [del_mark])
             elif tag == _wtag('fldSimple'):
                 instr_s = child.get(_wtag('instr')) or ''
                 bm = _parse_field_ref(instr_s)
@@ -1553,6 +1571,42 @@ def _parse_table_element(
     else:
         inferred_style = 'modern'
 
+    # Strip auto-generated built-in table style shading from cell backgroundColor
+    # so dark mode stays legible and switching table styles works later.
+    accent_hdr_bg = None
+    if inferred_style == 'accent-header' and active_colors:
+        for hdr_bg in row0_bgs:
+            norm_hdr = _normalize_hex(hdr_bg)
+            if not norm_hdr:
+                continue
+            expected_border = _blend_hex_with_white(norm_hdr, 0.70).lower()
+            if all(c == expected_border for c in active_colors):
+                accent_hdr_bg = norm_hdr.lower()
+                break
+
+    for r_i, pm_row in enumerate(pm_rows):
+        for pm_cell in pm_row.get('content') or []:
+            c_attrs = pm_cell.get('attrs')
+            if not isinstance(c_attrs, dict) or not c_attrs.get('backgroundColor'):
+                continue
+            bg = str(c_attrs['backgroundColor']).lower()
+            is_builtin = False
+            if inferred_style == 'modern' and r_i == 0 and bg == '#f1f5f9':
+                is_builtin = True
+            elif inferred_style == 'striped' and (
+                (r_i == 0 and bg == '#e2e8f0') or (r_i > 0 and r_i % 2 == 1 and bg == '#f8fafc')
+            ):
+                is_builtin = True
+            elif inferred_style == 'accent-header' and accent_hdr_bg is not None:
+                if r_i == 0 and bg == accent_hdr_bg:
+                    is_builtin = True
+                elif r_i > 0 and bg == '#' + _blend_hex_with_white(accent_hdr_bg, 0.90).lower():
+                    is_builtin = True
+            if is_builtin:
+                c_attrs.pop('backgroundColor', None)
+                if not c_attrs:
+                    pm_cell.pop('attrs', None)
+
     return {'type': 'table', 'attrs': {'tableStyle': inferred_style}, 'content': pm_rows}
 
 
@@ -1589,6 +1643,7 @@ def _parse_block_children(
     active_bq: Optional[dict] = None
     active_code: Optional[dict] = None
     sect_idx = [0]
+    last_orient = ['portrait']
     pending_bookmarks: List[str] = []
     cap_auto_counter = [1]
     cap_label_counters: Dict[str, int] = {}
@@ -1596,11 +1651,13 @@ def _parse_block_children(
     def _next_section_attrs(fallback: str) -> Dict[str, Any]:
         idx = sect_idx[0]
         sect_idx[0] += 1
-        orient = (
+        raw_orient = (
             (section_orients[idx + 1] or None)
             if section_orients and (idx + 1) < len(section_orients)
-            else (fallback or None)
+            else None
         )
+        orient = raw_orient or (fallback or None) or last_orient[0] or 'portrait'
+        last_orient[0] = orient
         cols = (
             section_cols[idx + 1]
             if section_cols and (idx + 1) < len(section_cols)
@@ -2267,11 +2324,19 @@ def _add_image_to_paragraph(paragraph, attrs: dict, max_width_in: float):
     height_px = attrs.get('height')
 
     add_kwargs: Dict[str, Any] = {}
-    if isinstance(width_px, (int, float)) and width_px > 0:
+    has_w = isinstance(width_px, (int, float)) and width_px > 0
+    has_h = isinstance(height_px, (int, float)) and height_px > 0
+    if has_w and has_h:
+        w_in = max(0.2, float(width_px) / 96.0)
+        h_in = max(0.2, float(height_px) / 96.0)
+        scale = min(1.0, max_width_in / w_in, 9.5 / h_in)
+        add_kwargs['width'] = Inches(max(0.2, w_in * scale))
+        add_kwargs['height'] = Inches(max(0.2, h_in * scale))
+    elif has_w:
         add_kwargs['width'] = Inches(min(max_width_in, max(0.2, float(width_px) / 96.0)))
-    if isinstance(height_px, (int, float)) and height_px > 0:
+    elif has_h:
         add_kwargs['height'] = Inches(min(9.5, max(0.2, float(height_px) / 96.0)))
-    if not add_kwargs:
+    else:
         add_kwargs['width'] = Inches(min(max_width_in, 5.2))
 
     run = paragraph.add_run()

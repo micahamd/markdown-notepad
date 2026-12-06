@@ -6,6 +6,7 @@
 
 :root,
 body[data-theme='light'] {
+  color-scheme: light;
   --desk-bg: #e8ecf2;
   --desk-border: #cfd6e0;
   --page-bg: #ffffff;
@@ -40,6 +41,7 @@ body[data-theme='light'] {
   --popover-fg: #0f172a;
   --popover-border: #cbd5e1;
   --popover-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+  --spell-error: #dc2626;
   --zoom: 1;
   --page-width: 816px;
   --page-min-height: 1056px;
@@ -48,6 +50,7 @@ body[data-theme='light'] {
 }
 
 body[data-theme='dark'] {
+  color-scheme: dark;
   --desk-bg: #11161f;
   --desk-border: #253042;
   --page-bg: #1b2230;
@@ -80,6 +83,7 @@ body[data-theme='dark'] {
   --popover-fg: #f1f5f9;
   --popover-border: #334155;
   --popover-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  --spell-error: #f87171;
 }
 
 /* -------------------------------------------------------------------------
@@ -538,6 +542,27 @@ body {
   color: #ffffff;
 }
 
+body[data-theme='dark'] .ProseMirror table[data-table-style='accent-header'] th,
+body[data-theme='dark'] .ProseMirror table[data-table-style='accent-header'] th > p {
+  color: #0f172a;
+}
+
+body[data-theme='dark'] .ProseMirror td[data-bg-luma='light'],
+body[data-theme='dark'] .ProseMirror th[data-bg-luma='light'],
+body[data-theme='dark'] .ProseMirror td[data-bg-luma='light'] p,
+body[data-theme='dark'] .ProseMirror th[data-bg-luma='light'] p {
+  color: #0f172a;
+}
+
+.ProseMirror mark {
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+body[data-theme='dark'] .ProseMirror mark {
+  color: #0f172a;
+}
+
 .ProseMirror table[data-table-style='accent-header'] td {
   border: 1px solid var(--table-border);
 }
@@ -595,7 +620,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px var(--page-pad-x) 18px;
+  padding: 10px var(--page-pad-right, var(--page-pad-x)) 18px var(--page-pad-left, var(--page-pad-x));
   min-height: 44px;
   color: var(--page-muted);
   font-size: 9.5pt;
@@ -609,7 +634,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 20px var(--page-pad-x) 10px;
+  padding: 20px var(--page-pad-right, var(--page-pad-x)) 10px var(--page-pad-left, var(--page-pad-x));
   min-height: 44px;
   color: var(--page-muted);
   font-size: 9.5pt;
@@ -1151,8 +1176,8 @@ body[data-theme='dark'] .sheet-break-band {
 }
 
 .ruler-tab-stop.removing {
-  border-color: #dc2626;
-  opacity: 0.55;
+  border-color: var(--tc-del-line);
+  opacity: 0.85;
 }
 
 /* -------------------------------------------------------------------------
@@ -1200,7 +1225,7 @@ body[data-theme='dark'] .sheet-break-band {
    ------------------------------------------------------------------------- */
 
 .spellcheck-error {
-  text-decoration: wavy underline #dc2626;
+  text-decoration: wavy underline var(--spell-error);
   text-decoration-skip-ink: none;
   text-underline-offset: 2px;
   cursor: pointer;

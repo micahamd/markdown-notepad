@@ -6,6 +6,7 @@ import html
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -18,7 +19,19 @@ from PySide6.QtWidgets import (
 )
 
 
-def _palette(dark: bool) -> Dict[str, str]:
+def _accent_tokens(dark: bool, accent: str = "") -> tuple[str, str, str]:
+    col = QColor((accent or "").strip() or "#4f46e5")
+    if not col.isValid():
+        col = QColor("#4f46e5")
+    bg = col.name()
+    lum = 0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()
+    fg = "#0f172a" if lum > 150.0 else "#ffffff"
+    hover = col.lighter(115).name() if dark else col.darker(115).name()
+    return bg, fg, hover
+
+
+def _palette(dark: bool, accent: str = "") -> Dict[str, str]:
+    btn_pri_bg, btn_pri_fg, btn_pri_hover = _accent_tokens(dark, accent)
     if dark:
         return {
             "dialog_bg": "#18181b",
@@ -47,14 +60,15 @@ def _palette(dark: bool) -> Dict[str, str]:
             "btn_bg": "#27272a",
             "btn_fg": "#e4e4e7",
             "btn_border": "#3f3f46",
-            "btn_primary_bg": "#4f46e5",
-            "btn_primary_fg": "#ffffff",
-            "btn_primary_hover": "#4338ca",
+            "btn_hover": "#3f3f46",
+            "btn_primary_bg": btn_pri_bg,
+            "btn_primary_fg": btn_pri_fg,
+            "btn_primary_hover": btn_pri_hover,
         }
     return {
         "dialog_bg": "#f8fafc",
         "dialog_fg": "#0f172a",
-        "banner_bg": "#eef2ff",
+        "banner_bg": "#f1f5f9",
         "banner_border": "#cbd5e1",
         "banner_fg": "#1e293b",
         "banner_muted": "#475569",
@@ -78,9 +92,10 @@ def _palette(dark: bool) -> Dict[str, str]:
         "btn_bg": "#ffffff",
         "btn_fg": "#0f172a",
         "btn_border": "#cbd5e1",
-        "btn_primary_bg": "#4f46e5",
-        "btn_primary_fg": "#ffffff",
-        "btn_primary_hover": "#4338ca",
+        "btn_hover": "#e2e8f0",
+        "btn_primary_bg": btn_pri_bg,
+        "btn_primary_fg": btn_pri_fg,
+        "btn_primary_hover": btn_pri_hover,
     }
 
 
@@ -212,12 +227,14 @@ class AIDiffPreviewDialog(QDialog):
         self,
         diff_result: dict,
         dark: bool = False,
+        accent: str = "",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._diff_result: Dict[str, Any] = diff_result if isinstance(diff_result, dict) else {}
         self._dark = bool(dark)
-        pal = _palette(self._dark)
+        self._accent = str(accent or "").strip()
+        pal = _palette(self._dark, accent=self._accent)
 
         self.setWindowTitle("AI Track Changes Preview")
         self.resize(780, 580)
@@ -225,11 +242,12 @@ class AIDiffPreviewDialog(QDialog):
 
         self.setStyleSheet(
             f"QDialog {{ background-color: {pal['dialog_bg']}; color: {pal['dialog_fg']}; }}"
-            f"QLabel {{ color: {pal['dialog_fg']}; }}"
+            f"QLabel {{ color: {pal['dialog_fg']}; background: transparent; }}"
             f"QTextBrowser {{ background-color: {pal['browser_bg']}; color: {pal['browser_fg']}; "
             f"border: 1px solid {pal['browser_border']}; border-radius: 6px; padding: 4px; }}"
             f"QPushButton {{ background-color: {pal['btn_bg']}; color: {pal['btn_fg']}; "
             f"border: 1px solid {pal['btn_border']}; border-radius: 5px; padding: 6px 14px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background-color: {pal['btn_hover']}; }}"
         )
 
         root = QVBoxLayout(self)

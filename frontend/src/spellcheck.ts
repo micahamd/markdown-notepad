@@ -180,7 +180,7 @@ function ensurePopoverEl(): HTMLDivElement {
       if (!popoverEl || popoverEl.classList.contains('hidden')) return;
       const target = ev.target as HTMLElement | null;
       if (target && popoverEl.contains(target)) return;
-      if (target?.classList?.contains('spellcheck-error')) return;
+      if (target?.closest?.('.spellcheck-error')) return;
       closeSpellcheckPopover();
     });
     document.addEventListener('keydown', (ev) => {
@@ -510,6 +510,7 @@ export const SpellcheckExtension = Extension.create<SpellcheckOptions>({
           return {
             update(view, prevState) {
               if (!view.state.doc.eq(prevState.doc)) {
+                closeSpellcheckPopover();
                 scheduleSpellcheckRequest(view);
               }
             },

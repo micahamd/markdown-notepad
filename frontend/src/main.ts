@@ -58,6 +58,7 @@ import { initRuler, setRulerVisible as setRulerDisplay, syncRuler } from './rule
 import {
   SpellcheckExtension,
   applySpellcheckResults as applySpellcheckResultsToView,
+  closeSpellcheckPopover,
   getSpellcheckAtPos,
   setSpellcheckEnabled as setSpellcheckViewEnabled,
 } from './spellcheck';
@@ -71,6 +72,7 @@ import {
   acceptChange,
   applyStructuredTrackChanges as applyStructuredTrackChangesToEditor,
   applySuggestionHunks,
+  applyTrackedTextReplacement,
   listTrackChanges,
   rejectAllChanges,
   rejectChange,
@@ -157,7 +159,7 @@ function sanitizeProseMirrorNode(node: any): any {
   }
 
   if (copy.type === 'sectionBreak') {
-    const ori = copy.attrs?.orientation === 'portrait' ? 'portrait' : 'landscape';
+    const ori = copy.attrs?.orientation === 'landscape' ? 'landscape' : 'portrait';
     const rawCols = Number(copy.attrs?.columns);
     const cols = rawCols === 2 || rawCols === 3 ? rawCols : 1;
     const breakType =
@@ -437,10 +439,17 @@ function normalizeMargin(val: unknown): string {
 }
 
 function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
+  const patch = setup || {};
   const merged: PageSetup = {
     ...currentPageSetup,
-    ...(setup || {}),
+    ...patch,
   };
+  if ('margin' in patch && !('margin_left_in' in patch)) {
+    merged.margin_left_in = null;
+  }
+  if ('margin' in patch && !('margin_right_in' in patch)) {
+    merged.margin_right_in = null;
+  }
   merged.page_size = normalizePageSize(merged.page_size);
   merged.orientation = String(merged.orientation || '').toLowerCase() === 'landscape' ? 'landscape' : 'portrait';
   merged.margin = normalizeMargin(merged.margin);
@@ -534,13 +543,20 @@ const _THEME_CSS_VARS = [
 
 function setTheme(themeObj: string | Record<string, unknown>): void {
   let mode: 'light' | 'dark' = 'light';
+  const bodyStyle = document.body.style;
   const rootStyle = document.documentElement.style;
+
+  for (const cssVar of _THEME_CSS_VARS) {
+    rootStyle.removeProperty(cssVar);
+    bodyStyle.removeProperty(cssVar);
+  }
+  rootStyle.removeProperty('--editor-font');
+  rootStyle.removeProperty('--editor-font-size');
+  bodyStyle.removeProperty('--editor-font');
+  bodyStyle.removeProperty('--editor-font-size');
 
   if (typeof themeObj === 'string') {
     mode = themeObj.toLowerCase() === 'dark' ? 'dark' : 'light';
-    for (const cssVar of _THEME_CSS_VARS) {
-      rootStyle.removeProperty(cssVar);
-    }
   } else if (themeObj && typeof themeObj === 'object') {
     const rawMode = String(themeObj.mode || themeObj.theme || themeObj.name || '').toLowerCase();
     if (rawMode === 'dark') mode = 'dark';
@@ -579,22 +595,28 @@ function setTheme(themeObj: string | Record<string, unknown>): void {
       const val = themeObj[key];
       if (typeof val === 'string' && val.trim()) {
         rootStyle.setProperty(cssVar, val.trim());
+        bodyStyle.setProperty(cssVar, val.trim());
       }
     }
 
     const rawFont = themeObj.visual_font ?? themeObj.visualFont;
     if (typeof rawFont === 'string' && rawFont.trim()) {
       const safeFont = rawFont.trim().replace(/["\\]/g, '');
-      rootStyle.setProperty('--editor-font', `"${safeFont}", "Calibri", "Segoe UI", sans-serif`);
+      const fontVal = `"${safeFont}", "Calibri", "Segoe UI", sans-serif`;
+      rootStyle.setProperty('--editor-font', fontVal);
+      bodyStyle.setProperty('--editor-font', fontVal);
     }
 
     const rawFontSize = themeObj.visual_font_size ?? themeObj.visualFontSize;
     if (typeof rawFontSize === 'number' && Number.isFinite(rawFontSize) && rawFontSize > 0) {
-      rootStyle.setProperty('--editor-font-size', `${rawFontSize}pt`);
+      const sizeVal = `${rawFontSize}pt`;
+      rootStyle.setProperty('--editor-font-size', sizeVal);
+      bodyStyle.setProperty('--editor-font-size', sizeVal);
     } else if (typeof rawFontSize === 'string' && rawFontSize.trim()) {
       const s = rawFontSize.trim();
       const cssSize = /^\d+(?:\.\d+)?$/.test(s) ? `${s}pt` : s;
       rootStyle.setProperty('--editor-font-size', cssSize);
+      bodyStyle.setProperty('--editor-font-size', cssSize);
     }
   }
 
@@ -841,6 +863,15 @@ document.getElementById('editor')?.addEventListener('click', (ev) => {
   }
 });
 
+document.getElementById('desk')?.addEventListener(
+  'scroll',
+  () => {
+    closeSpellcheckPopover();
+    updateFloatingReviewBar();
+  },
+  { passive: true }
+);
+
 // ---------------------------------------------------------------------------
 // Find & Replace Helpers
 // ---------------------------------------------------------------------------
@@ -967,7 +998,13 @@ function replaceCurrent(
   const matchesCur = caseSensitive ? selected === query : selected.toLowerCase() === query.toLowerCase();
 
   if (matchesCur && from < to) {
-    const tr = editor.state.tr.insertText(replacement, from, to);
+    const tr = editor.state.tr;
+    const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
+    if (tcEnabled) {
+      applyTrackedTextReplacement(editor, tr, from, to, replacement);
+    } else {
+      tr.insertText(replacement, from, to);
+    }
     editor.view.dispatch(tr);
     const after = findNext(query, caseSensitive, true);
     return { replaced: true, total: after.total };
@@ -981,10 +1018,15 @@ function replaceAll(query: string, replacement: string, caseSensitive = false): 
   const matches = findMatches(query, caseSensitive);
   if (matches.length === 0) return { count: 0 };
 
+  const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
   const tr = editor.state.tr;
   for (let i = matches.length - 1; i >= 0; i -= 1) {
     const m = matches[i];
-    tr.insertText(replacement, m.from, m.to);
+    if (tcEnabled) {
+      applyTrackedTextReplacement(editor, tr, m.from, m.to, replacement);
+    } else {
+      tr.insertText(replacement, m.from, m.to);
+    }
   }
   editor.view.dispatch(tr);
   return { count: matches.length };
@@ -1308,7 +1350,39 @@ const editorAPI = {
   },
 
   insertTextAtCursor(text: string): boolean {
-    return editor.chain().focus().insertContent(String(text ?? '')).run();
+    const raw = String(text ?? '');
+    editor.commands.focus();
+    const { from, to } = editor.state.selection;
+    const tr = editor.state.tr;
+    const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
+    if (tcEnabled) {
+      applyTrackedTextReplacement(editor, tr, from, to, raw);
+    } else {
+      const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const parent = tr.doc.resolve(from).parent;
+      if (parent.type.name === 'codeBlock') {
+        tr.insertText(normalized, from, to);
+      } else {
+        const lines = normalized.split('\n');
+        const schema = editor.state.schema;
+        const marks = (editor.state.storedMarks ?? tr.doc.resolve(from).marks()).filter((m) =>
+          parent.type.allowsMarkType(m.type)
+        );
+        const nodes = [] as Array<ReturnType<typeof schema.text>>;
+        const hardBreakType = schema.nodes.hardBreak;
+        lines.forEach((ln, idx) => {
+          if (ln) nodes.push(schema.text(ln, marks));
+          if (idx < lines.length - 1 && hardBreakType) nodes.push(hardBreakType.create());
+        });
+        if (nodes.length > 0) {
+          tr.replaceWith(from, to, nodes);
+        } else if (from < to) {
+          tr.delete(from, to);
+        }
+      }
+    }
+    editor.view.dispatch(tr);
+    return true;
   },
 
   getSelectedText(): string {

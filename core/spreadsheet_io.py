@@ -269,13 +269,17 @@ def load_spreadsheet_to_engine(filepath: str) -> Tuple[Any, Dict[str, Any]]:
                 for k, s in data.get('styles', {}).items():
                     r_s, c_s = str(k).split(',')
                     engine.cell_styles[(int(r_s), int(c_s))] = dict(s)
+                meta['sheet_name'] = str(data.get('sheet_name') or 'Sheet1')
                 meta['col_widths'] = {int(k): v for k, v in data.get('col_widths', {}).items()}
                 meta['row_heights'] = {int(k): v for k, v in data.get('row_heights', {}).items()}
                 meta['freeze_top_row'] = bool(data.get('freeze_top_row', False))
+                meta['frozen_row'] = max(0, int(data.get('frozen_row') or (1 if meta['freeze_top_row'] else 0)))
+                meta['frozen_col'] = max(0, int(data.get('frozen_col') or 0))
+                if data.get('freeze_panes'):
+                    meta['freeze_panes'] = str(data.get('freeze_panes'))
+                elif meta['frozen_row'] > 0 or meta['frozen_col'] > 0:
+                    meta['freeze_panes'] = st_mod.cell_to_ref(meta['frozen_row'], meta['frozen_col'])
                 meta['default_wrap'] = bool(data.get('default_wrap', False))
-                if meta['freeze_top_row']:
-                    meta['frozen_row'] = 1
-                    meta['freeze_panes'] = 'A2'
                 engine.recalculate_all()
                 return engine, meta
 
@@ -338,7 +342,13 @@ def save_engine_to_spreadsheet(
         for r, c in sorted(all_coords):
             ws_cell = ws.cell(row=r + 1, column=c + 1)
             if (r, c) in engine.raw_cells:
-                ws_cell.value = _xlsx_value_from_raw(engine.raw_cells[(r, c)])
+                raw_val = engine.raw_cells[(r, c)]
+                if isinstance(raw_val, str) and raw_val.startswith("'"):
+                    ws_cell.value = raw_val[1:]
+                    ws_cell.data_type = 's'
+                    ws_cell.quotePrefix = True
+                else:
+                    ws_cell.value = _xlsx_value_from_raw(raw_val)
             st = engine.cell_styles.get((r, c), {})
             if not st:
                 continue
@@ -366,12 +376,19 @@ def save_engine_to_spreadsheet(
             if align_kwargs:
                 ws_cell.alignment = OpenpyxlAlignment(**align_kwargs)
             fmt = st.get('format')
+            dp = st.get('decimal_places')
+            dp_int = int(dp) if isinstance(dp, int) and dp >= 0 else None
             if fmt == 'currency':
-                ws_cell.number_format = '$#,##0.00'
+                dec_s = f'.{"0" * dp_int}' if (dp_int is not None and dp_int > 0) else ('' if dp_int == 0 else '.00')
+                ws_cell.number_format = f'$#,##0{dec_s}'
             elif fmt == 'percent':
-                ws_cell.number_format = '0.0%'
+                dec_s = f'.{"0" * dp_int}' if (dp_int is not None and dp_int > 0) else ('' if dp_int == 0 else '.0')
+                ws_cell.number_format = f'0{dec_s}%'
             elif fmt == 'fixed2':
                 ws_cell.number_format = '#,##0.00'
+            elif dp_int is not None:
+                dec_s = f'.{"0" * dp_int}' if dp_int > 0 else ''
+                ws_cell.number_format = f'#,##0{dec_s}'
 
         for c_idx, px in (eff_meta.get('col_widths') or {}).items():
             try:
@@ -417,11 +434,15 @@ def save_engine_to_spreadsheet(
     if ext == '.mdsheet':
         data = {
             'type': 'spreadsheet',
+            'sheet_name': str(eff_meta.get('sheet_name') or 'Sheet1'),
             'cells': {f'{r},{c}': val for (r, c), val in engine.raw_cells.items()},
             'col_widths': eff_meta.get('col_widths') or {},
             'row_heights': eff_meta.get('row_heights') or {},
             'styles': {f'{r},{c}': s for (r, c), s in engine.cell_styles.items()},
             'freeze_top_row': bool(eff_meta.get('freeze_top_row', False)),
+            'frozen_row': max(0, int(eff_meta.get('frozen_row') or 0)),
+            'frozen_col': max(0, int(eff_meta.get('frozen_col') or 0)),
+            'freeze_panes': eff_meta.get('freeze_panes'),
             'default_wrap': bool(eff_meta.get('default_wrap', False)),
         }
         with open(filepath, 'w', encoding='utf-8') as f:

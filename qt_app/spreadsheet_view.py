@@ -121,6 +121,7 @@ class FormulaTableModel(QAbstractTableModel):
         self._cols: int = max(1, int(cols))
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
+        self._is_dark: bool = False
         if self.engine.raw_cells and not self.engine.computed_values:
             self.engine.recalculate_all()
 
@@ -202,7 +203,7 @@ class FormulaTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole:
             val = self.engine.get_value(r, c)
             if isinstance(val, str) and val in FormulaEngine._ALL_ERRORS:
-                return QBrush(QColor("#dc2626"))
+                return QBrush(QColor("#f87171" if self._is_dark else "#dc2626"))
             fg_hex = _normalize_hex_color(style.get("fg"))
             if fg_hex:
                 return QBrush(QColor(fg_hex))
@@ -662,6 +663,7 @@ class _SpreadsheetDiffQtDialog(QDialog):
         btn_row.addWidget(cancel_btn)
 
         apply_btn = QPushButton("Apply Selected", self)
+        apply_btn.setObjectName("PrimaryButton")
         apply_btn.setDefault(True)
         apply_btn.clicked.connect(self._accept_selected)
         btn_row.addWidget(apply_btn)
@@ -939,6 +941,9 @@ class QtSpreadsheetTab(QWidget):
         find_layout.addWidget(self.find_close_btn)
 
         self.find_bar.setVisible(False)
+        esc_sc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.find_bar)
+        esc_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc_sc.activated.connect(self.hide_find_bar)
         root.addWidget(self.find_bar)
 
         # ---- Main QTableView Grid --------------------------------------
@@ -986,6 +991,7 @@ class QtSpreadsheetTab(QWidget):
     def apply_theme(self, dark: bool, accent: Optional[str] = None) -> None:
         """Apply light or dark theme styling to spreadsheet formula bar and separators."""
         self._is_dark = bool(dark)
+        self.model._is_dark = self._is_dark
         self._accent = (accent or "").strip() or None
         acc = self._accent
         if self._is_dark:
@@ -1034,9 +1040,7 @@ class QtSpreadsheetTab(QWidget):
         layout.addWidget(sep)
 
     def _setup_shortcuts(self) -> None:
-        find_sc = QShortcut(QKeySequence.StandardKey.Find, self)
-        find_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        find_sc.activated.connect(self.show_find_bar)
+        pass
 
     def _select_initial_cell(self) -> None:
         idx = self.model.index(0, 0)
@@ -1305,7 +1309,9 @@ class QtSpreadsheetTab(QWidget):
         text = cb.text()
         if not text:
             return
-        norm_text = text.replace("\r\n", "\n")
+        norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if norm_text.endswith("\n"):
+            norm_text = norm_text[:-1]
         cur = self.table_view.currentIndex()
         start_r = cur.row() if cur.isValid() else 0
         start_c = cur.column() if cur.isValid() else 0

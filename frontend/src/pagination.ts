@@ -232,7 +232,8 @@ function measureAndUpdate(view: EditorView): void {
     if (typeName === 'pageBreak' || typeName === 'sectionBreak') {
       const domNode = view.nodeDOM(offset);
       const effectiveFooter = diffFirstPage && pageNum === 1 ? '' : footerText;
-      updateExplicitBreakDOM(domNode, headerText, effectiveFooter, pageNum, showPageNumbers);
+      const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
+      updateExplicitBreakDOM(domNode, headerText, effectiveFooter, pageNum, showBreakPageNum);
 
       const nodeOri = node.attrs?.orientation;
       if (nodeOri === 'portrait' || nodeOri === 'landscape') {
@@ -276,6 +277,7 @@ function measureAndUpdate(view: EditorView): void {
     if (currentViewMode === 'print') {
       if (acc > 0 && acc + blockH > bodyHeight) {
         const fillerPx = Math.max(0, Math.min(bodyHeight - acc, bodyHeight * 0.85));
+        const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
         breaks.push({
           pos: offset,
           endingPage: pageNum,
@@ -283,7 +285,7 @@ function measureAndUpdate(view: EditorView): void {
           fillerPx,
           headerText,
           footerText: diffFirstPage && pageNum === 1 ? '' : footerText,
-          showPageNumbers,
+          showPageNumbers: showBreakPageNum,
         });
         pageRanges.push({ page: pageNum, from: currentPageStart, to: offset });
         pageNum += 1;
@@ -340,7 +342,7 @@ function measureAndUpdate(view: EditorView): void {
     Decoration.widget(b.pos, () => createAutoBreakDOM(b), {
       side: -1,
       ignoreSelection: true,
-      key: `auto-break-${b.endingPage}-${b.pos}-${Math.round(b.fillerPx)}-${showPageNumbers ? 1 : 0}`,
+      key: `auto-break-${b.endingPage}-${b.pos}-${Math.round(b.fillerPx)}-${b.showPageNumbers ? 1 : 0}-${b.headerText}|${b.footerText}`,
     })
   );
   const nodeDecos = secSlices.map((s) =>

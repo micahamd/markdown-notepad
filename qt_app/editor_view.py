@@ -25,6 +25,7 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtGui import (
+    QColor,
     QContextMenuEvent,
     QDragEnterEvent,
     QDragMoveEvent,
@@ -357,6 +358,7 @@ class WordDocumentTab(QWidget):
         self._view_mode: str = "print"
         self._ruler_visible: bool = False
         self._spellcheck_enabled: bool = True
+        self._last_selection_state: Optional[Dict[str, Any]] = None
         self._export_helper_tabs: List["WordDocumentTab"] = []
         self._last_context_snapshot: Dict[str, Any] = {
             "selectedText": "",
@@ -412,6 +414,7 @@ class WordDocumentTab(QWidget):
         self._replace_all_btn = QPushButton("Replace All", self.find_bar)
         self._find_close_btn = QPushButton("×", self.find_bar)
         self._find_close_btn.setFixedWidth(26)
+        self._find_close_btn.setStyleSheet("QPushButton { padding: 0px; }")
         self._find_close_btn.setToolTip("Close Find & Replace")
 
         for w in (
@@ -580,6 +583,7 @@ class WordDocumentTab(QWidget):
 
     def _on_bridge_selection_state(self, state: dict) -> None:
         if isinstance(state, dict):
+            self._last_selection_state = dict(state)
             for key in (
                 "selectedText",
                 "hasSelection",
@@ -877,7 +881,7 @@ class WordDocumentTab(QWidget):
         self.is_modified = False
         self.modifiedChanged.emit(False)
 
-    def get_payload_sync(self) -> dict:
+    def get_payload_sync(self, strict: bool = False) -> dict:
         if not self.is_ready:
             if self._pending_payload is not None:
                 return copy.deepcopy(self._pending_payload)
@@ -895,6 +899,9 @@ class WordDocumentTab(QWidget):
                 **dict(res.get("page_setup") or {}),
             }
             return res
+
+        if strict:
+            raise RuntimeError("Timed out reading current document state from editor.")
 
         return {
             "doc": {"type": "doc", "content": [{"type": "paragraph"}]},
@@ -1060,6 +1067,21 @@ class WordDocumentTab(QWidget):
 
     def set_theme(self, theme_dict: dict) -> None:
         self._pending_theme = dict(theme_dict or {})
+        desk_bg = str(self._pending_theme.get("desk_bg") or self._pending_theme.get("deskBg") or "").strip()
+        if desk_bg and QColor(desk_bg).isValid() and hasattr(self, "_page") and self._page is not None:
+            self._page.setBackgroundColor(QColor(desk_bg))
+        src_font = str(self._pending_theme.get("source_font") or "").strip()
+        src_size = self._pending_theme.get("source_font_size")
+        if hasattr(self, "source_editor") and (src_font or src_size):
+            f = self.source_editor.font()
+            if src_font:
+                f.setFamily(src_font)
+            if src_size:
+                try:
+                    f.setPointSize(max(7, min(36, int(src_size))))
+                except (TypeError, ValueError):
+                    pass
+            self.source_editor.setFont(f)
         if not self.is_ready or not self.isVisible():
             self._theme_dirty_for_web = True
             return
@@ -1087,7 +1109,12 @@ class WordDocumentTab(QWidget):
             QTimer.singleShot(20, _push)
 
     def set_page_setup(self, setup: dict) -> None:
-        merged = {**self._page_setup, **dict(setup or {})}
+        patch = dict(setup or {})
+        merged = {**self._page_setup, **patch}
+        if "margin" in patch and "margin_left_in" not in patch:
+            merged["margin_left_in"] = None
+        if "margin" in patch and "margin_right_in" not in patch:
+            merged["margin_right_in"] = None
         self._page_setup = merged
         if not self.is_ready:
             if self._pending_payload is not None:
@@ -1393,6 +1420,14 @@ class WordDocumentTab(QWidget):
 
         temp_tab = WordDocumentTab(self.profile)
         temp_tab._spellcheck_enabled = False
+        if isinstance(self._pending_theme, dict):
+            pdf_theme = {
+                "mode": "light",
+                "visual_font": self._pending_theme.get("visual_font", "Calibri"),
+                "visual_font_size": self._pending_theme.get("visual_font_size", 11),
+            }
+            temp_tab._pending_theme = pdf_theme
+            temp_tab._theme_dirty_for_web = True
         temp_tab.resize(1024, 900)
         temp_tab.hide()
         self._export_helper_tabs.append(temp_tab)

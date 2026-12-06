@@ -24,8 +24,55 @@ _MARGIN_PRESET_PT: Dict[str, float] = {
 _DEFAULT_MARGIN_PT = 54.0
 _FONT_NAME = "helv"
 _FONT_SIZE = 9.0
+_UNICODE_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\segoeui.ttf",
+    r"C:\Windows\Fonts\calibri.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+)
+_CACHED_TTF_PATH: Optional[str] = None
+_CACHED_FITZ_FONT: Optional[Any] = None
 
 
+def _resolve_pdf_font() -> Tuple[str, Optional[str], Optional[Any]]:
+    """Resolve an available Unicode TTF font for PyMuPDF stamping, falling back to 'helv'."""
+    global _CACHED_TTF_PATH, _CACHED_FITZ_FONT
+    if _CACHED_TTF_PATH is not None and _CACHED_FITZ_FONT is not None:
+        return "unicode_ttf", _CACHED_TTF_PATH, _CACHED_FITZ_FONT
+    for cand in _UNICODE_FONT_CANDIDATES:
+        if os.path.isfile(cand):
+            try:
+                fnt = fitz.Font(fontfile=cand)
+                _CACHED_TTF_PATH = cand
+                _CACHED_FITZ_FONT = fnt
+                return "unicode_ttf", cand, fnt
+            except Exception:
+                continue
+    return _FONT_NAME, None, None
+
+
+def _measure_text_width(text: str, fontname: str, font_obj: Optional[Any]) -> float:
+    if font_obj is not None:
+        return float(font_obj.text_length(text, fontsize=_FONT_SIZE))
+    return float(fitz.get_text_length(text, fontname=fontname, fontsize=_FONT_SIZE))
+
+
+def _fit_text(text: str, max_width: float, fontname: str = _FONT_NAME, font_obj: Optional[Any] = None) -> str:
+    """Truncate text with ellipsis if its rendered width exceeds max_width."""
+    if not text or max_width <= 8.0:
+        return ""
+    if _measure_text_width(text, fontname, font_obj) <= max_width:
+        return text
+    ellipsis = "..."
+    trimmed = text
+    while trimmed:
+        candidate = trimmed + ellipsis
+        if _measure_text_width(candidate, fontname, font_obj) <= max_width:
+            return candidate
+        trimmed = trimmed[:-1]
+    return ""
 def _resolve_horizontal_margins(page_setup: Dict[str, Any], page_width: float) -> Tuple[float, float]:
     """Return clamped (left_pt, right_pt) margins from page_setup."""
     preset_raw = str(page_setup.get("margin") or "").strip().lower()
@@ -49,22 +96,6 @@ def _resolve_horizontal_margins(page_setup: Dict[str, Any], page_width: float) -
     left_pt = max(18.0, min(left_pt, max_side))
     right_pt = max(18.0, min(right_pt, max_side))
     return left_pt, right_pt
-
-
-def _fit_text(text: str, max_width: float) -> str:
-    """Truncate text with ellipsis if its rendered width exceeds max_width."""
-    if not text or max_width <= 8.0:
-        return ""
-    if fitz.get_text_length(text, fontname=_FONT_NAME, fontsize=_FONT_SIZE) <= max_width:
-        return text
-    ellipsis = "..."
-    trimmed = text
-    while trimmed:
-        candidate = trimmed + ellipsis
-        if fitz.get_text_length(candidate, fontname=_FONT_NAME, fontsize=_FONT_SIZE) <= max_width:
-            return candidate
-        trimmed = trimmed[:-1]
-    return ""
 
 
 def _atomic_save_pdf(doc: fitz.Document, target_path: Path) -> None:
@@ -117,6 +148,11 @@ def stamp_pdf_headers_footers(
             doc.close()
             return False
 
+        fontname, fontfile, font_obj = _resolve_pdf_font()
+        text_font_kw: Dict[str, Any] = (
+            {"fontname": fontname, "fontfile": fontfile} if fontfile else {"fontname": fontname}
+        )
+
         for idx in range(total_pages):
             if different_first_page and idx == 0:
                 continue
@@ -129,14 +165,14 @@ def stamp_pdf_headers_footers(
             avail_w = max(0.0, page_w - left_pt - right_pt)
 
             if header_text and page_h > 60.0:
-                fitted_hdr = _fit_text(header_text, avail_w)
+                fitted_hdr = _fit_text(header_text, avail_w, fontname=fontname, font_obj=font_obj)
                 if fitted_hdr:
                     page.insert_text(
                         fitz.Point(left_pt, 28.0),
                         fitted_hdr,
                         fontsize=_FONT_SIZE,
-                        fontname=_FONT_NAME,
                         color=_HEADER_FOOTER_COLOR,
+                        **text_font_kw,
                     )
                     page.draw_line(
                         fitz.Point(left_pt, 33.0),
@@ -151,30 +187,26 @@ def stamp_pdf_headers_footers(
 
                 if show_page_numbers:
                     page_num_str = f"Page {idx + 1} of {total_pages}"
-                    num_w = fitz.get_text_length(
-                        page_num_str,
-                        fontname=_FONT_NAME,
-                        fontsize=_FONT_SIZE,
-                    )
+                    num_w = _measure_text_width(page_num_str, fontname, font_obj)
                     num_x = max(left_pt, page_w - right_pt - num_w)
                     page.insert_text(
                         fitz.Point(num_x, footer_y),
                         page_num_str,
                         fontsize=_FONT_SIZE,
-                        fontname=_FONT_NAME,
                         color=_HEADER_FOOTER_COLOR,
+                        **text_font_kw,
                     )
                     footer_max_w = max(0.0, num_x - left_pt - 12.0)
 
                 if footer_text:
-                    fitted_ftr = _fit_text(footer_text, footer_max_w)
+                    fitted_ftr = _fit_text(footer_text, footer_max_w, fontname=fontname, font_obj=font_obj)
                     if fitted_ftr:
                         page.insert_text(
                             fitz.Point(left_pt, footer_y),
                             fitted_ftr,
                             fontsize=_FONT_SIZE,
-                            fontname=_FONT_NAME,
                             color=_HEADER_FOOTER_COLOR,
+                            **text_font_kw,
                         )
 
         _atomic_save_pdf(doc, target)

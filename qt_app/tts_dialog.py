@@ -184,9 +184,11 @@ class DictationPropertiesQtDialog(QDialog):
         banner.setWordWrap(True)
         root.addWidget(banner)
 
+        is_dark = self.palette().color(self.backgroundRole()).lightness() < 128
         if not TTS_MANAGER_AVAILABLE:
             warn = QLabel(f"TTS engine unavailable: {_TTS_IMPORT_ERROR}", self)
-            warn.setStyleSheet("color: #dc2626; font-weight: 600;")
+            err_col = "#f87171" if is_dark else "#dc2626"
+            warn.setStyleSheet(f"color: {err_col}; font-weight: 600;")
             warn.setWordWrap(True)
             root.addWidget(warn)
         elif not REVERB_TTS_AVAILABLE:
@@ -194,7 +196,8 @@ class DictationPropertiesQtDialog(QDialog):
                 "Note: 'reverb-tts' package is not installed yet. Settings can still be edited and saved.",
                 self,
             )
-            warn.setStyleSheet("color: #d97706;")
+            warn_col = "#fbbf24" if is_dark else "#d97706"
+            warn.setStyleSheet(f"color: {warn_col};")
             warn.setWordWrap(True)
             root.addWidget(warn)
 
@@ -302,8 +305,22 @@ class DictationPropertiesQtDialog(QDialog):
         self._speed_spin.setSingleStep(0.05)
         self._speed_spin.setDecimals(2)
         self._speed_spin.setSuffix("x")
-        self._speed_slider.valueChanged.connect(lambda v: self._speed_spin.setValue(v / 100.0))
-        self._speed_spin.valueChanged.connect(lambda v: self._speed_slider.setValue(round(v * 100)))
+        def _sync_slider_to_spin(v: int) -> None:
+            self._speed_spin.blockSignals(True)
+            try:
+                self._speed_spin.setValue(v / 100.0)
+            finally:
+                self._speed_spin.blockSignals(False)
+
+        def _sync_spin_to_slider(v: float) -> None:
+            self._speed_slider.blockSignals(True)
+            try:
+                self._speed_slider.setValue(round(v * 100))
+            finally:
+                self._speed_slider.blockSignals(False)
+
+        self._speed_slider.valueChanged.connect(_sync_slider_to_spin)
+        self._speed_spin.valueChanged.connect(_sync_spin_to_slider)
         speed_row.addWidget(self._speed_slider, 1)
         speed_row.addWidget(self._speed_spin)
         p_form.addRow("Speech Speed:", speed_row)
@@ -335,7 +352,7 @@ class DictationPropertiesQtDialog(QDialog):
         self._test_btn = QPushButton("▶ Test Voice", grp_test)
         self._test_btn.clicked.connect(self._test_voice)
         self._stop_btn = QPushButton("⏹ Stop", grp_test)
-        self._stop_btn.setEnabled(False)
+        self._stop_btn.setEnabled(bool(self.manager is not None and self.manager.is_speaking()))
         self._stop_btn.clicked.connect(self._stop_voice)
         t_row.addWidget(self._test_edit, 1)
         t_row.addWidget(self._test_btn)

@@ -528,7 +528,7 @@ class AISettingsQtDialog(QDialog):
 
         ctx_hint = QLabel("Use {selection} (or {text}) where selected text should be inserted.", ctx_tab)
         ctx_hint.setWordWrap(True)
-        ctx_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        ctx_hint.setObjectName("MutedHint")
         ctx_right.addWidget(ctx_hint)
 
         ctx_layout.addLayout(ctx_right, 3)
@@ -1500,6 +1500,7 @@ class AIChatDock(QDockWidget):
         self._pending_notices: Dict[Tuple[Optional[str], str], List[ChatMessage]] = {}
         self._completed_workers: List[AIStreamWorker] = []
         self._stream_card: Optional[_MessageCard] = None
+        self._last_busy_emitted: bool = False
 
         self._ctx_timer = QTimer(self)
         self._ctx_timer.setSingleShot(True)
@@ -1560,7 +1561,11 @@ class AIChatDock(QDockWidget):
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.model_combo.setMinimumContentsLength(10)
         self.model_combo.setToolTip("Select or type the model identifier for the active provider")
-        self.model_combo.currentTextChanged.connect(self._on_header_model_changed)
+        self.model_combo.textActivated.connect(self._on_header_model_changed)
+        if self.model_combo.lineEdit() is not None:
+            self.model_combo.lineEdit().editingFinished.connect(
+                lambda: self._on_header_model_changed(self.model_combo.currentText())
+            )
         hdr_row.addWidget(self.model_combo, 1)
 
         root.addLayout(hdr_row)
@@ -1818,8 +1823,10 @@ class AIChatDock(QDockWidget):
         if self._active_jobs:
             any_streaming = any(j.first_chunk_reported for j in self._active_jobs.values())
             msg = "AI Assistant: Streaming response..." if any_streaming else "AI Assistant: Generating response..."
+            self._last_busy_emitted = True
             self.busyStateChanged.emit(True, msg)
-        else:
+        elif self._last_busy_emitted or explicit_status:
+            self._last_busy_emitted = False
             final_note = explicit_status or "Ready"
             self.busyStateChanged.emit(False, f"AI Assistant: {final_note}")
 
@@ -2231,7 +2238,7 @@ class AIChatDock(QDockWidget):
             rm_btn.setFixedSize(16, 16)
             rm_btn.setToolTip(f"Remove {att['name']}")
             rm_btn.setStyleSheet(
-                f"QPushButton {{ border: none; background: transparent; font-size: 10px; color: {rm_fg}; }}"
+                f"QPushButton {{ border: none; padding: 0px; background: transparent; font-size: 10px; color: {rm_fg}; }}"
                 f"QPushButton:hover {{ color: {rm_hover}; }}"
             )
             rm_btn.clicked.connect(lambda _checked=False, aid=att_id: self._remove_attachment(aid))
@@ -2253,6 +2260,8 @@ class AIChatDock(QDockWidget):
             item = self.feed_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     @staticmethod
