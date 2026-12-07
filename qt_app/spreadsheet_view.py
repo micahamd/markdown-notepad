@@ -135,8 +135,17 @@ class FormulaTableModel(QAbstractTableModel):
         self._display_cache: Dict[Tuple[int, int], str] = {}
         self._brush_cache: Dict[str, QBrush] = {}
         self._font_cache: Dict[Tuple[bool, bool, bool], QFont] = {}
+        self._font_point_size: Optional[float] = None
         if self.engine.raw_cells and not self.engine.computed_values:
             self.engine.recalculate_all()
+
+    def set_font_point_size(self, pt: Optional[float]) -> None:
+        self._font_point_size = float(pt) if pt is not None else None
+        self._font_cache.clear()
+        if self.engine.cell_styles:
+            self._emit_dirty_coords(
+                self.engine.cell_styles.keys(), [int(Qt.ItemDataRole.FontRole)]
+            )
 
     def _get_brush(self, hex_str: str) -> QBrush:
         brush = self._brush_cache.get(hex_str)
@@ -150,6 +159,8 @@ class FormulaTableModel(QAbstractTableModel):
         font = self._font_cache.get(key)
         if font is None:
             font = QFont()
+            if self._font_point_size is not None:
+                font.setPointSizeF(self._font_point_size)
             font.setBold(bold)
             font.setItalic(italic)
             font.setUnderline(underline)
@@ -995,12 +1006,121 @@ class _SpreadsheetDiffQtDialog(QDialog):
 
 
 class _SpreadsheetTableView(QTableView):
-    """QTableView supporting Enter/Tab navigation, Delete clear, and clipboard ops."""
+    """QTableView supporting Enter/Tab/Ctrl-Arrow navigation, Delete clear, clipboard ops, and zoom."""
 
     deleteRequested = Signal()
     copyRequested = Signal()
     cutRequested = Signal()
     pasteRequested = Signal()
+    zoomStepRequested = Signal(int)
+    zoomResetRequested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._shift_anchor: Optional[Tuple[int, int]] = None
+
+    def _is_cell_populated(self, row: int, col: int) -> bool:
+        model = self.model()
+        if model is None:
+            return False
+        if isinstance(model, FormulaTableModel):
+            raw = model.engine.raw_cells.get((row, col))
+            return raw is not None and str(raw) != ""
+        val = model.data(model.index(row, col), Qt.ItemDataRole.DisplayRole)
+        return val is not None and str(val) != ""
+
+    def _find_ctrl_arrow_target(self, r: int, c: int, dr: int, dc: int) -> Tuple[int, int]:
+        model = self.model()
+        if model is None:
+            return (r, c)
+        rows = model.rowCount()
+        cols = model.columnCount()
+        nr, nc = r + dr, c + dc
+        if not (0 <= nr < rows and 0 <= nc < cols):
+            return (r, c)
+        cur_pop = self._is_cell_populated(r, c)
+        nxt_pop = self._is_cell_populated(nr, nc)
+        if cur_pop and nxt_pop:
+            tr, tc = nr, nc
+            while (
+                0 <= tr + dr < rows
+                and 0 <= tc + dc < cols
+                and self._is_cell_populated(tr + dr, tc + dc)
+            ):
+                tr += dr
+                tc += dc
+            return (tr, tc)
+        tr, tc = nr, nc
+        while 0 <= tr < rows and 0 <= tc < cols:
+            if self._is_cell_populated(tr, tc):
+                return (tr, tc)
+            tr += dr
+            tc += dc
+        if dr < 0:
+            return (0, c)
+        if dr > 0:
+            return (rows - 1, c)
+        if dc < 0:
+            return (r, 0)
+        return (r, cols - 1)
+
+    def _find_ctrl_end_target(self) -> Tuple[int, int]:
+        model = self.model()
+        if model is None or model.rowCount() <= 0 or model.columnCount() <= 0:
+            return (0, 0)
+        if isinstance(model, FormulaTableModel):
+            max_r = -1
+            max_c = -1
+            for (rr, cc), raw in model.engine.raw_cells.items():
+                if raw is not None and str(raw) != "":
+                    if rr > max_r:
+                        max_r = rr
+                    if cc > max_c:
+                        max_c = cc
+            if max_r < 0 or max_c < 0:
+                return (0, 0)
+            max_r = max(0, min(model.rowCount() - 1, max_r))
+            max_c = max(0, min(model.columnCount() - 1, max_c))
+            return (max_r, max_c)
+        return (0, 0)
+
+    def _jump_to_cell(self, target_r: int, target_c: int, extend_selection: bool) -> None:
+        model = self.model()
+        if model is None or model.rowCount() <= 0 or model.columnCount() <= 0:
+            return
+        target_r = max(0, min(model.rowCount() - 1, target_r))
+        target_c = max(0, min(model.columnCount() - 1, target_c))
+        nxt = model.index(target_r, target_c)
+        sel_model = self.selectionModel()
+        if sel_model is None:
+            self.setCurrentIndex(nxt)
+            self.scrollTo(nxt)
+            return
+        if extend_selection:
+            if self._shift_anchor is None:
+                cur = self.currentIndex()
+                self._shift_anchor = (cur.row(), cur.column()) if cur.isValid() else (0, 0)
+            ar = max(0, min(model.rowCount() - 1, self._shift_anchor[0]))
+            ac = max(0, min(model.columnCount() - 1, self._shift_anchor[1]))
+            tl = model.index(min(ar, target_r), min(ac, target_c))
+            br = model.index(max(ar, target_r), max(ac, target_c))
+            sel_model.select(
+                QItemSelection(tl, br), QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
+            sel_model.setCurrentIndex(nxt, QItemSelectionModel.SelectionFlag.NoUpdate)
+        else:
+            self._shift_anchor = (target_r, target_c)
+            sel_model.select(
+                QItemSelection(nxt, nxt), QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
+            sel_model.setCurrentIndex(nxt, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.scrollTo(nxt)
+
+    def mousePressEvent(self, event) -> None:
+        super().mousePressEvent(event)
+        if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            cur = self.currentIndex()
+            self._shift_anchor = (cur.row(), cur.column()) if cur.isValid() else None
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
@@ -1039,7 +1159,73 @@ class _SpreadsheetTableView(QTableView):
             self._move_current(0, -1)
             return
 
+        if self.state() != QAbstractItemView.State.EditingState:
+            ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            if ctrl and not alt:
+                arrow_dirs = {
+                    Qt.Key.Key_Up: (-1, 0),
+                    Qt.Key.Key_Down: (1, 0),
+                    Qt.Key.Key_Left: (0, -1),
+                    Qt.Key.Key_Right: (0, 1),
+                }
+                if key in arrow_dirs:
+                    cur = self.currentIndex()
+                    r = cur.row() if cur.isValid() else 0
+                    c = cur.column() if cur.isValid() else 0
+                    dr, dc = arrow_dirs[key]
+                    tr, tc = self._find_ctrl_arrow_target(r, c, dr, dc)
+                    self._jump_to_cell(tr, tc, extend_selection=shift)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_Home:
+                    self._jump_to_cell(0, 0, extend_selection=shift)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_End:
+                    tr, tc = self._find_ctrl_end_target()
+                    self._jump_to_cell(tr, tc, extend_selection=shift)
+                    event.accept()
+                    return
+                if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                    self.zoomStepRequested.emit(10)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_Minus and not shift:
+                    self.zoomStepRequested.emit(-10)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_0 and not shift:
+                    self.zoomResetRequested.emit()
+                    event.accept()
+                    return
+            if not ctrl and not shift and key in (
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+                Qt.Key.Key_Left,
+                Qt.Key.Key_Right,
+                Qt.Key.Key_Home,
+                Qt.Key.Key_End,
+                Qt.Key.Key_PageUp,
+                Qt.Key.Key_PageDown,
+            ):
+                super().keyPressEvent(event)
+                self._shift_anchor = None
+                return
+
         super().keyPressEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            dy = event.angleDelta().y()
+            if dy == 0:
+                dy = event.pixelDelta().y()
+            if dy != 0:
+                self.zoomStepRequested.emit(10 if dy > 0 else -10)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def _move_current(self, dr: int, dc: int) -> None:
         model = self.model()
@@ -1080,9 +1266,12 @@ class QtSpreadsheetTab(QWidget):
     selectionStateChanged = Signal(dict)
     aiReferSelectionRequested = Signal(str, str)
     activeSheetChanged = Signal(str)
+    zoomChanged = Signal(int)
 
     DEFAULT_COL_WIDTH = 92
     DEFAULT_ROW_HEIGHT = 24
+    MIN_ZOOM = 50
+    MAX_ZOOM = 200
 
     _FORMULA_TEMPLATES: Dict[str, str] = {
         "IF": '=IF(A1>0, "Yes", "No")',
@@ -1107,6 +1296,8 @@ class QtSpreadsheetTab(QWidget):
         self._clipboard_origin: Optional[Tuple[int, int]] = None
         self._clipboard_text: str = ""
         self._clipboard_is_cut: bool = False
+        self._zoom_pct: int = 100
+        self._base_font_pt: float = 9.5
 
         self._sel_timer = QTimer(self)
         self._sel_timer.setSingleShot(True)
@@ -1321,6 +1512,10 @@ class QtSpreadsheetTab(QWidget):
         self.table_view.copyRequested.connect(self._copy_selection)
         self.table_view.cutRequested.connect(self._cut_selection)
         self.table_view.pasteRequested.connect(self._paste_clipboard)
+        pt = self.table_view.font().pointSizeF()
+        self._base_font_pt = float(pt) if pt and pt > 0 else 9.5
+        self.table_view.zoomStepRequested.connect(self.step_zoom)
+        self.table_view.zoomResetRequested.connect(lambda: self.set_zoom(100))
 
         root.addWidget(self.table_view, 1)
 
@@ -1364,6 +1559,39 @@ class QtSpreadsheetTab(QWidget):
     def set_inline_toolbar_visible(self, visible: bool) -> None:
         """Show or hide the inline spreadsheet toolbar."""
         self.inline_toolbar_widget.setVisible(bool(visible))
+
+    def zoom_pct(self) -> int:
+        """Return the current grid zoom percentage (50-200)."""
+        return self._zoom_pct
+
+    def step_zoom(self, delta: int) -> None:
+        """Adjust grid zoom percentage by ``delta``."""
+        self.set_zoom(self._zoom_pct + int(delta))
+
+    def set_zoom(self, pct: int, force: bool = False) -> None:
+        """Set grid zoom percentage clamped to [MIN_ZOOM, MAX_ZOOM] and rescale fonts/headers."""
+        clamped = max(self.MIN_ZOOM, min(self.MAX_ZOOM, int(pct)))
+        if not force and clamped == self._zoom_pct:
+            return
+        self._snapshot_current_sheet_state()
+        self._zoom_pct = clamped
+        factor = clamped / 100.0
+        scaled_pt = max(5.5, round(self._base_font_pt * factor, 1))
+
+        view_font = self.table_view.font()
+        view_font.setPointSizeF(scaled_pt)
+        self.table_view.setFont(view_font)
+
+        hdr_pt = max(5.5, round(self._base_font_pt * 0.92 * factor, 1))
+        for hdr in (self.table_view.horizontalHeader(), self.table_view.verticalHeader()):
+            hf = hdr.font()
+            hf.setPointSizeF(hdr_pt)
+            hdr.setFont(hf)
+
+        self.model.set_font_point_size(scaled_pt if clamped != 100 else None)
+        self._apply_sheet_header_sizes(self.meta)
+        self.table_view.viewport().update()
+        self.zoomChanged.emit(clamped)
 
     def _tb_btn(
         self,
@@ -1534,16 +1762,17 @@ class QtSpreadsheetTab(QWidget):
 
         h_hdr = self.table_view.horizontalHeader()
         v_hdr = self.table_view.verticalHeader()
+        factor = max(0.5, self._zoom_pct / 100.0)
         col_widths: Dict[int, int] = {}
         for c in range(ws.cols):
             w = h_hdr.sectionSize(c)
             if w != h_hdr.defaultSectionSize():
-                col_widths[c] = w
+                col_widths[c] = max(12, int(round(w / factor)))
         row_heights: Dict[int, int] = {}
         for r in range(ws.rows):
             h = v_hdr.sectionSize(r)
             if h != v_hdr.defaultSectionSize():
-                row_heights[r] = h
+                row_heights[r] = max(12, int(round(h / factor)))
         ws.meta["col_widths"] = col_widths
         ws.meta["row_heights"] = row_heights
 
@@ -1554,6 +1783,7 @@ class QtSpreadsheetTab(QWidget):
         v_hdr = self.table_view.verticalHeader()
         cols = self.model.columnCount()
         rows = self.model.rowCount()
+        factor = max(0.5, self._zoom_pct / 100.0)
         self.table_view.setUpdatesEnabled(False)
         h_hdr.setUpdatesEnabled(False)
         v_hdr.setUpdatesEnabled(False)
@@ -1562,14 +1792,14 @@ class QtSpreadsheetTab(QWidget):
                 try:
                     ci = int(c_idx)
                     if 0 <= ci < cols and int(px) > 10:
-                        h_hdr.resizeSection(ci, int(px))
+                        h_hdr.resizeSection(ci, max(20, int(round(int(px) * factor))))
                 except (TypeError, ValueError):
                     pass
             for r_idx, px in ((meta or {}).get("row_heights") or {}).items():
                 try:
                     ri = int(r_idx)
                     if 0 <= ri < rows and int(px) > 10:
-                        v_hdr.resizeSection(ri, int(px))
+                        v_hdr.resizeSection(ri, max(14, int(round(int(px) * factor))))
                 except (TypeError, ValueError):
                     pass
         finally:
@@ -2302,12 +2532,15 @@ class QtSpreadsheetTab(QWidget):
         if not col_widths:
             return
 
+        factor = max(0.5, self._zoom_pct / 100.0)
+        min_w = int(round(60 * factor))
+        max_w = int(round(320 * factor))
         h_hdr = self.table_view.horizontalHeader()
         h_hdr.setUpdatesEnabled(False)
         try:
             for c, w in col_widths.items():
                 if 0 <= c < self.model.columnCount():
-                    clamped = max(60, min(320, int(w)))
+                    clamped = max(min_w, min(max_w, int(w)))
                     if h_hdr.sectionSize(c) != clamped:
                         h_hdr.resizeSection(c, clamped)
         finally:
@@ -2616,18 +2849,21 @@ class QtSpreadsheetTab(QWidget):
         """Reset all horizontal and vertical header section sizes to defaults."""
         h_hdr = self.table_view.horizontalHeader()
         v_hdr = self.table_view.verticalHeader()
+        factor = max(0.5, self._zoom_pct / 100.0)
+        def_col = max(24, int(round(self.DEFAULT_COL_WIDTH * factor)))
+        def_row = max(14, int(round(self.DEFAULT_ROW_HEIGHT * factor)))
         self.table_view.setUpdatesEnabled(False)
         h_hdr.setUpdatesEnabled(False)
         v_hdr.setUpdatesEnabled(False)
         try:
-            h_hdr.setDefaultSectionSize(self.DEFAULT_COL_WIDTH)
-            v_hdr.setDefaultSectionSize(self.DEFAULT_ROW_HEIGHT)
+            h_hdr.setDefaultSectionSize(def_col)
+            v_hdr.setDefaultSectionSize(def_row)
             for c in range(self.model.columnCount()):
-                if h_hdr.sectionSize(c) != self.DEFAULT_COL_WIDTH:
-                    h_hdr.resizeSection(c, self.DEFAULT_COL_WIDTH)
+                if h_hdr.sectionSize(c) != def_col:
+                    h_hdr.resizeSection(c, def_col)
             for r in range(self.model.rowCount()):
-                if v_hdr.sectionSize(r) != self.DEFAULT_ROW_HEIGHT:
-                    v_hdr.resizeSection(r, self.DEFAULT_ROW_HEIGHT)
+                if v_hdr.sectionSize(r) != def_row:
+                    v_hdr.resizeSection(r, def_row)
         finally:
             v_hdr.setUpdatesEnabled(True)
             h_hdr.setUpdatesEnabled(True)

@@ -1914,7 +1914,36 @@ class WordRibbon(QWidget):
             "Reset row heights and column widths to default",
         )
         btn_reset_sizes.clicked.connect(lambda: self.actionTriggered.emit("sheet_reset_sizes", None))
-        grp_vf.body_layout.addWidget(btn_reset_sizes)
+
+        z_row = QHBoxLayout()
+        z_row.setContentsMargins(0, 0, 0, 0)
+        z_row.setSpacing(2)
+
+        btn_szout = self._make_icon_btn("Zoom Out", "zoom_out", "Zoom Out (-10%)", size=(24, 24))
+        btn_szout.clicked.connect(lambda: self._step_zoom(-10))
+        z_row.addWidget(btn_szout)
+
+        self._sheet_zoom_cb = QComboBox(page)
+        self._sheet_zoom_cb.setEditable(True)
+        self._sheet_zoom_cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._sheet_zoom_cb.addItems(_ZOOM_LEVELS)
+        self._sheet_zoom_cb.setCurrentText("100%")
+        self._sheet_zoom_cb.setFixedHeight(24)
+        self._sheet_zoom_cb.setFixedWidth(74)
+        self._sheet_zoom_cb.setToolTip("Spreadsheet Zoom Level — pick a preset or type 50%–200%")
+        self._sheet_zoom_cb.textActivated.connect(self._on_zoom_selected)
+        if self._sheet_zoom_cb.lineEdit() is not None:
+            self._sheet_zoom_cb.lineEdit().setCursorPosition(0)
+            self._sheet_zoom_cb.lineEdit().returnPressed.connect(
+                lambda: self._on_zoom_selected(self._sheet_zoom_cb.currentText())
+            )
+        z_row.addWidget(self._sheet_zoom_cb)
+
+        btn_szin = self._make_icon_btn("Zoom In", "zoom_in", "Zoom In (+10%)", size=(24, 24))
+        btn_szin.clicked.connect(lambda: self._step_zoom(10))
+        z_row.addWidget(btn_szin)
+
+        grp_vf.body_layout.addLayout(self._make_two_row_stack(btn_reset_sizes, z_row))
         lay.addWidget(grp_vf)
 
         # Group 4: Export
@@ -2189,7 +2218,15 @@ class WordRibbon(QWidget):
             self._apply_sheet_fill(col.name())
 
     def _on_zoom_selected(self, text: Optional[str] = None) -> None:
-        raw = self._zoom_cb.currentText() if text is None else text
+        if text is None:
+            cb = (
+                self._sheet_zoom_cb
+                if self._mode == "spreadsheet" and hasattr(self, "_sheet_zoom_cb")
+                else self._zoom_cb
+            )
+            raw = cb.currentText()
+        else:
+            raw = text
         cleaned = (raw or "").strip().rstrip("%").strip()
         try:
             pct = max(25, min(300, int(float(cleaned))))
@@ -2199,7 +2236,12 @@ class WordRibbon(QWidget):
         self.actionTriggered.emit("zoom_changed", pct)
 
     def _step_zoom(self, delta: int) -> None:
-        cur = (self._zoom_cb.currentText() or "100%").rstrip("%").strip()
+        cb = (
+            self._sheet_zoom_cb
+            if self._mode == "spreadsheet" and hasattr(self, "_sheet_zoom_cb")
+            else self._zoom_cb
+        )
+        cur = (cb.currentText() or "100%").rstrip("%").strip()
         try:
             pct = int(float(cur))
         except ValueError:
@@ -2394,18 +2436,21 @@ class WordRibbon(QWidget):
             self._ruler_btn.blockSignals(False)
 
     def syncZoom(self, zoom_pct: int) -> None:
-        """Synchronize the Layout & View tab Zoom dropdown."""
+        """Synchronize the Layout & View and Spreadsheet Zoom dropdowns."""
         label = f"{int(zoom_pct)}%"
-        self._zoom_cb.blockSignals(True)
-        try:
-            idx = self._zoom_cb.findText(label)
-            if idx >= 0:
-                self._zoom_cb.setCurrentIndex(idx)
-            self._zoom_cb.setCurrentText(label)
-            if self._zoom_cb.lineEdit() is not None:
-                self._zoom_cb.lineEdit().setCursorPosition(0)
-        finally:
-            self._zoom_cb.blockSignals(False)
+        for cb in (self._zoom_cb, getattr(self, "_sheet_zoom_cb", None)):
+            if cb is None:
+                continue
+            cb.blockSignals(True)
+            try:
+                idx = cb.findText(label)
+                if idx >= 0:
+                    cb.setCurrentIndex(idx)
+                cb.setCurrentText(label)
+                if cb.lineEdit() is not None:
+                    cb.lineEdit().setCursorPosition(0)
+            finally:
+                cb.blockSignals(False)
 
     def syncTheme(self, is_dark: bool, theme_name: str = "", accent: str = "", fg: str = "") -> None:
         """Update theme toggle button caption, preset checks, table picker accent, and vector icon tinting."""

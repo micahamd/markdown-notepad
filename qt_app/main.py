@@ -796,9 +796,12 @@ class NoteProcessorWindow(QMainWindow):
         self._rebuild_theme_preset_menu()
 
         view_menu.addSeparator()
-        view_menu.addAction("Zoom &In", lambda: self._step_zoom(10))
-        view_menu.addAction("Zoom &Out", lambda: self._step_zoom(-10))
-        view_menu.addAction("Reset Zoom (&100%)", lambda: self._set_zoom(100))
+        act_zin = view_menu.addAction("Zoom &In", lambda: self._step_zoom(10))
+        act_zin.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
+        act_zout = view_menu.addAction("Zoom &Out", lambda: self._step_zoom(-10))
+        act_zout.setShortcut(QKeySequence.StandardKey.ZoomOut)
+        act_zreset = view_menu.addAction("Reset Zoom (&100%)", lambda: self._set_zoom(100))
+        act_zreset.setShortcut(QKeySequence("Ctrl+0"))
 
         # ---- AI & Dictation Menu ----
         ai_menu = mb.addMenu("&AI && Dictation")
@@ -894,7 +897,7 @@ class NoteProcessorWindow(QMainWindow):
         self.zoom_slider.setPageStep(10)
         self.zoom_slider.setFixedWidth(100)
         self.zoom_slider.setValue(init_zoom)
-        self.zoom_slider.setToolTip("Document Zoom")
+        self.zoom_slider.setToolTip("Zoom (Document or Spreadsheet)")
         sb.addPermanentWidget(self.zoom_slider)
 
         self.zoom_combo = QComboBox(self)
@@ -902,7 +905,7 @@ class NoteProcessorWindow(QMainWindow):
         self.zoom_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.zoom_combo.addItems(_ZOOM_PRESETS)
         self.zoom_combo.setFixedWidth(84)
-        self.zoom_combo.setToolTip("Document zoom percentage — select preset or type value")
+        self.zoom_combo.setToolTip("Zoom percentage — select preset or type value")
         self._sync_status_zoom_widgets(init_zoom)
         sb.addPermanentWidget(self.zoom_combo)
 
@@ -1245,6 +1248,11 @@ class NoteProcessorWindow(QMainWindow):
             tab.aiReferSelectionRequested.connect(
                 lambda ref_text, mode, t=tab: self._handle_sheet_ai_refer(t, ref_text, mode)
             )
+        if hasattr(tab, "zoomChanged"):
+            tab.zoomChanged.connect(lambda pct, t=tab: self._on_sheet_zoom_changed(t, pct))
+        s_zoom = max(50, min(200, int(self.settings.get("sheet_zoom_pct", 100))))
+        if s_zoom != 100 and hasattr(tab, "set_zoom"):
+            tab.set_zoom(s_zoom)
         tab.model.sheetModified.connect(lambda: _sync_sheet_state(None))
 
     # ------------------------------------------------------------------ File Open / Save / Export
@@ -1838,6 +1846,9 @@ class NoteProcessorWindow(QMainWindow):
                     str(st_state.get("selectionCoordRef") or st_state.get("selectionLabel") or "A1"),
                 )
             self._sync_dock_ui_state(source_split=False)
+            s_zoom = tab.zoom_pct() if hasattr(tab, "zoom_pct") else 100
+            self.ribbon.syncZoom(s_zoom)
+            self._sync_status_zoom_widgets(s_zoom)
             doc_key = tab.file_path or f"sheet:{id(tab)}"
             self.ai_dock.on_active_document_changed(doc_key, is_spreadsheet=True)
 
@@ -1934,6 +1945,14 @@ class NoteProcessorWindow(QMainWindow):
         if tab is not self._current_sheet_tab():
             return
         self.stats_label.setText(info or "Ready")
+
+    def _on_sheet_zoom_changed(self, tab: QtSpreadsheetTab, pct: int) -> None:
+        clamped = max(50, min(200, int(pct)))
+        self.settings["sheet_zoom_pct"] = clamped
+        self._persist_settings()
+        if tab is self._current_sheet_tab():
+            self.ribbon.syncZoom(clamped)
+            self._sync_status_zoom_widgets(clamped)
 
     # ------------------------------------------------------------------ Ribbon Command & Action Routing
 
@@ -3854,17 +3873,34 @@ class NoteProcessorWindow(QMainWindow):
 
     def _set_zoom(self, pct: int) -> None:
         clamped = max(50, min(200, int(pct)))
-        self.settings["zoom_pct"] = clamped
-        self._persist_settings()
+        doc = self._current_word_tab()
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            self.settings["sheet_zoom_pct"] = clamped
+            self._persist_settings()
+            if hasattr(sheet, "set_zoom"):
+                sheet.set_zoom(clamped)
+        elif doc is not None:
+            self.settings["zoom_pct"] = clamped
+            self._persist_settings()
+            doc.set_zoom(clamped)
+        else:
+            self.settings["zoom_pct"] = clamped
+            self._persist_settings()
         self.ribbon.syncZoom(clamped)
         self._sync_status_zoom_widgets(clamped)
-        doc = self._current_word_tab()
-        if doc is not None:
-            doc.set_zoom(clamped)
 
     def _step_zoom(self, delta: int) -> None:
-        doc = self._current_word_tab()
-        cur = int(doc._zoom_pct) if doc is not None else int(self.settings.get("zoom_pct", 100))
+        sheet = self._current_sheet_tab()
+        if sheet is not None:
+            cur = (
+                sheet.zoom_pct()
+                if hasattr(sheet, "zoom_pct")
+                else int(self.settings.get("sheet_zoom_pct", 100))
+            )
+        else:
+            doc = self._current_word_tab()
+            cur = int(doc._zoom_pct) if doc is not None else int(self.settings.get("zoom_pct", 100))
         self._set_zoom(cur + delta)
 
     # ------------------------------------------------------------------ Recent Files & Session
@@ -4004,7 +4040,9 @@ class NoteProcessorWindow(QMainWindow):
             "Ctrl+F: Find & Replace\n"
             "Ctrl+K / Ctrl+Shift+P: Command Palette\n"
             "Ctrl+B / I / U: Bold / Italic / Underline\n"
-            "Ctrl+Z / Y: Undo / Redo",
+            "Ctrl+Z / Y: Undo / Redo\n"
+            "Ctrl+Arrows / Ctrl+Home / Ctrl+End: Jump to data edge (Spreadsheet)\n"
+            "Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+Scroll: Zoom",
         )
 
     def _show_about_dialog(self) -> None:
