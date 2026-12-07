@@ -285,7 +285,7 @@ def _parse_indent_args(arg_str: str) -> Dict[str, int]:
 
 
 def _parse_image_params(alt_text: str) -> Dict[str, Any]:
-    res: Dict[str, Any] = {'alt': alt_text or '', 'width': None, 'height': None, 'align': None, 'caption': None}
+    res: Dict[str, Any] = {'alt': alt_text or '', 'width': None, 'height': None, 'align': None, 'wrap': None, 'caption': None}
     if not alt_text or '|' not in alt_text:
         return res
     parts = alt_text.split('|')
@@ -307,6 +307,8 @@ def _parse_image_params(alt_text: str) -> Dict[str, Any]:
                     res['height'] = int(dm.group(1))
             elif k == 'align' and v.lower() in ('left', 'right', 'center'):
                 res['align'] = v.lower()
+            elif k == 'wrap' and v.lower() in ('block', 'left', 'right'):
+                res['wrap'] = v.lower()
             elif k == 'caption':
                 res['caption'] = v
     else:
@@ -322,6 +324,9 @@ def _parse_image_params(alt_text: str) -> Dict[str, Any]:
                 continue
             if token.lower() in ('left', 'right', 'center'):
                 res['align'] = token.lower()
+                continue
+            if token.lower() in ('wrap-left', 'wrap-right'):
+                res['wrap'] = token.lower().split('-', 1)[1]
                 continue
             if not res['caption']:
                 res['caption'] = token
@@ -391,6 +396,8 @@ def _make_image_node(src: str, alt_spec: str, base_path: Optional[str]) -> dict:
         attrs['height'] = params['height']
     if params['align']:
         attrs['align'] = params['align']
+    if params['wrap']:
+        attrs['wrap'] = params['wrap']
     if params['caption']:
         attrs['caption'] = params['caption']
     return {'type': 'image', 'attrs': attrs}
@@ -1209,6 +1216,8 @@ def _serialize_image_md(attrs: dict) -> str:
         params.append(f"height={attrs['height']}")
     if attrs.get('align') in ('left', 'center', 'right'):
         params.append(f"align={attrs['align']}")
+    if attrs.get('wrap') in ('left', 'right'):
+        params.append(f"wrap={attrs['wrap']}")
     if attrs.get('caption'):
         params.append(f"caption=\"{attrs['caption']}\"")
     spec = '|'.join([alt] + params) if params else alt

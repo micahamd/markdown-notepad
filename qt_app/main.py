@@ -432,6 +432,19 @@ class _CaptionDialog(QDialog):
         return self.label_combo.currentText(), self.text_edit.text().strip()
 
 
+_IMAGE_FILE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg"}
+
+
+def _read_image_file_as_data_uri(img_path: str) -> Tuple[str, str]:
+    """Read an image file on disk and return ``(data_uri, basename)``."""
+    mime, _ = mimetypes.guess_type(img_path)
+    if not mime or not mime.startswith("image/"):
+        mime = "image/png"
+    with open(img_path, "rb") as fh:
+        b64 = base64.b64encode(fh.read()).decode("ascii")
+    return f"data:{mime};base64,{b64}", os.path.basename(img_path)
+
+
 class NoteProcessorWindow(QMainWindow):
     """Main PySide6 Word & Spreadsheet Processor window."""
 
@@ -1183,8 +1196,19 @@ class NoteProcessorWindow(QMainWindow):
             tab.fileUrlsDropped.connect(self._on_file_urls_dropped)
 
     def _on_file_urls_dropped(self, paths: list) -> None:
+        active_word = self._current_word_tab()
         for path in paths or []:
-            if isinstance(path, str) and path and os.path.isfile(path):
+            if not isinstance(path, str) or not path or not os.path.isfile(path):
+                continue
+            ext = os.path.splitext(path)[1].lower()
+            if active_word is not None and ext in _IMAGE_FILE_EXTS:
+                try:
+                    data_uri, basename = _read_image_file_as_data_uri(path)
+                    active_word.insert_image({"src": data_uri, "alt": basename})
+                    self.statusBar().showMessage(f"Inserted image: {basename}", 3000)
+                except Exception as exc:
+                    QMessageBox.critical(self, "Insert Image Failed", str(exc))
+            else:
                 self.open_file(path)
 
     def _wire_sheet_tab(self, tab: QtSpreadsheetTab) -> None:
@@ -2568,6 +2592,27 @@ class NoteProcessorWindow(QMainWindow):
                 )
             )
 
+        if doc is not None:
+            try:
+                snap_for_palette = doc.get_context_snapshot_sync() if doc.is_ready else {}
+            except Exception:
+                snap_for_palette = {}
+            if isinstance(snap_for_palette, dict) and snap_for_palette.get("inImage"):
+                entries.extend(
+                    [
+                        CommandEntry("image.align_left", "Align Image Left", "Image", "", lambda d=doc: d.exec_cmd("setImageAlign", {"align": "left"}), "picture position"),
+                        CommandEntry("image.align_center", "Align Image Center", "Image", "", lambda d=doc: d.exec_cmd("setImageAlign", {"align": "center"}), "picture position"),
+                        CommandEntry("image.align_right", "Align Image Right", "Image", "", lambda d=doc: d.exec_cmd("setImageAlign", {"align": "right"}), "picture position"),
+                        CommandEntry("image.wrap_block", "Image Wrap: Block (Top & Bottom)", "Image", "", lambda d=doc: d.exec_cmd("setImageWrap", {"wrap": "block"}), "picture wrap"),
+                        CommandEntry("image.wrap_left", "Image Wrap: Float Left", "Image", "", lambda d=doc: d.exec_cmd("setImageWrap", {"wrap": "left"}), "picture float wrap"),
+                        CommandEntry("image.wrap_right", "Image Wrap: Float Right", "Image", "", lambda d=doc: d.exec_cmd("setImageWrap", {"wrap": "right"}), "picture float wrap"),
+                        CommandEntry("image.size_50", "Resize Image to 50% Page Width", "Image", "", lambda d=doc: d.exec_cmd("setImageSizePreset", {"preset": 50}), "picture size width"),
+                        CommandEntry("image.size_reset", "Reset Image to Original Size", "Image", "", lambda d=doc: d.exec_cmd("resetImageSize"), "picture size reset"),
+                        CommandEntry("image.move_up", "Move Image Up", "Image", "Alt+Up", lambda d=doc: d.exec_cmd("moveImageUp"), "picture reorder"),
+                        CommandEntry("image.move_down", "Move Image Down", "Image", "Alt+Down", lambda d=doc: d.exec_cmd("moveImageDown"), "picture reorder"),
+                    ]
+                )
+
         if active_sheet := self._current_sheet_tab():
             entries.extend(
                 [
@@ -2603,15 +2648,88 @@ class NoteProcessorWindow(QMainWindow):
         )
         if not img_path or not os.path.isfile(img_path):
             return
-        mime, _ = mimetypes.guess_type(img_path)
-        if not mime or not mime.startswith("image/"):
-            mime = "image/png"
         try:
-            with open(img_path, "rb") as fh:
-                b64 = base64.b64encode(fh.read()).decode("ascii")
-            doc.insert_image({"src": f"data:{mime};base64,{b64}", "alt": os.path.basename(img_path)})
+            data_uri, basename = _read_image_file_as_data_uri(img_path)
+            doc.insert_image({"src": data_uri, "alt": basename})
         except Exception as exc:
             QMessageBox.critical(self, "Insert Image Failed", str(exc))
+
+    def _edit_selected_image_metadata(self, doc: WordDocumentTab, img_attrs: Optional[dict] = None) -> None:
+        attrs = dict(img_attrs or {})
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Image Caption & Alt Text")
+        dlg.setMinimumWidth(380)
+        form = QFormLayout(dlg)
+        cap_edit = QLineEdit(str(attrs.get("caption") or ""), dlg)
+        cap_edit.setPlaceholderText("Optional caption shown beneath the image")
+        alt_edit = QLineEdit(str(attrs.get("alt") or ""), dlg)
+        alt_edit.setPlaceholderText("Alternative description for export & accessibility")
+        form.addRow("Caption:", cap_edit)
+        form.addRow("Alt Text:", alt_edit)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            dlg,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            cap_val = cap_edit.text().strip()
+            alt_val = alt_edit.text().strip()
+            doc.exec_cmd(
+                "updateImageAttrs",
+                {"caption": cap_val or None, "alt": alt_val},
+            )
+
+    def _replace_selected_image(self, doc: WordDocumentTab) -> None:
+        img_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Replace Picture",
+            self._default_dialog_dir(),
+            "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg);;All Files (*.*)",
+        )
+        if not img_path or not os.path.isfile(img_path):
+            return
+        try:
+            data_uri, basename = _read_image_file_as_data_uri(img_path)
+            doc.exec_cmd(
+                "updateImageAttrs",
+                {"src": data_uri, "alt": basename, "width": None, "height": None},
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Replace Image Failed", str(exc))
+
+    def _save_selected_image_as(self, img_attrs: Optional[dict]) -> None:
+        attrs = dict(img_attrs or {})
+        src = str(attrs.get("src") or "").strip()
+        if not src:
+            return
+        suggested = str(attrs.get("alt") or "image.png").strip() or "image.png"
+        if "." not in os.path.basename(suggested):
+            suggested += ".png"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Image As",
+            os.path.join(self._default_dialog_dir(), suggested),
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg);;All Files (*.*)",
+        )
+        if not out_path:
+            return
+        try:
+            if src.startswith("data:") and "," in src:
+                _, b64_part = src.split(",", 1)
+                raw = base64.b64decode(b64_part)
+                with open(out_path, "wb") as fh:
+                    fh.write(raw)
+            elif os.path.isfile(src):
+                with open(src, "rb") as rf, open(out_path, "wb") as wf:
+                    wf.write(rf.read())
+            else:
+                QMessageBox.information(self, "Save Image", "External URL images cannot be saved directly.")
+                return
+            self.statusBar().showMessage(f"Saved image to {os.path.basename(out_path)}", 3000)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Image Failed", str(exc))
 
     def _resolve_active_change_id(self, doc: WordDocumentTab) -> Optional[str]:
         if doc.is_ready:
@@ -2825,6 +2943,8 @@ class NoteProcessorWindow(QMainWindow):
         sugs = [str(s) for s in (snap.get("spellSuggestions") or []) if str(s).strip()]
         s_from = snap.get("spellFrom")
         s_to = snap.get("spellTo")
+        in_image = bool(snap.get("inImage"))
+        img_attrs = snap.get("imageAttrs") if isinstance(snap.get("imageAttrs"), dict) else {}
 
         menu = QMenu(self)
 
@@ -2853,6 +2973,65 @@ class NoteProcessorWindow(QMainWindow):
                 f"Add '{misspelled}' to Dictionary",
                 lambda _chk=False, w=misspelled: _add_to_dict(w),
             )
+            menu.addSeparator()
+
+        # Image context actions (when an image is selected)
+        if in_image:
+            cur_align = str(img_attrs.get("align") or "center")
+            cur_wrap = str(img_attrs.get("wrap") or "block")
+
+            align_menu = menu.addMenu("Align Image")
+            align_group = QActionGroup(align_menu)
+            align_group.setExclusive(True)
+            for lbl, key in (("Left", "left"), ("Center", "center"), ("Right", "right")):
+                act = QAction(lbl, align_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_align == key)
+                act.triggered.connect(lambda _chk=False, k=key: doc.exec_cmd("setImageAlign", {"align": k}))
+                align_group.addAction(act)
+                align_menu.addAction(act)
+
+            wrap_menu = menu.addMenu("Text Wrapping")
+            wrap_group = QActionGroup(wrap_menu)
+            wrap_group.setExclusive(True)
+            for lbl, key in (
+                ("Block (Top && Bottom)", "block"),
+                ("Float Left (Text Wraps Right)", "left"),
+                ("Float Right (Text Wraps Left)", "right"),
+            ):
+                act = QAction(lbl, wrap_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_wrap == key)
+                act.triggered.connect(lambda _chk=False, k=key: doc.exec_cmd("setImageWrap", {"wrap": k}))
+                wrap_group.addAction(act)
+                wrap_menu.addAction(act)
+
+            size_menu = menu.addMenu("Image Size")
+            for lbl, preset in (
+                ("25% Page Width", 25),
+                ("50% Page Width", 50),
+                ("75% Page Width", 75),
+                ("100% Page Width", 100),
+                ("Original Size", "reset"),
+            ):
+                size_menu.addAction(
+                    lbl,
+                    lambda _chk=False, p=preset: doc.exec_cmd("setImageSizePreset", {"preset": p}),
+                )
+
+            menu.addAction("Move Image Up", lambda: doc.exec_cmd("moveImageUp"))
+            menu.addAction("Move Image Down", lambda: doc.exec_cmd("moveImageDown"))
+            menu.addSeparator()
+            menu.addAction(
+                "Edit Caption && Alt Text...",
+                lambda _chk=False, ia=dict(img_attrs): self._edit_selected_image_metadata(doc, ia),
+            )
+            menu.addAction("Replace Image...", lambda: self._replace_selected_image(doc))
+            menu.addAction(
+                "Save Image As...",
+                lambda _chk=False, ia=dict(img_attrs): self._save_selected_image_as(ia),
+            )
+            menu.addAction("Delete Image", lambda: doc.exec_cmd("deleteSelectedImage"))
             menu.addSeparator()
 
         # Clipboard actions

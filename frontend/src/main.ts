@@ -12,7 +12,7 @@ import TaskList from '@tiptap/extension-task-list';
 import TextAlign from '@tiptap/extension-text-align';
 import TextStyle from '@tiptap/extension-text-style';
 import Underline from '@tiptap/extension-underline';
-import { TextSelection } from '@tiptap/pm/state';
+import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 
 import {
@@ -129,6 +129,13 @@ const reviewLabelEl = document.getElementById('review-bar-label') as HTMLSpanEle
 const reviewAcceptBtn = document.getElementById('review-btn-accept') as HTMLButtonElement;
 const reviewRejectBtn = document.getElementById('review-btn-reject') as HTMLButtonElement;
 const reviewCommentBtn = document.getElementById('review-btn-comment') as HTMLButtonElement;
+
+const imageBarEl = document.getElementById('floating-image-bar') as HTMLDivElement;
+const imageCaptionRowEl = document.getElementById('image-caption-row') as HTMLDivElement;
+const imageCaptionInputEl = document.getElementById('image-caption-input') as HTMLInputElement;
+const imageCaptionApplyBtn = document.getElementById('image-caption-apply') as HTMLButtonElement;
+const imageCaptionClearBtn = document.getElementById('image-caption-clear') as HTMLButtonElement;
+let imageCaptionEditorOpen = false;
 
 let activeReviewChangeId: string | null = null;
 let activeReviewCommentId: string | null = null;
@@ -313,6 +320,7 @@ const editor = new Editor({
     updatePageCountEstimate();
     emitSelectionState();
     updateFloatingReviewBar();
+    updateFloatingImageBar();
     syncRulerFromEditor();
   },
 });
@@ -702,9 +710,16 @@ function emitSelectionState(): void {
     ? editor.getAttributes('heading')
     : editor.getAttributes('paragraph');
 
+  const selectedImg = getSelectedImageInfo();
+  const inImage = Boolean(selectedImg);
+  const imageAlign = selectedImg ? String(selectedImg.attrs.align || 'center') : null;
+  const imageWrap = selectedImg ? String(selectedImg.attrs.wrap || 'block') : null;
+
   const headingLevel = [1, 2, 3, 4, 5, 6].find((lvl) => editor.isActive('heading', { level: lvl })) || 0;
   const textAlign =
-    ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) || 'left';
+    (inImage && imageAlign) ||
+    ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) ||
+    'left';
   const pageCount = Math.max(1, getPageCount());
   const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
 
@@ -724,6 +739,9 @@ function emitSelectionState(): void {
     codeBlock: editor.isActive('codeBlock'),
     inTable: editor.isActive('table'),
     tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
+    inImage,
+    imageAlign,
+    imageWrap,
     headingLevel,
     textAlign,
     color: tsAttrs.color || null,
@@ -751,7 +769,318 @@ function emitDocumentDerivedUpdates(): void {
   notifyTrackChanges(listTrackChanges(editor) as unknown as Array<Record<string, unknown>>);
   emitSelectionState();
   updateFloatingReviewBar();
+  updateFloatingImageBar();
 }
+
+// ---------------------------------------------------------------------------
+// Selected Image Helpers & Floating Image Toolbar
+// ---------------------------------------------------------------------------
+
+function getSelectedImageInfo(): {
+  pos: number;
+  node: any;
+  attrs: Record<string, unknown>;
+} | null {
+  const { selection } = editor.state;
+  if (selection instanceof NodeSelection && selection.node.type.name === 'image') {
+    return {
+      pos: selection.from,
+      node: selection.node,
+      attrs: (selection.node.attrs || {}) as Record<string, unknown>,
+    };
+  }
+  return null;
+}
+
+function updateSelectedImageAttrs(patch: Record<string, unknown>): boolean {
+  const info = getSelectedImageInfo();
+  if (!info) return false;
+  const nextAttrs: Record<string, unknown> = {
+    ...info.attrs,
+    ...patch,
+  };
+  if (patch.align === 'center' && patch.wrap === undefined) {
+    nextAttrs.wrap = 'block';
+  }
+  if (patch.wrap === 'left' || patch.wrap === 'right') {
+    if (patch.align === undefined) {
+      nextAttrs.align = patch.wrap;
+    }
+  }
+  let tr = editor.state.tr.setNodeMarkup(info.pos, undefined, nextAttrs);
+  try {
+    tr = tr.setSelection(NodeSelection.create(tr.doc, info.pos));
+  } catch {
+    // Keep selection as-is if fallback needed.
+  }
+  editor.view.dispatch(tr);
+  emitDocumentDerivedUpdates();
+  return true;
+}
+
+function setSelectedImageSizePreset(preset: number | 'reset'): boolean {
+  const info = getSelectedImageInfo();
+  if (!info) return false;
+  if (preset === 'reset') {
+    return updateSelectedImageAttrs({ width: null, height: null });
+  }
+  const pct = Number(preset);
+  if (!Number.isFinite(pct) || pct <= 0) return false;
+
+  const pmDom = editor.view.dom as HTMLElement;
+  const style = window.getComputedStyle(pmDom);
+  const padL = parseFloat(style.paddingLeft || '0') || 0;
+  const padR = parseFloat(style.paddingRight || '0') || 0;
+  const contentW = Math.max(240, Math.round(pmDom.clientWidth - padL - padR) || 640);
+  const targetW = Math.max(32, Math.round((contentW * pct) / 100));
+
+  let targetH: number | null = null;
+  const nodeDom = editor.view.nodeDOM(info.pos) as HTMLElement | null;
+  const imgEl = nodeDom?.querySelector('img') || null;
+  if (imgEl && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+    targetH = Math.max(24, Math.round((targetW * imgEl.naturalHeight) / imgEl.naturalWidth));
+  } else if (typeof info.attrs.width === 'number' && typeof info.attrs.height === 'number' && info.attrs.width > 0) {
+    targetH = Math.max(24, Math.round((targetW * Number(info.attrs.height)) / Number(info.attrs.width)));
+  }
+
+  return updateSelectedImageAttrs({ width: targetW, height: targetH });
+}
+
+function moveSelectedImage(direction: 'up' | 'down'): boolean {
+  const info = getSelectedImageInfo();
+  if (!info) return false;
+  const { doc } = editor.state;
+  const $pos = doc.resolve(info.pos);
+  const parent = $pos.parent;
+  const idx = $pos.index($pos.depth);
+
+  if (direction === 'up') {
+    if (idx <= 0) return false;
+    const prevNode = parent.child(idx - 1);
+    const prevPos = info.pos - prevNode.nodeSize;
+    let tr = editor.state.tr.replaceWith(
+      prevPos,
+      info.pos + info.node.nodeSize,
+      [info.node, prevNode]
+    );
+    tr = tr.setSelection(NodeSelection.create(tr.doc, prevPos)).scrollIntoView();
+    editor.view.dispatch(tr);
+    emitDocumentDerivedUpdates();
+    return true;
+  }
+
+  if (idx >= parent.childCount - 1) return false;
+  const nextNode = parent.child(idx + 1);
+  const endPos = info.pos + info.node.nodeSize + nextNode.nodeSize;
+  const newImgPos = info.pos + nextNode.nodeSize;
+  let tr = editor.state.tr.replaceWith(
+    info.pos,
+    endPos,
+    [nextNode, info.node]
+  );
+  tr = tr.setSelection(NodeSelection.create(tr.doc, newImgPos)).scrollIntoView();
+  editor.view.dispatch(tr);
+  emitDocumentDerivedUpdates();
+  return true;
+}
+
+function deleteSelectedImage(): boolean {
+  const info = getSelectedImageInfo();
+  if (!info) return false;
+  const ok = editor.chain().focus().deleteSelection().run();
+  if (ok) emitDocumentDerivedUpdates();
+  return ok;
+}
+
+function positionFloatingImageBar(targetEl: HTMLElement): void {
+  if (!imageBarEl) return;
+  const targetRect = targetEl.getBoundingClientRect();
+  const barRect = imageBarEl.getBoundingClientRect();
+  const topAbove = targetRect.top - barRect.height - 10;
+  const top =
+    topAbove >= 8
+      ? topAbove
+      : Math.min(window.innerHeight - barRect.height - 8, targetRect.bottom + 10);
+  const idealLeft = targetRect.left + (targetRect.width - barRect.width) / 2;
+  const left = Math.max(8, Math.min(window.innerWidth - barRect.width - 8, idealLeft));
+  imageBarEl.style.top = `${Math.round(top)}px`;
+  imageBarEl.style.left = `${Math.round(left)}px`;
+}
+
+function updateFloatingImageBar(): void {
+  if (!imageBarEl) return;
+  const info = getSelectedImageInfo();
+  if (!info) {
+    imageBarEl.classList.add('hidden');
+    imageCaptionEditorOpen = false;
+    imageCaptionRowEl?.classList.add('hidden');
+    return;
+  }
+
+  const align = String(info.attrs.align || 'center');
+  const wrap = String(info.attrs.wrap || 'block');
+  imageBarEl.querySelectorAll<HTMLButtonElement>('[data-img-align]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-img-align') === align);
+  });
+  imageBarEl.querySelectorAll<HTMLButtonElement>('[data-img-wrap]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-img-wrap') === wrap);
+  });
+
+  const $pos = editor.state.doc.resolve(info.pos);
+  const idx = $pos.index($pos.depth);
+  const count = $pos.parent.childCount;
+  const upBtn = imageBarEl.querySelector<HTMLButtonElement>('[data-img-action="moveUp"]');
+  const downBtn = imageBarEl.querySelector<HTMLButtonElement>('[data-img-action="moveDown"]');
+  if (upBtn) upBtn.disabled = idx <= 0;
+  if (downBtn) downBtn.disabled = idx >= count - 1;
+
+  const capBtn = imageBarEl.querySelector<HTMLButtonElement>('[data-img-action="caption"]');
+  if (capBtn) capBtn.classList.toggle('active', Boolean(info.attrs.caption) || imageCaptionEditorOpen);
+  if (imageCaptionRowEl) {
+    imageCaptionRowEl.classList.toggle('hidden', !imageCaptionEditorOpen);
+    if (imageCaptionEditorOpen && imageCaptionInputEl && document.activeElement !== imageCaptionInputEl) {
+      imageCaptionInputEl.value = String(info.attrs.caption || '');
+    }
+  }
+
+  imageBarEl.classList.remove('hidden');
+  const nodeDom =
+    (editor.view.nodeDOM(info.pos) as HTMLElement | null) ||
+    document.querySelector<HTMLElement>('.resizable-image-wrapper.ProseMirror-selectednode');
+  if (nodeDom) {
+    positionFloatingImageBar(nodeDom);
+  }
+}
+
+imageBarEl?.addEventListener('click', (ev) => {
+  const btn = (ev.target as HTMLElement | null)?.closest?.('button') as HTMLButtonElement | null;
+  if (!btn) return;
+  const alignVal = btn.getAttribute('data-img-align');
+  const wrapVal = btn.getAttribute('data-img-wrap');
+  const sizeVal = btn.getAttribute('data-img-size');
+  const actionVal = btn.getAttribute('data-img-action');
+
+  if (alignVal === 'left' || alignVal === 'center' || alignVal === 'right') {
+    updateSelectedImageAttrs({ align: alignVal });
+    editor.view.focus();
+  } else if (wrapVal === 'block' || wrapVal === 'left' || wrapVal === 'right') {
+    updateSelectedImageAttrs({ wrap: wrapVal });
+    editor.view.focus();
+  } else if (sizeVal) {
+    setSelectedImageSizePreset(sizeVal === 'reset' ? 'reset' : Number(sizeVal));
+    editor.view.focus();
+  } else if (actionVal === 'moveUp') {
+    moveSelectedImage('up');
+    editor.view.focus();
+  } else if (actionVal === 'moveDown') {
+    moveSelectedImage('down');
+    editor.view.focus();
+  } else if (actionVal === 'caption') {
+    imageCaptionEditorOpen = !imageCaptionEditorOpen;
+    updateFloatingImageBar();
+    if (imageCaptionEditorOpen) {
+      imageCaptionInputEl?.focus();
+      imageCaptionInputEl?.select();
+    } else {
+      editor.view.focus();
+    }
+  } else if (actionVal === 'delete') {
+    deleteSelectedImage();
+    editor.view.focus();
+  }
+});
+
+imageCaptionApplyBtn?.addEventListener('click', () => {
+  const val = (imageCaptionInputEl?.value || '').trim();
+  updateSelectedImageAttrs({ caption: val || null });
+  imageCaptionEditorOpen = false;
+  updateFloatingImageBar();
+  editor.view.focus();
+});
+
+imageCaptionClearBtn?.addEventListener('click', () => {
+  if (imageCaptionInputEl) imageCaptionInputEl.value = '';
+  updateSelectedImageAttrs({ caption: null });
+  imageCaptionEditorOpen = false;
+  updateFloatingImageBar();
+  editor.view.focus();
+});
+
+imageCaptionInputEl?.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    imageCaptionApplyBtn?.click();
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    imageCaptionEditorOpen = false;
+    updateFloatingImageBar();
+    editor.view.focus();
+  }
+});
+
+window.addEventListener('editor:image-edit-caption', () => {
+  if (!getSelectedImageInfo()) return;
+  imageCaptionEditorOpen = true;
+  updateFloatingImageBar();
+  imageCaptionInputEl?.focus();
+  imageCaptionInputEl?.select();
+});
+
+document.getElementById('desk')?.addEventListener('scroll', () => {
+  if (getSelectedImageInfo()) updateFloatingImageBar();
+}, { passive: true });
+
+window.addEventListener('resize', () => {
+  if (getSelectedImageInfo()) updateFloatingImageBar();
+});
+
+const editorRootEl = document.getElementById('editor');
+editorRootEl?.addEventListener('keydown', (ev: KeyboardEvent) => {
+  if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  if (!getSelectedImageInfo()) return;
+  if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    moveSelectedImage('up');
+  } else if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    moveSelectedImage('down');
+  }
+});
+
+editorRootEl?.addEventListener('contextmenu', (ev: MouseEvent) => {
+  const target = ev.target as HTMLElement | null;
+  const fig = target?.closest?.('figure.resizable-image-wrapper') as HTMLElement | null;
+  if (!fig) return;
+  try {
+    const rawPos = editor.view.posAtDOM(fig, 0);
+    const $p = editor.state.doc.resolve(rawPos);
+    for (let d = $p.depth; d >= 0; d -= 1) {
+      const n = $p.node(d);
+      if (n.type.name === 'image') {
+        const pos = $p.before(d);
+        editor.view.dispatch(
+          editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, pos))
+        );
+        return;
+      }
+    }
+    const candidateBefore = rawPos > 0 ? editor.state.doc.nodeAt(rawPos - 1) : null;
+    if (candidateBefore && candidateBefore.type.name === 'image') {
+      editor.view.dispatch(
+        editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, rawPos - 1))
+      );
+      return;
+    }
+    const candidateAt = editor.state.doc.nodeAt(rawPos);
+    if (candidateAt && candidateAt.type.name === 'image') {
+      editor.view.dispatch(
+        editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, rawPos))
+      );
+    }
+  } catch {
+    // Ignore if node lookup fails.
+  }
+}, true);
 
 // ---------------------------------------------------------------------------
 // Floating Review Bar (Track Changes + Comments)
@@ -1087,8 +1416,44 @@ function execCommand(cmd: string, args?: any): boolean {
     }
     case 'setTextAlign': {
       const align = String(extractArg(args, 'align') || 'left');
+      if (getSelectedImageInfo() && (align === 'left' || align === 'center' || align === 'right')) {
+        return updateSelectedImageAttrs({ align });
+      }
       return c.setTextAlign(align).run();
     }
+    case 'updateImageAttrs': {
+      const patch =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {};
+      return updateSelectedImageAttrs(patch);
+    }
+    case 'setImageAlign': {
+      const align = String(extractArg(args, 'align') || 'center');
+      if (align === 'left' || align === 'center' || align === 'right') {
+        return updateSelectedImageAttrs({ align });
+      }
+      return false;
+    }
+    case 'setImageWrap': {
+      const wrap = String(extractArg(args, 'wrap') || 'block');
+      if (wrap === 'block' || wrap === 'left' || wrap === 'right') {
+        return updateSelectedImageAttrs({ wrap });
+      }
+      return false;
+    }
+    case 'setImageSizePreset': {
+      const rawPreset = extractArg(args, 'preset');
+      return setSelectedImageSizePreset(rawPreset === 'reset' ? 'reset' : Number(rawPreset));
+    }
+    case 'resetImageSize':
+      return setSelectedImageSizePreset('reset');
+    case 'moveImageUp':
+      return moveSelectedImage('up');
+    case 'moveImageDown':
+      return moveSelectedImage('down');
+    case 'deleteSelectedImage':
+      return deleteSelectedImage();
     case 'setHeading': {
       const level = Number(extractArg(args, 'level') || 1) as 1 | 2 | 3 | 4 | 5 | 6;
       return c.toggleHeading({ level }).run();
@@ -1259,22 +1624,56 @@ const editorAPI = {
 
   insertImage(attrs: Record<string, unknown>): boolean {
     if (!attrs || !attrs.src) return false;
-    return editor
-      .chain()
-      .focus()
-      .insertContent({
-        type: 'image',
-        attrs: {
-          src: String(attrs.src),
-          alt: attrs.alt ? String(attrs.alt) : '',
-          width: attrs.width ?? null,
-          height: attrs.height ?? null,
-          align: attrs.align ? String(attrs.align) : 'center',
-          wrap: attrs.wrap ? String(attrs.wrap) : 'block',
-          caption: attrs.caption ? String(attrs.caption) : null,
-        },
-      })
-      .run();
+    const imageSpec = {
+      type: 'image',
+      attrs: {
+        src: String(attrs.src),
+        alt: attrs.alt ? String(attrs.alt) : '',
+        width: attrs.width ?? null,
+        height: attrs.height ?? null,
+        align: attrs.align ? String(attrs.align) : 'center',
+        wrap: attrs.wrap ? String(attrs.wrap) : 'block',
+        caption: attrs.caption ? String(attrs.caption) : null,
+      },
+    };
+    const sel = editor.state.selection;
+    const chain = editor.chain().focus();
+    const ok =
+      sel instanceof NodeSelection
+        ? chain.insertContentAt(sel.to, imageSpec).run()
+        : chain.insertContent(imageSpec).run();
+    if (ok) {
+      const { selection, doc } = editor.state;
+      const before = selection.$from.nodeBefore;
+      if (before && before.type.name === 'image') {
+        const imgPos = selection.from - before.nodeSize;
+        if (imgPos >= 0) {
+          editor.view.dispatch(
+            editor.state.tr.setSelection(NodeSelection.create(doc, imgPos))
+          );
+        }
+      } else {
+        const atFrom = doc.nodeAt(selection.from);
+        if (atFrom && atFrom.type.name === 'image') {
+          editor.view.dispatch(
+            editor.state.tr.setSelection(NodeSelection.create(doc, selection.from))
+          );
+        } else {
+          // Search backward from cursor for the closest newly inserted image block.
+          let foundPos = -1;
+          doc.nodesBetween(0, Math.min(doc.content.size, selection.from + 2), (n, pos) => {
+            if (n.type.name === 'image') foundPos = pos;
+          });
+          if (foundPos >= 0) {
+            editor.view.dispatch(
+              editor.state.tr.setSelection(NodeSelection.create(doc, foundPos))
+            );
+          }
+        }
+      }
+      emitDocumentDerivedUpdates();
+    }
+    return ok;
   },
 
   insertPageBreak(orientation: 'portrait' | 'landscape' | null = null): boolean {
@@ -1309,6 +1708,9 @@ const editorAPI = {
     hasSelection: boolean;
     inTable: boolean;
     tableStyle: string;
+    inImage: boolean;
+    imagePos: number | null;
+    imageAttrs: Record<string, unknown> | null;
     activeChangeId: string | null;
     activeCommentId: string | null;
     viewMode: 'print' | 'continuous';
@@ -1325,11 +1727,25 @@ const editorAPI = {
     const pageCount = Math.max(1, getPageCount());
     const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
     const spellHit = getSpellcheckAtPos(editor.state, from);
+    const imgInfo = getSelectedImageInfo();
     return {
       selectedText,
       hasSelection: from !== to,
       inTable: editor.isActive('table'),
       tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
+      inImage: Boolean(imgInfo),
+      imagePos: imgInfo ? imgInfo.pos : null,
+      imageAttrs: imgInfo
+        ? {
+            src: imgInfo.attrs.src ?? '',
+            alt: imgInfo.attrs.alt ?? '',
+            width: imgInfo.attrs.width ?? null,
+            height: imgInfo.attrs.height ?? null,
+            align: imgInfo.attrs.align ?? 'center',
+            wrap: imgInfo.attrs.wrap ?? 'block',
+            caption: imgInfo.attrs.caption ?? null,
+          }
+        : null,
       activeChangeId: marksInfo.changeId,
       activeCommentId: marksInfo.commentId,
       viewMode: getViewMode(),

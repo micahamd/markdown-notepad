@@ -842,7 +842,14 @@ def _extract_drawing_node(
     doc_pr = drawing_el.find(f'.//{{{WP_NS}}}docPr')
     alt = ''
     if doc_pr is not None:
-        alt = (doc_pr.get('descr') or doc_pr.get('title') or doc_pr.get('name') or '').strip()
+        descr_val = (doc_pr.get('descr') or '').strip()
+        title_val = (doc_pr.get('title') or '').strip()
+        if title_val.startswith('caption:'):
+            cap_text = title_val[len('caption:'):].strip()
+            if cap_text:
+                attrs['caption'] = cap_text
+            title_val = ''
+        alt = descr_val or title_val or (doc_pr.get('name') or '').strip()
     if alt:
         attrs['alt'] = alt
 
@@ -857,7 +864,22 @@ def _extract_drawing_node(
         if cy and cy > 0:
             attrs['height'] = max(1, round(cy / _EMU_PER_PX))
 
-    if para_align in ('left', 'center', 'right'):
+    anchor_el = drawing_el.find(f'{{{WP_NS}}}anchor')
+    if anchor_el is not None:
+        has_side_wrap = any(
+            anchor_el.find(f'{{{WP_NS}}}{wt}') is not None
+            for wt in ('wrapSquare', 'wrapTight', 'wrapThrough')
+        )
+        pos_h = anchor_el.find(f'{{{WP_NS}}}positionH')
+        h_align_el = pos_h.find(f'{{{WP_NS}}}align') if pos_h is not None else None
+        h_align = (h_align_el.text or '').strip().lower() if h_align_el is not None else ''
+        if has_side_wrap and h_align in ('left', 'right'):
+            attrs['wrap'] = h_align
+            attrs['align'] = h_align
+        elif h_align in ('left', 'center', 'right'):
+            attrs['align'] = h_align
+
+    if 'align' not in attrs and para_align in ('left', 'center', 'right'):
         attrs['align'] = para_align
 
     return {'type': 'image', 'attrs': attrs}
@@ -1846,6 +1868,23 @@ def _parse_block_children(
             else:
                 _flush_bq()
                 _flush_code()
+                # Skip visual caption paragraph immediately following an image that already carried it via docPr
+                if (
+                    kind == 'paragraph'
+                    and blocks
+                    and blocks[-1].get('type') == 'image'
+                    and (blocks[-1].get('attrs') or {}).get('caption')
+                ):
+                    img_cap = str(blocks[-1]['attrs']['caption']).strip()
+                    p_nodes = blk.get('content') or []
+                    p_text = ''.join(n.get('text', '') for n in p_nodes if n.get('type') == 'text').strip()
+                    text_runs = [n for n in p_nodes if n.get('type') == 'text']
+                    all_italic_cap = bool(text_runs) and all(
+                        any(m.get('type') == 'italic' for m in (n.get('marks') or ()))
+                        for n in text_runs
+                    )
+                    if p_text == img_cap and all_italic_cap:
+                        continue
                 blocks.append(blk)
 
         if sect_break_orient is not None:
@@ -2316,6 +2355,88 @@ def _append_hyperlink_run(
     paragraph._p.append(hl)
 
 
+def _set_drawing_docpr_and_wrap(run, attrs: dict):
+    """Apply alt/caption metadata and optional floating wrap anchor to the run's drawing XML."""
+    drawing = run._r.find(_wtag('drawing'))
+    if drawing is None:
+        return
+    alt = str(attrs.get('alt') or '').strip()
+    caption = str(attrs.get('caption') or '').strip()
+    wrap = str(attrs.get('wrap') or 'block').strip().lower()
+
+    doc_pr = drawing.find(f'.//{{{WP_NS}}}docPr')
+    if doc_pr is not None:
+        if alt:
+            doc_pr.set('descr', alt)
+        if caption:
+            doc_pr.set('title', f'caption:{caption}')
+
+    if wrap not in ('left', 'right'):
+        return
+
+    inline_el = drawing.find(f'{{{WP_NS}}}inline')
+    if inline_el is None:
+        return
+
+    anchor = etree.Element(f'{{{WP_NS}}}anchor')
+    anchor.set('distT', '0')
+    anchor.set('distB', '0')
+    anchor.set('distL', '114300')
+    anchor.set('distR', '114300')
+    anchor.set('simplePos', '0')
+    anchor.set('relativeHeight', '251658240')
+    anchor.set('behindDoc', '0')
+    anchor.set('locked', '0')
+    anchor.set('layoutInCell', '1')
+    anchor.set('allowOverlap', '1')
+
+    simple_pos = etree.SubElement(anchor, f'{{{WP_NS}}}simplePos')
+    simple_pos.set('x', '0')
+    simple_pos.set('y', '0')
+
+    pos_h = etree.SubElement(anchor, f'{{{WP_NS}}}positionH')
+    pos_h.set('relativeFrom', 'column')
+    align_el = etree.SubElement(pos_h, f'{{{WP_NS}}}align')
+    align_el.text = wrap
+
+    pos_v = etree.SubElement(anchor, f'{{{WP_NS}}}positionV')
+    pos_v.set('relativeFrom', 'paragraph')
+    pos_offset = etree.SubElement(pos_v, f'{{{WP_NS}}}posOffset')
+    pos_offset.text = '0'
+
+    extent_el = inline_el.find(f'{{{WP_NS}}}extent')
+    if extent_el is not None:
+        anchor.append(copy.deepcopy(extent_el))
+
+    eff_el = inline_el.find(f'{{{WP_NS}}}effectExtent')
+    if eff_el is not None:
+        anchor.append(copy.deepcopy(eff_el))
+    else:
+        eff = etree.SubElement(anchor, f'{{{WP_NS}}}effectExtent')
+        eff.set('l', '0')
+        eff.set('t', '0')
+        eff.set('r', '0')
+        eff.set('b', '0')
+
+    wrap_sq = etree.SubElement(anchor, f'{{{WP_NS}}}wrapSquare')
+    wrap_sq.set('wrapText', 'bothSides')
+
+    if doc_pr is not None:
+        anchor.append(copy.deepcopy(doc_pr))
+
+    cnv_el = inline_el.find(f'{{{WP_NS}}}cNvGraphicFramePr')
+    if cnv_el is not None:
+        anchor.append(copy.deepcopy(cnv_el))
+    else:
+        etree.SubElement(anchor, f'{{{WP_NS}}}cNvGraphicFramePr')
+
+    graphic_el = inline_el.find(f'{{{A_NS}}}graphic')
+    if graphic_el is not None:
+        anchor.append(copy.deepcopy(graphic_el))
+
+    drawing.replace(inline_el, anchor)
+
+
 def _add_image_to_paragraph(paragraph, attrs: dict, max_width_in: float):
     src = str(attrs.get('src') or '').strip()
     if not src:
@@ -2345,12 +2466,14 @@ def _add_image_to_paragraph(paragraph, attrs: dict, max_width_in: float):
             _, b64_part = src.split(',', 1)
             raw = base64.b64decode(b64_part)
             run.add_picture(io.BytesIO(raw), **add_kwargs)
+            _set_drawing_docpr_and_wrap(run, attrs)
             return
         except Exception:
             pass
     elif os.path.isfile(src):
         try:
             run.add_picture(src, **add_kwargs)
+            _set_drawing_docpr_and_wrap(run, attrs)
             return
         except Exception:
             pass
@@ -3026,6 +3149,20 @@ def _populate_blocks(
         elif ntype == 'image':
             p = doc.add_paragraph()
             _render_image_block_paragraph(p, attrs, cur_width)
+            cap_text = str(attrs.get('caption') or '').strip()
+            if cap_text:
+                cap_p = doc.add_paragraph()
+                img_align = attrs.get('align') or 'center'
+                if img_align == 'left':
+                    cap_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                elif img_align == 'right':
+                    cap_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                else:
+                    cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                cap_run = cap_p.add_run(cap_text)
+                cap_run.italic = True
+                cap_run.font.size = Pt(9)
+                cap_run.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
 
         elif ntype == 'mathBlock':
             p = doc.add_paragraph()

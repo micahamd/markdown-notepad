@@ -5,7 +5,8 @@ import Table, { TableView } from '@tiptap/extension-table';
 import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
 import type { Node as PMNode } from '@tiptap/pm/model';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state';
+import type { EditorView } from '@tiptap/pm/view';
 import katex from 'katex';
 
 export const TABLE_STYLES = ['modern', 'word-grid', 'apa', 'striped', 'accent-header'] as const;
@@ -455,8 +456,80 @@ export const CustomTableHeader = TableHeader.extend({
 });
 
 // ---------------------------------------------------------------------------
-// 4. ResizableImage (block image with aspect-ratio corner-drag resize + caption)
+// 4. ResizableImage (block image with 6-handle zoom-safe resize, wrap, drag-move, paste/drop)
 // ---------------------------------------------------------------------------
+
+type ResizeHandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'w' | 'e';
+
+const RESIZE_HANDLES: ReadonlyArray<{ kind: ResizeHandleKind; title: string }> = [
+  { kind: 'nw', title: 'Drag corner to resize (Shift for freeform)' },
+  { kind: 'ne', title: 'Drag corner to resize (Shift for freeform)' },
+  { kind: 'sw', title: 'Drag corner to resize (Shift for freeform)' },
+  { kind: 'se', title: 'Drag corner to resize (Shift for freeform)' },
+  { kind: 'w', title: 'Drag edge to resize (Shift for width only)' },
+  { kind: 'e', title: 'Drag edge to resize (Shift for width only)' },
+];
+
+const imagePasteDropPluginKey = new PluginKey('resizableImagePasteDrop');
+
+function extractImageFiles(list: FileList | DataTransferItemList | null | undefined): File[] {
+  const out: File[] = [];
+  if (!list) return out;
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i] as File | DataTransferItem;
+    if ('kind' in entry) {
+      if (entry.kind === 'file' && entry.type.startsWith('image/')) {
+        const f = entry.getAsFile();
+        if (f) out.push(f);
+      }
+    } else if (entry instanceof File && entry.type.startsWith('image/')) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function insertImageFileIntoView(view: EditorView, file: File, dropPos?: number | null): void {
+  const imageType = view.state.schema.nodes.image;
+  if (!imageType) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const src = typeof reader.result === 'string' ? reader.result : '';
+    if (!src || view.isDestroyed) return;
+    const node = imageType.create({
+      src,
+      alt: file.name || 'Pasted image',
+      align: 'center',
+      wrap: 'block',
+    });
+    let tr = view.state.tr;
+    let targetPos: number;
+    if (typeof dropPos === 'number') {
+      targetPos = Math.max(0, Math.min(tr.doc.content.size, dropPos));
+      tr = tr.insert(targetPos, node);
+    } else {
+      targetPos = tr.selection.from;
+      tr = tr.replaceSelectionWith(node, false);
+    }
+    try {
+      const approxPos = Math.max(0, Math.min(tr.doc.content.size - 1, targetPos));
+      const maybeNode = tr.doc.nodeAt(approxPos);
+      if (maybeNode && maybeNode.type === imageType) {
+        tr = tr.setSelection(NodeSelection.create(tr.doc, approxPos));
+      } else if (approxPos > 0) {
+        const beforeNode = tr.doc.nodeAt(approxPos - 1);
+        if (beforeNode && beforeNode.type === imageType) {
+          tr = tr.setSelection(NodeSelection.create(tr.doc, approxPos - 1));
+        }
+      }
+    } catch {
+      // Fall back to ProseMirror default selection if resolved node differs.
+    }
+    view.dispatch(tr);
+    view.focus();
+  };
+  reader.readAsDataURL(file);
+}
 
 export const ResizableImage = Image.extend({
   inline: false,
@@ -513,12 +586,65 @@ export const ResizableImage = Image.extend({
     };
   },
 
+  addProseMirrorPlugins() {
+    return [
+      ...(this.parent?.() ?? []),
+      new Plugin({
+        key: imagePasteDropPluginKey,
+        props: {
+          handlePaste(view, event) {
+            const cb = event.clipboardData;
+            if (!cb) return false;
+            let imageFiles = extractImageFiles(cb.items);
+            if (imageFiles.length === 0) {
+              imageFiles = extractImageFiles(cb.files);
+            }
+            if (imageFiles.length === 0) return false;
+
+            const plain = (cb.getData('text/plain') || '').trim();
+            const html = cb.getData('text/html') || '';
+            const htmlText = html
+              .replace(/<img\b[^>]*>/gi, '')
+              .replace(/<[^>]+>/g, '')
+              .trim();
+            if (plain || htmlText) {
+              // Mixed text + image clipboard payload: allow normal rich paste.
+              return false;
+            }
+
+            event.preventDefault();
+            for (const file of imageFiles) {
+              insertImageFileIntoView(view, file);
+            }
+            return true;
+          },
+          handleDrop(view, event, _slice, moved) {
+            if (moved) return false;
+            const dt = event.dataTransfer;
+            if (!dt || !dt.files || dt.files.length === 0) return false;
+            const imageFiles = extractImageFiles(dt.files);
+            if (imageFiles.length === 0) return false;
+
+            event.preventDefault();
+            const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+            const dropPos = coords ? coords.pos : view.state.selection.to;
+            for (const file of imageFiles) {
+              insertImageFileIntoView(view, file, dropPos);
+            }
+            return true;
+          },
+        },
+      }),
+    ];
+  },
+
   addNodeView() {
     return ({ node, editor, getPos }) => {
       let currentNode = node;
 
       const wrapper = document.createElement('figure');
       wrapper.className = 'resizable-image-wrapper';
+      wrapper.draggable = true;
 
       const box = document.createElement('div');
       box.className = 'resizable-image-box';
@@ -526,15 +652,34 @@ export const ResizableImage = Image.extend({
       const img = document.createElement('img');
       img.draggable = false;
 
-      const handle = document.createElement('div');
-      handle.className = 'resize-handle';
-      handle.title = 'Drag to resize (preserves aspect ratio)';
+      const dragGrip = document.createElement('span');
+      dragGrip.className = 'image-drag-grip';
+      dragGrip.textContent = '⋮⋮ Move';
+      dragGrip.title = 'Drag image to move anywhere in document';
+
+      const sizeBadge = document.createElement('span');
+      sizeBadge.className = 'image-size-badge';
+      sizeBadge.hidden = true;
+
+      box.appendChild(img);
+      box.appendChild(dragGrip);
+      box.appendChild(sizeBadge);
+
+      const handleEls: HTMLDivElement[] = [];
+      for (const spec of RESIZE_HANDLES) {
+        const handle = document.createElement('div');
+        handle.className = 'resize-handle';
+        handle.setAttribute('data-handle', spec.kind);
+        handle.title = spec.title;
+        handle.draggable = false;
+        box.appendChild(handle);
+        handleEls.push(handle);
+      }
 
       const captionEl = document.createElement('figcaption');
       captionEl.className = 'resizable-image-caption';
+      captionEl.title = 'Double-click to edit caption';
 
-      box.appendChild(img);
-      box.appendChild(handle);
       wrapper.appendChild(box);
       wrapper.appendChild(captionEl);
 
@@ -545,12 +690,18 @@ export const ResizableImage = Image.extend({
         if (a.title) img.title = a.title;
         else img.removeAttribute('title');
 
-        if (a.width) {
+        if (a.width && a.height) {
+          img.style.width = `${a.width}px`;
+          img.style.height = `${a.height}px`;
+        } else if (a.width) {
           img.style.width = `${a.width}px`;
           img.style.height = 'auto';
+        } else if (a.height) {
+          img.style.width = 'auto';
+          img.style.height = `${a.height}px`;
         } else {
           img.style.width = '';
-          img.style.height = a.height ? `${a.height}px` : '';
+          img.style.height = '';
         }
 
         const align = a.align || 'center';
@@ -569,61 +720,177 @@ export const ResizableImage = Image.extend({
 
       syncAttrs(currentNode);
 
+      // Select image cleanly on click without preventing HTML5 dragstart
+      wrapper.addEventListener('mousedown', (ev: MouseEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.('.resize-handle')) return;
+        if (typeof getPos !== 'function') return;
+        const pos = getPos();
+        if (typeof pos !== 'number') return;
+        const { selection, doc } = editor.view.state;
+        const alreadySelected =
+          selection instanceof NodeSelection && selection.from === pos;
+        if (!alreadySelected) {
+          const tr = editor.view.state.tr.setSelection(NodeSelection.create(doc, pos));
+          editor.view.dispatch(tr);
+        }
+      });
+
+      wrapper.addEventListener('dragstart', (ev: DragEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.('.resize-handle')) {
+          ev.preventDefault();
+          return;
+        }
+        if (typeof getPos === 'function') {
+          const pos = getPos();
+          if (typeof pos === 'number') {
+            const { selection, doc } = editor.view.state;
+            if (!(selection instanceof NodeSelection && selection.from === pos)) {
+              editor.view.dispatch(
+                editor.view.state.tr.setSelection(NodeSelection.create(doc, pos))
+              );
+            }
+          }
+        }
+      });
+
+      captionEl.addEventListener('dblclick', (ev: MouseEvent) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.dispatchEvent(new CustomEvent('editor:image-edit-caption'));
+      });
+
       let dragging = false;
+      let activeHandleKind: ResizeHandleKind = 'se';
+      let activeHandleEl: HTMLElement | null = null;
+      let activePointerId: number | null = null;
       let startX = 0;
+      let startY = 0;
       let startW = 0;
+      let startH = 0;
+      let scaleFactor = 1;
+      let maxContentW = 900;
       let aspectRatio = 1;
       let latestW = 0;
       let latestH = 0;
 
-      const onMouseMove = (ev: MouseEvent) => {
-        if (!dragging) return;
-        const dx = ev.clientX - startX;
-        latestW = Math.max(32, Math.round(startW + dx));
-        latestH = Math.max(24, Math.round(latestW / aspectRatio));
-        img.style.width = `${latestW}px`;
-        img.style.height = 'auto';
+      const clamp = (val: number, minV: number, maxV: number) =>
+        Math.max(minV, Math.min(maxV, val));
+
+      const cleanupPointerListeners = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerEnd);
+        window.removeEventListener('pointercancel', onPointerEnd);
       };
 
-      const onMouseUp = () => {
+      const onPointerMove = (ev: PointerEvent) => {
+        if (!dragging) return;
+        const dx = (ev.clientX - startX) / (scaleFactor || 1);
+        const dy = (ev.clientY - startY) / (scaleFactor || 1);
+        const signX = activeHandleKind.includes('w') ? -1 : 1;
+        const signY = activeHandleKind.includes('n') ? -1 : 1;
+        const isSideOnly = activeHandleKind === 'w' || activeHandleKind === 'e';
+
+        if (ev.shiftKey) {
+          latestW = clamp(Math.round(startW + signX * dx), 32, maxContentW);
+          latestH = isSideOnly
+            ? startH
+            : clamp(Math.round(startH + signY * dy), 24, 1400);
+          sizeBadge.textContent = `${latestW} × ${latestH} px (Free)`;
+        } else {
+          latestW = clamp(Math.round(startW + signX * dx), 32, maxContentW);
+          latestH = clamp(Math.round(latestW / Math.max(0.05, aspectRatio)), 24, 1400);
+          sizeBadge.textContent = `${latestW} × ${latestH} px`;
+        }
+
+        img.style.width = `${latestW}px`;
+        img.style.height = `${latestH}px`;
+      };
+
+      const onPointerEnd = () => {
         if (!dragging) return;
         dragging = false;
         wrapper.classList.remove('resizing');
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
+        sizeBadge.hidden = true;
+        if (activeHandleEl && activePointerId !== null) {
+          try {
+            activeHandleEl.releasePointerCapture(activePointerId);
+          } catch {
+            // Ignore if pointer capture already ended.
+          }
+        }
+        activeHandleEl = null;
+        activePointerId = null;
+        cleanupPointerListeners();
 
         if (typeof getPos === 'function') {
           const pos = getPos();
           if (typeof pos === 'number') {
-            const tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
+            let tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
               ...currentNode.attrs,
               width: latestW,
               height: latestH,
             });
+            try {
+              tr = tr.setSelection(NodeSelection.create(tr.doc, pos));
+            } catch {
+              // Keep existing selection if node moved.
+            }
             editor.view.dispatch(tr);
           }
         }
       };
 
-      handle.addEventListener('mousedown', (ev: MouseEvent) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const rect = img.getBoundingClientRect();
-        startW = Math.max(32, currentNode.attrs.width || Math.round(rect.width) || 200);
-        const curH = Math.max(24, currentNode.attrs.height || Math.round(rect.height) || 150);
-        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          aspectRatio = img.naturalWidth / img.naturalHeight;
-        } else {
-          aspectRatio = startW / curH;
-        }
-        startX = ev.clientX;
-        latestW = startW;
-        latestH = Math.round(startW / aspectRatio);
-        dragging = true;
-        wrapper.classList.add('resizing');
-        window.addEventListener('mousemove', onMouseMove);
-        window.addEventListener('mouseup', onMouseUp);
-      });
+      for (const hEl of handleEls) {
+        hEl.addEventListener('pointerdown', (ev: PointerEvent) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+
+          const rect = img.getBoundingClientRect();
+          const layoutW = img.offsetWidth || rect.width || 240;
+          scaleFactor = layoutW > 0 && rect.width > 0 ? rect.width / layoutW : 1;
+
+          const editorStyle = window.getComputedStyle(editor.view.dom);
+          const padL = parseFloat(editorStyle.paddingLeft || '0') || 0;
+          const padR = parseFloat(editorStyle.paddingRight || '0') || 0;
+          const domInnerW = Math.round(editor.view.dom.clientWidth - padL - padR);
+          maxContentW = Math.max(200, domInnerW > 120 ? domInnerW : 900);
+
+          const measuredW = Math.round(img.offsetWidth || rect.width / scaleFactor || 240);
+          const measuredH = Math.round(img.offsetHeight || rect.height / scaleFactor || 160);
+          startW = clamp(currentNode.attrs.width || measuredW, 32, maxContentW);
+          startH = Math.max(24, currentNode.attrs.height || measuredH);
+
+          if (img.naturalWidth > 0 && img.naturalHeight > 0 && !ev.shiftKey && !currentNode.attrs.height) {
+            aspectRatio = img.naturalWidth / img.naturalHeight;
+          } else {
+            aspectRatio = startW / Math.max(1, startH);
+          }
+
+          activeHandleKind = (hEl.getAttribute('data-handle') as ResizeHandleKind) || 'se';
+          activeHandleEl = hEl;
+          activePointerId = ev.pointerId;
+          try {
+            hEl.setPointerCapture(ev.pointerId);
+          } catch {
+            // Optional in synthetic test events.
+          }
+
+          startX = ev.clientX;
+          startY = ev.clientY;
+          latestW = startW;
+          latestH = startH;
+          dragging = true;
+          wrapper.classList.add('resizing');
+          sizeBadge.textContent = `${latestW} × ${latestH} px`;
+          sizeBadge.hidden = false;
+
+          window.addEventListener('pointermove', onPointerMove);
+          window.addEventListener('pointerup', onPointerEnd);
+          window.addEventListener('pointercancel', onPointerEnd);
+        });
+      }
 
       return {
         dom: wrapper,
@@ -642,9 +909,13 @@ export const ResizableImage = Image.extend({
         ignoreMutation() {
           return true;
         },
+        stopEvent(ev: Event) {
+          const target = ev.target as HTMLElement | null;
+          if (target?.closest?.('.resize-handle')) return true;
+          return false;
+        },
         destroy() {
-          window.removeEventListener('mousemove', onMouseMove);
-          window.removeEventListener('mouseup', onMouseUp);
+          cleanupPointerListeners();
         },
       };
     };

@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Document Editor</title>
     <script src="app://editor/qwebchannel.js" onerror="window.__noQtWebChannel=true"></script>
-    <script type="module" crossorigin src="./assets/index-BeIHrJHx.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-C6RCokWT.css">
+    <script type="module" crossorigin src="./assets/index-Bub5GQyq.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BSkHEfS2.css">
   </head>
   <body data-theme="light">
     <div id="desk">
@@ -51,6 +51,42 @@
       <button id="review-btn-comment" type="button" class="review-btn comment" title="Open comment thread">
         Open Comment
       </button>
+    </div>
+
+    <div id="floating-image-bar" class="hidden" role="toolbar" aria-label="Image actions">
+      <div class="image-bar-row">
+        <div class="img-bar-group" aria-label="Alignment">
+          <button type="button" class="img-bar-btn" data-img-align="left" title="Align image left">Left</button>
+          <button type="button" class="img-bar-btn" data-img-align="center" title="Center image">Center</button>
+          <button type="button" class="img-bar-btn" data-img-align="right" title="Align image right">Right</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Text wrap">
+          <button type="button" class="img-bar-btn" data-img-wrap="block" title="Top and bottom (no wrapping)">Block</button>
+          <button type="button" class="img-bar-btn" data-img-wrap="left" title="Float left (text wraps right)">Wrap L</button>
+          <button type="button" class="img-bar-btn" data-img-wrap="right" title="Float right (text wraps left)">Wrap R</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Size presets">
+          <button type="button" class="img-bar-btn" data-img-size="25" title="25% page width">25%</button>
+          <button type="button" class="img-bar-btn" data-img-size="50" title="50% page width">50%</button>
+          <button type="button" class="img-bar-btn" data-img-size="75" title="75% page width">75%</button>
+          <button type="button" class="img-bar-btn" data-img-size="100" title="100% page width">100%</button>
+          <button type="button" class="img-bar-btn" data-img-size="reset" title="Reset to original size">Orig</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Position">
+          <button type="button" class="img-bar-btn" data-img-action="moveUp" title="Move image up (Alt+Up)">&#x2191;</button>
+          <button type="button" class="img-bar-btn" data-img-action="moveDown" title="Move image down (Alt+Down)">&#x2193;</button>
+          <button type="button" class="img-bar-btn" data-img-action="caption" title="Edit image caption">Caption</button>
+          <button type="button" class="img-bar-btn danger" data-img-action="delete" title="Delete image">Delete</button>
+        </div>
+      </div>
+      <div id="image-caption-row" class="image-caption-row hidden">
+        <input id="image-caption-input" type="text" placeholder="Enter image caption..." />
+        <button id="image-caption-apply" type="button" class="img-bar-btn active">Apply</button>
+        <button id="image-caption-clear" type="button" class="img-bar-btn">Clear</button>
+      </div>
     </div>
 
   </body>
