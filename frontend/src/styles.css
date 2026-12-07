@@ -879,6 +879,24 @@ body[data-theme='dark'] .sheet-break-band {
   cursor: nwse-resize;
 }
 
+.resize-handle[data-handle='n'] {
+  top: -5px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 18px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.resize-handle[data-handle='s'] {
+  bottom: -5px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 18px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
 .resize-handle[data-handle='w'] {
   left: -5px;
   top: 50%;
@@ -1053,6 +1071,147 @@ body[data-theme='dark'] .sheet-break-band {
 }
 
 #image-caption-input:focus {
+  border-color: var(--accent);
+}
+
+/* -------------------------------------------------------------------------
+   Custom SVG Lines & Shapes (ShapeBlock)
+   ------------------------------------------------------------------------- */
+
+.shape-block-wrapper {
+  margin: 8pt 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  color: var(--page-fg);
+  cursor: grab;
+  user-select: none;
+}
+
+.shape-block-wrapper[data-align='left'] {
+  align-items: flex-start;
+}
+
+.shape-block-wrapper[data-align='right'] {
+  align-items: flex-end;
+}
+
+.shape-block-wrapper[data-wrap='left'] {
+  float: left;
+  margin: 4pt 14pt 8pt 0;
+  align-items: flex-start;
+}
+
+.shape-block-wrapper[data-wrap='right'] {
+  float: right;
+  margin: 4pt 0 8pt 14pt;
+  align-items: flex-end;
+}
+
+.shape-block-wrapper.ProseMirror-selectednode {
+  position: relative;
+  z-index: 6;
+}
+
+.shape-block-box {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  border: 1.5px dashed transparent;
+  border-radius: 3px;
+}
+
+.shape-block-wrapper:hover .shape-block-box,
+.shape-block-wrapper.ProseMirror-selectednode .shape-block-box,
+.shape-block-wrapper.resizing .shape-block-box {
+  border-color: var(--accent);
+}
+
+.shape-block-svg {
+  display: block;
+  max-width: 100%;
+}
+
+.shape-block-wrapper:hover .resize-handle,
+.shape-block-wrapper.ProseMirror-selectednode .resize-handle,
+.shape-block-wrapper.resizing .resize-handle,
+.shape-block-wrapper:hover .image-drag-grip,
+.shape-block-wrapper.ProseMirror-selectednode .image-drag-grip {
+  opacity: 1;
+}
+
+.shape-block-wrapper[data-shape-type='hline'] .resize-handle:not([data-handle='w']):not([data-handle='e']),
+.shape-block-wrapper[data-shape-type='arrow'] .resize-handle:not([data-handle='w']):not([data-handle='e']),
+.shape-block-wrapper[data-shape-type='vline'] .resize-handle:not([data-handle='n']):not([data-handle='s']) {
+  display: none;
+}
+
+.shape-inner-label {
+  position: absolute;
+  inset: 4px 8px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  line-height: 1.25;
+  font-size: 10pt;
+  color: var(--page-fg);
+  pointer-events: none;
+  overflow: hidden;
+  word-wrap: break-word;
+}
+
+.shape-caption-label {
+  margin-top: 2pt;
+  font-size: 9pt;
+  color: var(--page-muted);
+  text-align: center;
+  cursor: pointer;
+}
+
+#floating-shape-bar {
+  position: fixed;
+  z-index: 9998;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px 8px;
+  background: var(--popover-bg);
+  color: var(--popover-fg);
+  border: 1px solid var(--popover-border);
+  border-radius: 8px;
+  box-shadow: var(--popover-shadow);
+  font-size: 11.5px;
+}
+
+#floating-shape-bar.hidden {
+  display: none;
+}
+
+.shape-color-swatch {
+  width: 22px;
+  height: 20px;
+  padding: 1px;
+  border: 1px solid var(--popover-border);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+#shape-label-input {
+  flex: 1 1 auto;
+  min-width: 180px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--popover-border);
+  background: var(--page-bg);
+  color: var(--page-fg);
+  font-size: 11.5px;
+  outline: none;
+}
+
+#shape-label-input:focus {
   border-color: var(--accent);
 }
 
@@ -1552,6 +1711,10 @@ body[data-theme='dark'] .sheet-break-band {
     padding: 0 !important;
   }
 
+  .shape-block-wrapper {
+    color: #000000 !important;
+  }
+
   #horizontal-ruler,
   #spellcheck-popover,
   #page-header-strip,
@@ -1559,6 +1722,7 @@ body[data-theme='dark'] .sheet-break-band {
   #page-metrics-badge,
   #floating-review-bar,
   #floating-image-bar,
+  #floating-shape-bar,
   .resize-handle,
   .image-drag-grip,
   .image-size-badge,

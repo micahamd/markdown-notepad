@@ -1021,6 +1021,81 @@ class WordRibbon(QWidget):
         btn_img.clicked.connect(lambda: self.actionTriggered.emit("insert_image", None))
         grp_media.body_layout.addWidget(btn_img)
 
+        btn_shapes = self._make_large_btn(
+            "Shapes ▾",
+            "shapes",
+            "Insert Line or Shape — add horizontal, vertical, dashed, double, signature lines, arrows, or geometric boxes",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
+        )
+        shapes_menu = QMenu(btn_shapes)
+        shapes_menu.setToolTipsVisible(True)
+        shapes_menu.addAction(
+            "Horizontal Line",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "hline", "width": 480, "height": 18, "strokeStyle": "solid"},
+            ),
+        )
+        shapes_menu.addAction(
+            "Dashed Horizontal Line",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "hline", "width": 480, "height": 18, "strokeStyle": "dashed"},
+            ),
+        )
+        shapes_menu.addAction(
+            "Double Rule (Contract / Header)",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "hline", "width": 480, "height": 18, "strokeStyle": "double"},
+            ),
+        )
+        shapes_menu.addAction(
+            "Signature Line",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "hline", "width": 260, "height": 18, "align": "left", "label": "Signature"},
+            ),
+        )
+        shapes_menu.addAction(
+            "Vertical Line",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "vline", "width": 20, "height": 140, "wrap": "left", "align": "left"},
+            ),
+        )
+        shapes_menu.addAction(
+            "Arrow",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "arrow", "width": 240, "height": 24},
+            ),
+        )
+        shapes_menu.addSeparator()
+        shapes_menu.addAction(
+            "Rectangle Box",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "rect", "width": 260, "height": 90},
+            ),
+        )
+        shapes_menu.addAction(
+            "Rounded Box",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "roundRect", "width": 260, "height": 90},
+            ),
+        )
+        shapes_menu.addAction(
+            "Circle / Oval",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "ellipse", "width": 140, "height": 100},
+            ),
+        )
+        btn_shapes.setMenu(shapes_menu)
+        grp_media.body_layout.addWidget(btn_shapes)
+
         btn_link = self._make_compact_btn(
             "Hyperlink",
             "hyperlink",

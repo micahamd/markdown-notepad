@@ -16,6 +16,7 @@ from core.docx_ast import (
     VALID_TABLE_STYLES,
     _normalize_table_style,
     docx_to_prosemirror,
+    normalize_shape_attrs,
 )
 
 try:
@@ -51,6 +52,7 @@ _TABLE_STYLE_RE = re.compile(r'^\s*<!--\s*table-style\s*:\s*([A-Za-z0-9_-]+)\s*-
 _INDENT_RE = re.compile(r'^\s*<!--\s*indent\s*:\s*(.*?)\s*-->\s*$', re.IGNORECASE)
 _INDENT_PREFIX_RE = re.compile(r'^\s*<!--\s*indent\s*:\s*(.*?)\s*-->\s*', re.IGNORECASE)
 _CAPTION_RE = re.compile(r'^\s*<!--\s*caption\s*:\s*([A-Za-z]+)\s*:\s*([^\s>]+?)\s*-->\s*(.*)$', re.IGNORECASE)
+_SHAPE_RE = re.compile(r'^\s*<!--\s*shape\s*:\s*(\{.*?\})\s*-->\s*$', re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
 _PAGE_SIZE_CANON = {k.lower(): k for k in PAGE_DIMENSIONS}
@@ -270,6 +272,19 @@ def _parse_sectionbreak_directive(line: str) -> Optional[Dict[str, Any]]:
         except ValueError:
             cols = 1
     return {'orientation': orientation, 'columns': cols, 'breakType': 'nextPage'}
+
+
+def _parse_shape_directive(line: str) -> Optional[Dict[str, Any]]:
+    m = _SHAPE_RE.match(line or '')
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(1))
+        if isinstance(parsed, dict):
+            return normalize_shape_attrs(parsed)
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
 def _parse_indent_args(arg_str: str) -> Dict[str, int]:
@@ -746,6 +761,13 @@ def _parse_blocks(lines: List[str], base_path: Optional[str], active_comments: L
             if inl_cap:
                 cap_node['content'] = inl_cap
             blocks.append(cap_node)
+            i += 1
+            continue
+
+        # Shape / line block directive
+        sh_attrs = _parse_shape_directive(line)
+        if sh_attrs is not None:
+            blocks.append({'type': 'shapeBlock', 'attrs': sh_attrs})
             i += 1
             continue
 
@@ -1507,6 +1529,10 @@ def _serialize_blocks_md(
 
         elif ntype == 'image':
             out_blocks.append(_serialize_image_md(attrs))
+
+        elif ntype == 'shapeBlock':
+            clean_sh = normalize_shape_attrs(attrs)
+            out_blocks.append(f"<!-- shape: {json.dumps(clean_sh, separators=(',', ':'), sort_keys=True)} -->")
 
         elif ntype == 'mathBlock':
             latex = attrs.get('latex') or ''.join(

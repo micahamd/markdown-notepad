@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Document Editor</title>
     <script src="app://editor/qwebchannel.js" onerror="window.__noQtWebChannel=true"></script>
-    <script type="module" crossorigin src="./assets/index-Bub5GQyq.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-BSkHEfS2.css">
+    <script type="module" crossorigin src="./assets/index-D3BnF0KH.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DEHz-lcr.css">
   </head>
   <body data-theme="light">
     <div id="desk">
@@ -86,6 +86,65 @@
         <input id="image-caption-input" type="text" placeholder="Enter image caption..." />
         <button id="image-caption-apply" type="button" class="img-bar-btn active">Apply</button>
         <button id="image-caption-clear" type="button" class="img-bar-btn">Clear</button>
+      </div>
+    </div>
+
+    <div id="floating-shape-bar" class="hidden" role="toolbar" aria-label="Shape and line actions">
+      <div class="image-bar-row">
+        <div class="img-bar-group" aria-label="Shape type">
+          <button type="button" class="img-bar-btn" data-shape-type="hline" title="Horizontal Line">&#x2500;</button>
+          <button type="button" class="img-bar-btn" data-shape-type="vline" title="Vertical Line">&#x2502;</button>
+          <button type="button" class="img-bar-btn" data-shape-type="arrow" title="Arrow">&#x2192;</button>
+          <button type="button" class="img-bar-btn" data-shape-type="rect" title="Rectangle">&#x25AD;</button>
+          <button type="button" class="img-bar-btn" data-shape-type="roundRect" title="Rounded Box">&#x25A2;</button>
+          <button type="button" class="img-bar-btn" data-shape-type="ellipse" title="Circle / Oval">&#x25EF;</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Line style">
+          <button type="button" class="img-bar-btn" data-shape-style="solid" title="Solid line">Solid</button>
+          <button type="button" class="img-bar-btn" data-shape-style="dashed" title="Dashed line">Dash</button>
+          <button type="button" class="img-bar-btn" data-shape-style="dotted" title="Dotted line">Dot</button>
+          <button type="button" class="img-bar-btn" data-shape-style="double" title="Double line">Dbl</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Stroke width">
+          <button type="button" class="img-bar-btn" data-shape-width="1" title="1 px line">1px</button>
+          <button type="button" class="img-bar-btn" data-shape-width="2" title="2 px line">2px</button>
+          <button type="button" class="img-bar-btn" data-shape-width="3" title="3 px line">3px</button>
+          <button type="button" class="img-bar-btn" data-shape-width="5" title="5 px line">5px</button>
+        </div>
+      </div>
+      <div class="image-bar-row">
+        <div class="img-bar-group" aria-label="Colors">
+          <input id="shape-stroke-color" type="color" class="shape-color-swatch" value="#1e293b" title="Line / Border color" />
+          <button type="button" class="img-bar-btn" data-shape-action="autoStroke" title="Auto theme color">Auto</button>
+          <input id="shape-fill-color" type="color" class="shape-color-swatch" value="#e2e8f0" title="Fill color" />
+          <button type="button" class="img-bar-btn" data-shape-action="noFill" title="Transparent fill">No Fill</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Alignment">
+          <button type="button" class="img-bar-btn" data-shape-align="left" title="Align left">Left</button>
+          <button type="button" class="img-bar-btn" data-shape-align="center" title="Center">Center</button>
+          <button type="button" class="img-bar-btn" data-shape-align="right" title="Align right">Right</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Text wrap">
+          <button type="button" class="img-bar-btn" data-shape-wrap="block" title="Top and bottom (no wrap)">Block</button>
+          <button type="button" class="img-bar-btn" data-shape-wrap="left" title="Float left">Wrap L</button>
+          <button type="button" class="img-bar-btn" data-shape-wrap="right" title="Float right">Wrap R</button>
+        </div>
+        <span class="img-bar-sep"></span>
+        <div class="img-bar-group" aria-label="Position">
+          <button type="button" class="img-bar-btn" data-shape-action="moveUp" title="Move shape up (Alt+Up)">&#x2191;</button>
+          <button type="button" class="img-bar-btn" data-shape-action="moveDown" title="Move shape down (Alt+Down)">&#x2193;</button>
+          <button type="button" class="img-bar-btn" data-shape-action="label" title="Edit shape label">Label</button>
+          <button type="button" class="img-bar-btn danger" data-shape-action="delete" title="Delete shape">Delete</button>
+        </div>
+      </div>
+      <div id="shape-label-row" class="image-caption-row hidden">
+        <input id="shape-label-input" type="text" placeholder="Enter shape or signature label..." />
+        <button id="shape-label-apply" type="button" class="img-bar-btn active">Apply</button>
+        <button id="shape-label-clear" type="button" class="img-bar-btn">Clear</button>
       </div>
     </div>
 

@@ -43,6 +43,8 @@ import {
   ParagraphLayout,
   ResizableImage,
   SectionBreak,
+  ShapeBlock,
+  normalizeShapeAttrs,
   setResolvedComments,
   syncResolvedCommentDOM,
 } from './extensions';
@@ -137,6 +139,15 @@ const imageCaptionApplyBtn = document.getElementById('image-caption-apply') as H
 const imageCaptionClearBtn = document.getElementById('image-caption-clear') as HTMLButtonElement;
 let imageCaptionEditorOpen = false;
 
+const shapeBarEl = document.getElementById('floating-shape-bar') as HTMLDivElement;
+const shapeStrokeInputEl = document.getElementById('shape-stroke-color') as HTMLInputElement;
+const shapeFillInputEl = document.getElementById('shape-fill-color') as HTMLInputElement;
+const shapeLabelRowEl = document.getElementById('shape-label-row') as HTMLDivElement;
+const shapeLabelInputEl = document.getElementById('shape-label-input') as HTMLInputElement;
+const shapeLabelApplyBtn = document.getElementById('shape-label-apply') as HTMLButtonElement;
+const shapeLabelClearBtn = document.getElementById('shape-label-clear') as HTMLButtonElement;
+let shapeLabelEditorOpen = false;
+
 let activeReviewChangeId: string | null = null;
 let activeReviewCommentId: string | null = null;
 
@@ -194,6 +205,12 @@ function sanitizeProseMirrorNode(node: any): any {
         ? copy.attrs.orientation
         : null;
     copy.attrs = { ...(copy.attrs || {}), orientation: ori };
+    delete copy.content;
+    return copy;
+  }
+
+  if (copy.type === 'shapeBlock') {
+    copy.attrs = normalizeShapeAttrs(copy.attrs as Record<string, unknown>);
     delete copy.content;
     return copy;
   }
@@ -274,6 +291,7 @@ const editor = new Editor({
     ParagraphLayout,
     PageBreak,
     SectionBreak,
+    ShapeBlock,
     Caption,
     CrossRef,
     CaptionNumberingExtension,
@@ -321,6 +339,7 @@ const editor = new Editor({
     emitSelectionState();
     updateFloatingReviewBar();
     updateFloatingImageBar();
+    updateFloatingShapeBar();
     syncRulerFromEditor();
   },
 });
@@ -715,9 +734,15 @@ function emitSelectionState(): void {
   const imageAlign = selectedImg ? String(selectedImg.attrs.align || 'center') : null;
   const imageWrap = selectedImg ? String(selectedImg.attrs.wrap || 'block') : null;
 
+  const selectedShape = getSelectedShapeInfo();
+  const inShape = Boolean(selectedShape);
+  const shapeAlign = selectedShape ? String(selectedShape.attrs.align || 'center') : null;
+  const shapeWrap = selectedShape ? String(selectedShape.attrs.wrap || 'block') : null;
+
   const headingLevel = [1, 2, 3, 4, 5, 6].find((lvl) => editor.isActive('heading', { level: lvl })) || 0;
   const textAlign =
     (inImage && imageAlign) ||
+    (inShape && shapeAlign) ||
     ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) ||
     'left';
   const pageCount = Math.max(1, getPageCount());
@@ -742,6 +767,9 @@ function emitSelectionState(): void {
     inImage,
     imageAlign,
     imageWrap,
+    inShape,
+    shapeAlign,
+    shapeWrap,
     headingLevel,
     textAlign,
     color: tsAttrs.color || null,
@@ -770,6 +798,7 @@ function emitDocumentDerivedUpdates(): void {
   emitSelectionState();
   updateFloatingReviewBar();
   updateFloatingImageBar();
+  updateFloatingShapeBar();
 }
 
 // ---------------------------------------------------------------------------
@@ -846,8 +875,10 @@ function setSelectedImageSizePreset(preset: number | 'reset'): boolean {
   return updateSelectedImageAttrs({ width: targetW, height: targetH });
 }
 
-function moveSelectedImage(direction: 'up' | 'down'): boolean {
-  const info = getSelectedImageInfo();
+function moveSelectedBlockNode(
+  info: { pos: number; node: any; attrs: Record<string, unknown> } | null,
+  direction: 'up' | 'down'
+): boolean {
   if (!info) return false;
   const { doc } = editor.state;
   const $pos = doc.resolve(info.pos);
@@ -872,16 +903,20 @@ function moveSelectedImage(direction: 'up' | 'down'): boolean {
   if (idx >= parent.childCount - 1) return false;
   const nextNode = parent.child(idx + 1);
   const endPos = info.pos + info.node.nodeSize + nextNode.nodeSize;
-  const newImgPos = info.pos + nextNode.nodeSize;
+  const newPos = info.pos + nextNode.nodeSize;
   let tr = editor.state.tr.replaceWith(
     info.pos,
     endPos,
     [nextNode, info.node]
   );
-  tr = tr.setSelection(NodeSelection.create(tr.doc, newImgPos)).scrollIntoView();
+  tr = tr.setSelection(NodeSelection.create(tr.doc, newPos)).scrollIntoView();
   editor.view.dispatch(tr);
   emitDocumentDerivedUpdates();
   return true;
+}
+
+function moveSelectedImage(direction: 'up' | 'down'): boolean {
+  return moveSelectedBlockNode(getSelectedImageInfo(), direction);
 }
 
 function deleteSelectedImage(): boolean {
@@ -1026,37 +1061,304 @@ window.addEventListener('editor:image-edit-caption', () => {
   imageCaptionInputEl?.select();
 });
 
+// ---------------------------------------------------------------------------
+// Selected Shape Helpers & Floating Shape Toolbar
+// ---------------------------------------------------------------------------
+
+function getSelectedShapeInfo(): {
+  pos: number;
+  node: any;
+  attrs: Record<string, unknown>;
+} | null {
+  const { selection } = editor.state;
+  if (selection instanceof NodeSelection && selection.node.type.name === 'shapeBlock') {
+    return {
+      pos: selection.from,
+      node: selection.node,
+      attrs: normalizeShapeAttrs(selection.node.attrs as Record<string, unknown>) as unknown as Record<string, unknown>,
+    };
+  }
+  return null;
+}
+
+function shapeCategory(st: string): 'horiz' | 'vert' | 'closed' {
+  if (st === 'hline' || st === 'arrow') return 'horiz';
+  if (st === 'vline') return 'vert';
+  return 'closed';
+}
+
+function updateSelectedShapeAttrs(patch: Record<string, unknown>): boolean {
+  const info = getSelectedShapeInfo();
+  if (!info) return false;
+  const merged: Record<string, unknown> = { ...info.attrs, ...patch };
+  if (patch.shapeType && patch.shapeType !== info.attrs.shapeType) {
+    const oldCat = shapeCategory(String(info.attrs.shapeType || 'hline'));
+    const newType = String(patch.shapeType);
+    const newCat = shapeCategory(newType);
+    if (oldCat !== newCat) {
+      if (patch.width === undefined) delete merged.width;
+      if (patch.height === undefined) delete merged.height;
+    }
+  }
+  if (patch.align === 'center' && patch.wrap === undefined) {
+    merged.wrap = 'block';
+  }
+  if ((patch.wrap === 'left' || patch.wrap === 'right') && patch.align === undefined) {
+    merged.align = patch.wrap;
+  }
+  const nextAttrs = normalizeShapeAttrs(merged);
+  let tr = editor.state.tr.setNodeMarkup(info.pos, undefined, nextAttrs);
+  try {
+    tr = tr.setSelection(NodeSelection.create(tr.doc, info.pos));
+  } catch {
+    // Keep selection as-is if fallback needed.
+  }
+  editor.view.dispatch(tr);
+  emitDocumentDerivedUpdates();
+  return true;
+}
+
+function moveSelectedShape(direction: 'up' | 'down'): boolean {
+  return moveSelectedBlockNode(getSelectedShapeInfo(), direction);
+}
+
+function deleteSelectedShape(): boolean {
+  const info = getSelectedShapeInfo();
+  if (!info) return false;
+  const ok = editor.chain().focus().deleteSelection().run();
+  if (ok) emitDocumentDerivedUpdates();
+  return ok;
+}
+
+function positionFloatingBarNear(barEl: HTMLElement, targetEl: HTMLElement): void {
+  const targetRect = targetEl.getBoundingClientRect();
+  const barRect = barEl.getBoundingClientRect();
+  const topAbove = targetRect.top - barRect.height - 10;
+  const top =
+    topAbove >= 8
+      ? topAbove
+      : Math.min(window.innerHeight - barRect.height - 8, targetRect.bottom + 10);
+  const idealLeft = targetRect.left + (targetRect.width - barRect.width) / 2;
+  const left = Math.max(8, Math.min(window.innerWidth - barRect.width - 8, idealLeft));
+  barEl.style.top = `${Math.round(top)}px`;
+  barEl.style.left = `${Math.round(left)}px`;
+}
+
+function updateFloatingShapeBar(): void {
+  if (!shapeBarEl) return;
+  const info = getSelectedShapeInfo();
+  if (!info) {
+    shapeBarEl.classList.add('hidden');
+    shapeLabelEditorOpen = false;
+    shapeLabelRowEl?.classList.add('hidden');
+    return;
+  }
+
+  const shapeType = String(info.attrs.shapeType || 'hline');
+  const strokeStyle = String(info.attrs.strokeStyle || 'solid');
+  const strokeWidth = String(info.attrs.strokeWidth || 2);
+  const align = String(info.attrs.align || 'center');
+  const wrap = String(info.attrs.wrap || 'block');
+  const isClosed = shapeCategory(shapeType) === 'closed';
+
+  shapeBarEl.querySelectorAll<HTMLButtonElement>('[data-shape-type]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-shape-type') === shapeType);
+  });
+  shapeBarEl.querySelectorAll<HTMLButtonElement>('[data-shape-style]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-shape-style') === strokeStyle);
+  });
+  shapeBarEl.querySelectorAll<HTMLButtonElement>('[data-shape-width]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-shape-width') === strokeWidth);
+  });
+  shapeBarEl.querySelectorAll<HTMLButtonElement>('[data-shape-align]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-shape-align') === align);
+  });
+  shapeBarEl.querySelectorAll<HTMLButtonElement>('[data-shape-wrap]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-shape-wrap') === wrap);
+  });
+
+  if (shapeStrokeInputEl && typeof info.attrs.strokeColor === 'string' && /^#[0-9a-f]{6}$/i.test(info.attrs.strokeColor)) {
+    shapeStrokeInputEl.value = info.attrs.strokeColor;
+  }
+  if (shapeFillInputEl) {
+    shapeFillInputEl.disabled = !isClosed;
+    if (typeof info.attrs.fillColor === 'string' && /^#[0-9a-f]{6}$/i.test(info.attrs.fillColor)) {
+      shapeFillInputEl.value = info.attrs.fillColor;
+    }
+  }
+  const noFillBtn = shapeBarEl.querySelector<HTMLButtonElement>('[data-shape-action="noFill"]');
+  if (noFillBtn) {
+    noFillBtn.disabled = !isClosed;
+    noFillBtn.classList.toggle('active', isClosed && (!info.attrs.fillColor || info.attrs.fillColor === 'none'));
+  }
+
+  const $pos = editor.state.doc.resolve(info.pos);
+  const idx = $pos.index($pos.depth);
+  const count = $pos.parent.childCount;
+  const upBtn = shapeBarEl.querySelector<HTMLButtonElement>('[data-shape-action="moveUp"]');
+  const downBtn = shapeBarEl.querySelector<HTMLButtonElement>('[data-shape-action="moveDown"]');
+  if (upBtn) upBtn.disabled = idx <= 0;
+  if (downBtn) downBtn.disabled = idx >= count - 1;
+
+  const lblBtn = shapeBarEl.querySelector<HTMLButtonElement>('[data-shape-action="label"]');
+  if (lblBtn) lblBtn.classList.toggle('active', Boolean(info.attrs.label) || shapeLabelEditorOpen);
+  if (shapeLabelRowEl) {
+    shapeLabelRowEl.classList.toggle('hidden', !shapeLabelEditorOpen);
+    if (shapeLabelEditorOpen && shapeLabelInputEl && document.activeElement !== shapeLabelInputEl) {
+      shapeLabelInputEl.value = String(info.attrs.label || '');
+    }
+  }
+
+  shapeBarEl.classList.remove('hidden');
+  const nodeDom =
+    (editor.view.nodeDOM(info.pos) as HTMLElement | null) ||
+    document.querySelector<HTMLElement>('.shape-block-wrapper.ProseMirror-selectednode');
+  if (nodeDom) {
+    positionFloatingBarNear(shapeBarEl, nodeDom);
+  }
+}
+
+shapeBarEl?.addEventListener('click', (ev) => {
+  const btn = (ev.target as HTMLElement | null)?.closest?.('button') as HTMLButtonElement | null;
+  if (!btn) return;
+  const typeVal = btn.getAttribute('data-shape-type');
+  const styleVal = btn.getAttribute('data-shape-style');
+  const widthVal = btn.getAttribute('data-shape-width');
+  const alignVal = btn.getAttribute('data-shape-align');
+  const wrapVal = btn.getAttribute('data-shape-wrap');
+  const actionVal = btn.getAttribute('data-shape-action');
+
+  if (typeVal) {
+    updateSelectedShapeAttrs({ shapeType: typeVal });
+    editor.view.focus();
+  } else if (styleVal) {
+    updateSelectedShapeAttrs({ strokeStyle: styleVal });
+    editor.view.focus();
+  } else if (widthVal) {
+    updateSelectedShapeAttrs({ strokeWidth: Number(widthVal) });
+    editor.view.focus();
+  } else if (alignVal) {
+    updateSelectedShapeAttrs({ align: alignVal });
+    editor.view.focus();
+  } else if (wrapVal) {
+    updateSelectedShapeAttrs({ wrap: wrapVal });
+    editor.view.focus();
+  } else if (actionVal === 'autoStroke') {
+    updateSelectedShapeAttrs({ strokeColor: 'currentColor' });
+    editor.view.focus();
+  } else if (actionVal === 'noFill') {
+    updateSelectedShapeAttrs({ fillColor: 'none' });
+    editor.view.focus();
+  } else if (actionVal === 'moveUp') {
+    moveSelectedShape('up');
+    editor.view.focus();
+  } else if (actionVal === 'moveDown') {
+    moveSelectedShape('down');
+    editor.view.focus();
+  } else if (actionVal === 'label') {
+    shapeLabelEditorOpen = !shapeLabelEditorOpen;
+    updateFloatingShapeBar();
+    if (shapeLabelEditorOpen) {
+      shapeLabelInputEl?.focus();
+      shapeLabelInputEl?.select();
+    } else {
+      editor.view.focus();
+    }
+  } else if (actionVal === 'delete') {
+    deleteSelectedShape();
+    editor.view.focus();
+  }
+});
+
+shapeStrokeInputEl?.addEventListener('input', () => {
+  updateSelectedShapeAttrs({ strokeColor: shapeStrokeInputEl.value });
+});
+
+shapeFillInputEl?.addEventListener('input', () => {
+  updateSelectedShapeAttrs({ fillColor: shapeFillInputEl.value });
+});
+
+shapeLabelApplyBtn?.addEventListener('click', () => {
+  const val = (shapeLabelInputEl?.value || '').trim();
+  updateSelectedShapeAttrs({ label: val });
+  shapeLabelEditorOpen = false;
+  updateFloatingShapeBar();
+  editor.view.focus();
+});
+
+shapeLabelClearBtn?.addEventListener('click', () => {
+  if (shapeLabelInputEl) shapeLabelInputEl.value = '';
+  updateSelectedShapeAttrs({ label: '' });
+  shapeLabelEditorOpen = false;
+  updateFloatingShapeBar();
+  editor.view.focus();
+});
+
+shapeLabelInputEl?.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    shapeLabelApplyBtn?.click();
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    shapeLabelEditorOpen = false;
+    updateFloatingShapeBar();
+    editor.view.focus();
+  }
+});
+
+window.addEventListener('editor:shape-edit-label', () => {
+  if (!getSelectedShapeInfo()) return;
+  shapeLabelEditorOpen = true;
+  updateFloatingShapeBar();
+  shapeLabelInputEl?.focus();
+  shapeLabelInputEl?.select();
+});
+
 document.getElementById('desk')?.addEventListener('scroll', () => {
   if (getSelectedImageInfo()) updateFloatingImageBar();
+  if (getSelectedShapeInfo()) updateFloatingShapeBar();
 }, { passive: true });
 
 window.addEventListener('resize', () => {
   if (getSelectedImageInfo()) updateFloatingImageBar();
+  if (getSelectedShapeInfo()) updateFloatingShapeBar();
 });
 
 const editorRootEl = document.getElementById('editor');
 editorRootEl?.addEventListener('keydown', (ev: KeyboardEvent) => {
   if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
-  if (!getSelectedImageInfo()) return;
-  if (ev.key === 'ArrowUp') {
-    ev.preventDefault();
-    moveSelectedImage('up');
-  } else if (ev.key === 'ArrowDown') {
-    ev.preventDefault();
-    moveSelectedImage('down');
+  if (getSelectedImageInfo()) {
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      moveSelectedImage('up');
+    } else if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      moveSelectedImage('down');
+    }
+    return;
+  }
+  if (getSelectedShapeInfo()) {
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      moveSelectedShape('up');
+    } else if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      moveSelectedShape('down');
+    }
   }
 });
 
 editorRootEl?.addEventListener('contextmenu', (ev: MouseEvent) => {
   const target = ev.target as HTMLElement | null;
-  const fig = target?.closest?.('figure.resizable-image-wrapper') as HTMLElement | null;
+  const fig = target?.closest?.('figure.resizable-image-wrapper, figure.shape-block-wrapper') as HTMLElement | null;
   if (!fig) return;
+  const wantType = fig.classList.contains('shape-block-wrapper') ? 'shapeBlock' : 'image';
   try {
     const rawPos = editor.view.posAtDOM(fig, 0);
     const $p = editor.state.doc.resolve(rawPos);
     for (let d = $p.depth; d >= 0; d -= 1) {
       const n = $p.node(d);
-      if (n.type.name === 'image') {
+      if (n.type.name === wantType) {
         const pos = $p.before(d);
         editor.view.dispatch(
           editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, pos))
@@ -1065,14 +1367,14 @@ editorRootEl?.addEventListener('contextmenu', (ev: MouseEvent) => {
       }
     }
     const candidateBefore = rawPos > 0 ? editor.state.doc.nodeAt(rawPos - 1) : null;
-    if (candidateBefore && candidateBefore.type.name === 'image') {
+    if (candidateBefore && candidateBefore.type.name === wantType) {
       editor.view.dispatch(
         editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, rawPos - 1))
       );
       return;
     }
     const candidateAt = editor.state.doc.nodeAt(rawPos);
-    if (candidateAt && candidateAt.type.name === 'image') {
+    if (candidateAt && candidateAt.type.name === wantType) {
       editor.view.dispatch(
         editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, rawPos))
       );
@@ -1419,8 +1721,45 @@ function execCommand(cmd: string, args?: any): boolean {
       if (getSelectedImageInfo() && (align === 'left' || align === 'center' || align === 'right')) {
         return updateSelectedImageAttrs({ align });
       }
+      if (getSelectedShapeInfo() && (align === 'left' || align === 'center' || align === 'right')) {
+        return updateSelectedShapeAttrs({ align });
+      }
       return c.setTextAlign(align).run();
     }
+    case 'insertShape': {
+      const shapeAttrs =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {};
+      return editorAPI.insertShape(shapeAttrs);
+    }
+    case 'updateShapeAttrs': {
+      const patch =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {};
+      return updateSelectedShapeAttrs(patch);
+    }
+    case 'setShapeAlign': {
+      const align = String(extractArg(args, 'align') || 'center');
+      if (align === 'left' || align === 'center' || align === 'right') {
+        return updateSelectedShapeAttrs({ align });
+      }
+      return false;
+    }
+    case 'setShapeWrap': {
+      const wrap = String(extractArg(args, 'wrap') || 'block');
+      if (wrap === 'block' || wrap === 'left' || wrap === 'right') {
+        return updateSelectedShapeAttrs({ wrap });
+      }
+      return false;
+    }
+    case 'moveShapeUp':
+      return moveSelectedShape('up');
+    case 'moveShapeDown':
+      return moveSelectedShape('down');
+    case 'deleteSelectedShape':
+      return deleteSelectedShape();
     case 'updateImageAttrs': {
       const patch =
         args && typeof args === 'object' && !Array.isArray(args)
@@ -1676,6 +2015,36 @@ const editorAPI = {
     return ok;
   },
 
+  insertShape(attrs: Record<string, unknown> = {}): boolean {
+    const clean = normalizeShapeAttrs(attrs);
+    const ok = editor.chain().focus().insertShape(clean).run();
+    if (ok) {
+      const { selection, doc } = editor.state;
+      const before = selection.$from.nodeBefore;
+      if (before && before.type.name === 'shapeBlock') {
+        const sPos = selection.from - before.nodeSize;
+        if (sPos >= 0) {
+          editor.view.dispatch(editor.state.tr.setSelection(NodeSelection.create(doc, sPos)));
+        }
+      } else {
+        const atFrom = doc.nodeAt(selection.from);
+        if (atFrom && atFrom.type.name === 'shapeBlock') {
+          editor.view.dispatch(editor.state.tr.setSelection(NodeSelection.create(doc, selection.from)));
+        } else {
+          let foundPos = -1;
+          doc.nodesBetween(0, Math.min(doc.content.size, selection.from + 2), (n, pos) => {
+            if (n.type.name === 'shapeBlock') foundPos = pos;
+          });
+          if (foundPos >= 0) {
+            editor.view.dispatch(editor.state.tr.setSelection(NodeSelection.create(doc, foundPos)));
+          }
+        }
+      }
+      emitDocumentDerivedUpdates();
+    }
+    return ok;
+  },
+
   insertPageBreak(orientation: 'portrait' | 'landscape' | null = null): boolean {
     return editor.chain().focus().setPageBreak(orientation ?? null).run();
   },
@@ -1711,6 +2080,9 @@ const editorAPI = {
     inImage: boolean;
     imagePos: number | null;
     imageAttrs: Record<string, unknown> | null;
+    inShape: boolean;
+    shapePos: number | null;
+    shapeAttrs: Record<string, unknown> | null;
     activeChangeId: string | null;
     activeCommentId: string | null;
     viewMode: 'print' | 'continuous';
@@ -1728,6 +2100,7 @@ const editorAPI = {
     const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
     const spellHit = getSpellcheckAtPos(editor.state, from);
     const imgInfo = getSelectedImageInfo();
+    const shapeInfo = getSelectedShapeInfo();
     return {
       selectedText,
       hasSelection: from !== to,
@@ -1746,6 +2119,9 @@ const editorAPI = {
             caption: imgInfo.attrs.caption ?? null,
           }
         : null,
+      inShape: Boolean(shapeInfo),
+      shapePos: shapeInfo ? shapeInfo.pos : null,
+      shapeAttrs: shapeInfo ? { ...shapeInfo.attrs } : null,
       activeChangeId: marksInfo.changeId,
       activeCommentId: marksInfo.commentId,
       viewMode: getViewMode(),

@@ -592,6 +592,9 @@ class WordDocumentTab(QWidget):
                 "inImage",
                 "imageAlign",
                 "imageWrap",
+                "inShape",
+                "shapeAlign",
+                "shapeWrap",
                 "activeChangeId",
                 "activeCommentId",
                 "viewMode",
@@ -937,6 +940,11 @@ class WordDocumentTab(QWidget):
     def insert_image(self, attrs: dict) -> None:
         self._run_js(
             f"window.editorAPI && window.editorAPI.insertImage({json.dumps(dict(attrs or {}))});"
+        )
+
+    def insert_shape(self, attrs: Optional[dict] = None) -> None:
+        self._run_js(
+            f"window.editorAPI && window.editorAPI.insertShape({json.dumps(dict(attrs or {}))});"
         )
 
     def insert_page_break(self, orientation: Optional[str] = None) -> None:

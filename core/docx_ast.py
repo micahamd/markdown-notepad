@@ -3,6 +3,7 @@
 import base64
 import copy
 import io
+import json
 import os
 import posixpath
 import re
@@ -73,6 +74,8 @@ WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
 A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 PIC_NS = 'http://schemas.openxmlformats.org/drawingml/2006/picture'
 V_NS = 'urn:schemas-microsoft-com:vml'
+MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
+WPS_NS = 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape'
 W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml'
 W15_NS = 'http://schemas.microsoft.com/office/word/2012/wordml'
 XML_NS = 'http://www.w3.org/XML/1998/namespace'
@@ -150,6 +153,64 @@ def _normalize_hex(val: Optional[str]) -> Optional[str]:
     if len(h) == 3:
         h = ''.join(ch * 2 for ch in h)
     return f'#{h}'
+
+
+_SHAPE_DEFAULTS: Dict[str, Tuple[int, int]] = {
+    'hline': (480, 18),
+    'vline': (20, 140),
+    'arrow': (240, 24),
+    'rect': (260, 90),
+    'roundRect': (260, 90),
+    'ellipse': (140, 100),
+}
+
+
+def normalize_shape_attrs(raw: Optional[dict]) -> Dict[str, Any]:
+    """Normalize ShapeBlock attributes across DOCX, Markdown, and ProseMirror ASTs."""
+    src = raw if isinstance(raw, dict) else {}
+    stype = str(src.get('shapeType') or 'hline').strip()
+    if stype not in _SHAPE_DEFAULTS:
+        stype = 'hline'
+    def_w, def_h = _SHAPE_DEFAULTS[stype]
+
+    raw_w = _safe_int(src.get('width'), def_w) or def_w
+    raw_h = _safe_int(src.get('height'), def_h) or def_h
+    w = max(16, min(1200, raw_w))
+    h = max(12, min(900, raw_h))
+
+    sw = max(1, min(12, _safe_int(src.get('strokeWidth'), 2) or 2))
+    sstyle = str(src.get('strokeStyle') or 'solid').strip().lower()
+    if sstyle not in ('solid', 'dashed', 'dotted', 'double'):
+        sstyle = 'solid'
+
+    scolor_raw = str(src.get('strokeColor') or 'currentColor').strip()
+    scolor = _normalize_hex(scolor_raw) or 'currentColor'
+
+    fcolor_raw = str(src.get('fillColor') or 'none').strip()
+    fcolor = 'none' if fcolor_raw.lower() in ('', 'none', 'transparent') else (_normalize_hex(fcolor_raw) or 'none')
+
+    align = str(src.get('align') or 'center').strip().lower()
+    if align not in ('left', 'center', 'right'):
+        align = 'center'
+
+    wrap = str(src.get('wrap') or 'block').strip().lower()
+    if wrap not in ('block', 'left', 'right'):
+        wrap = 'block'
+
+    label = str(src.get('label') or '').strip()
+
+    return {
+        'shapeType': stype,
+        'width': w,
+        'height': h,
+        'strokeColor': scolor,
+        'strokeWidth': sw,
+        'strokeStyle': sstyle,
+        'fillColor': fcolor,
+        'align': align,
+        'wrap': wrap,
+        'label': label,
+    }
 
 
 def _normalize_table_style(val: Any) -> str:
@@ -816,6 +877,222 @@ def _extract_run_marks(r_el: etree._Element) -> List[dict]:
     return marks
 
 
+def _parse_css_dim_px(val_str: str) -> Optional[int]:
+    m = re.match(r'^\s*([0-9]+(?:\.[0-9]+)?)\s*(pt|px|in|cm|mm)?\s*$', val_str or '', re.IGNORECASE)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = (m.group(2) or 'pt').lower()
+    if unit == 'pt':
+        return max(1, round(num * 96.0 / 72.0))
+    if unit == 'in':
+        return max(1, round(num * 96.0))
+    if unit == 'cm':
+        return max(1, round(num * 96.0 / 2.54))
+    if unit == 'mm':
+        return max(1, round(num * 96.0 / 25.4))
+    return max(1, round(num))
+
+
+def _extract_anchor_wrap_align(drawing_el: etree._Element, para_align: Optional[str]) -> Tuple[str, str]:
+    anchor_el = drawing_el.find(f'{{{WP_NS}}}anchor')
+    if anchor_el is not None:
+        has_side_wrap = any(
+            anchor_el.find(f'{{{WP_NS}}}{wt}') is not None
+            for wt in ('wrapSquare', 'wrapTight', 'wrapThrough')
+        )
+        pos_h = anchor_el.find(f'{{{WP_NS}}}positionH')
+        h_align_el = pos_h.find(f'{{{WP_NS}}}align') if pos_h is not None else None
+        h_align = (h_align_el.text or '').strip().lower() if h_align_el is not None else ''
+        if has_side_wrap and h_align in ('left', 'right'):
+            return h_align, h_align
+        if h_align in ('left', 'center', 'right'):
+            return 'block', h_align
+    if para_align in ('left', 'center', 'right'):
+        return 'block', para_align
+    return 'block', 'center'
+
+
+def _extract_native_word_shape(
+    drawing_el: etree._Element,
+    para_align: Optional[str],
+) -> Optional[dict]:
+    """Parse native OOXML DrawingML (<wps:wsp>) or VML shapes into a shapeBlock node."""
+    wsp = drawing_el.find(f'.//{{{WPS_NS}}}wsp')
+    if wsp is not None:
+        prst_geom = wsp.find(f'.//{{{A_NS}}}prstGeom')
+        prst = (prst_geom.get('prst') or '').strip() if prst_geom is not None else ''
+        if not prst:
+            return None
+
+        extent = drawing_el.find(f'.//{{{WP_NS}}}extent')
+        if extent is None:
+            extent = wsp.find(f'.//{{{A_NS}}}ext')
+        cx = _safe_int(extent.get('cx')) if extent is not None else None
+        cy = _safe_int(extent.get('cy')) if extent is not None else None
+        w_px = max(16, round(cx / _EMU_PER_PX)) if cx and cx > 0 else None
+        h_px = max(12, round(cy / _EMU_PER_PX)) if cy and cy > 0 else None
+
+        prst_low = prst.lower()
+        if prst_low in ('line', 'straightconnector1', 'connector'):
+            if w_px is not None and h_px is not None and h_px > max(24, w_px * 1.4):
+                stype = 'vline'
+                w_px = min(28, max(18, w_px))
+            else:
+                stype = 'hline'
+                h_px = max(16, min(28, h_px or 18))
+        elif 'arrow' in prst_low:
+            stype = 'arrow'
+            h_px = max(18, min(32, h_px or 24))
+        elif prst_low in ('roundrect', 'round1rect', 'round2samerect'):
+            stype = 'roundRect'
+        elif prst_low in ('ellipse', 'oval', 'circle'):
+            stype = 'ellipse'
+        elif prst_low == 'rect':
+            stype = 'rect'
+        else:
+            stype = 'rect'
+
+        sp_pr_found = wsp.find(f'{{{WPS_NS}}}spPr')
+        sp_pr = sp_pr_found if sp_pr_found is not None else wsp
+        ln_el = sp_pr.find(f'{{{A_NS}}}ln')
+        sw = 2
+        scolor = 'currentColor'
+        sstyle = 'solid'
+        if ln_el is not None:
+            ln_w = _safe_int(ln_el.get('w'))
+            if ln_w and ln_w > 0:
+                sw = max(1, min(12, round(ln_w / 12700.0)))
+            cmpd = (ln_el.get('cmpd') or '').lower()
+            if cmpd == 'dbl':
+                sstyle = 'double'
+            dash_el = ln_el.find(f'{{{A_NS}}}prstDash')
+            if dash_el is not None:
+                dval = (dash_el.get('val') or '').lower()
+                if 'dot' in dval and 'dash' not in dval:
+                    sstyle = 'dotted'
+                elif 'dash' in dval:
+                    sstyle = 'dashed'
+            ln_fill = ln_el.find(f'{{{A_NS}}}solidFill')
+            if ln_fill is not None:
+                srgb = ln_fill.find(f'{{{A_NS}}}srgbClr')
+                if srgb is not None and srgb.get('val'):
+                    scolor = _normalize_hex(srgb.get('val')) or scolor
+
+        fcolor = 'none'
+        sp_fill = sp_pr.find(f'{{{A_NS}}}solidFill')
+        if sp_fill is not None:
+            f_srgb = sp_fill.find(f'{{{A_NS}}}srgbClr')
+            if f_srgb is not None and f_srgb.get('val'):
+                fcolor = _normalize_hex(f_srgb.get('val')) or 'none'
+
+        tx_parts = [
+            t.text for t in wsp.findall(f'.//{{{WPS_NS}}}txbx//{{{W_NS}}}t') if t.text
+        ]
+        label = ' '.join(''.join(tx_parts).split())
+        wrap, align = _extract_anchor_wrap_align(drawing_el, para_align)
+
+        return {
+            'type': 'shapeBlock',
+            'attrs': normalize_shape_attrs({
+                'shapeType': stype,
+                'width': w_px,
+                'height': h_px,
+                'strokeColor': scolor,
+                'strokeWidth': sw,
+                'strokeStyle': sstyle,
+                'fillColor': fcolor,
+                'align': align,
+                'wrap': wrap,
+                'label': label,
+            }),
+        }
+
+    # Fallback: VML shape inside <w:pict> (<v:line>, <v:rect>, <v:roundrect>, <v:oval>)
+    for tag_name in ('line', 'rect', 'roundrect', 'oval'):
+        v_el = drawing_el.find(f'.//{{{V_NS}}}{tag_name}')
+        if v_el is None and drawing_el.tag == f'{{{V_NS}}}{tag_name}':
+            v_el = drawing_el
+        if v_el is None:
+            continue
+
+        style_map: Dict[str, str] = {}
+        for part in (v_el.get('style') or '').split(';'):
+            if ':' in part:
+                k, v = part.split(':', 1)
+                style_map[k.strip().lower()] = v.strip()
+
+        w_px = _parse_css_dim_px(style_map.get('width', ''))
+        h_px = _parse_css_dim_px(style_map.get('height', ''))
+
+        if tag_name == 'line':
+            from_pt = (v_el.get('from') or '').split(',')
+            to_pt = (v_el.get('to') or '').split(',')
+            dx_val = 0
+            dy_val = 0
+            if len(from_pt) == 2 and len(to_pt) == 2:
+                fx = _parse_css_dim_px(from_pt[0]) or 0
+                fy = _parse_css_dim_px(from_pt[1]) or 0
+                tx = _parse_css_dim_px(to_pt[0]) or 0
+                ty = _parse_css_dim_px(to_pt[1]) or 0
+                dx_val = abs(tx - fx)
+                dy_val = abs(ty - fy)
+            if (dy_val > dx_val and dy_val > 10) or (h_px and w_px and h_px > w_px * 1.4):
+                stype = 'vline'
+                h_px = h_px or max(60, dy_val)
+                w_px = 20
+            else:
+                stype = 'hline'
+                w_px = w_px or max(120, dx_val)
+                h_px = 18
+        elif tag_name == 'roundrect':
+            stype = 'roundRect'
+        elif tag_name == 'oval':
+            stype = 'ellipse'
+        else:
+            stype = 'rect'
+
+        sw = _parse_css_dim_px(v_el.get('strokeweight') or '') or 2
+        sw = max(1, min(12, sw))
+        scolor = _normalize_hex(v_el.get('strokecolor') or '') or 'currentColor'
+        fcolor = _normalize_hex(v_el.get('fillcolor') or '') or 'none'
+        if (v_el.get('filled') or '').strip().lower() in ('f', 'false'):
+            fcolor = 'none'
+
+        sstyle = 'solid'
+        v_stroke = v_el.find(f'{{{V_NS}}}stroke')
+        if v_stroke is not None:
+            dsh = (v_stroke.get('dashstyle') or '').lower()
+            lsty = (v_stroke.get('linestyle') or '').lower()
+            if lsty in ('thinthin', 'thinthick', 'thickthin'):
+                sstyle = 'double'
+            elif 'dot' in dsh and 'dash' not in dsh:
+                sstyle = 'dotted'
+            elif 'dash' in dsh:
+                sstyle = 'dashed'
+
+        tx_parts = [t.text for t in v_el.findall(f'.//{{{W_NS}}}t') if t.text]
+        label = ' '.join(''.join(tx_parts).split())
+        align = para_align if para_align in ('left', 'center', 'right') else 'center'
+
+        return {
+            'type': 'shapeBlock',
+            'attrs': normalize_shape_attrs({
+                'shapeType': stype,
+                'width': w_px,
+                'height': h_px,
+                'strokeColor': scolor,
+                'strokeWidth': sw,
+                'strokeStyle': sstyle,
+                'fillColor': fcolor,
+                'align': align,
+                'wrap': 'block',
+                'label': label,
+            }),
+        }
+    return None
+
+
 def _extract_drawing_node(
     drawing_el: etree._Element,
     zf: zipfile.ZipFile,
@@ -823,6 +1100,17 @@ def _extract_drawing_node(
     rels: Dict[str, Dict[str, str]],
     para_align: Optional[str],
 ) -> Optional[dict]:
+    doc_pr = drawing_el.find(f'.//{{{WP_NS}}}docPr')
+    if doc_pr is not None:
+        raw_title = (doc_pr.get('title') or '').strip()
+        if raw_title.startswith('shape:'):
+            try:
+                parsed_shape = json.loads(raw_title[len('shape:'):].strip())
+                if isinstance(parsed_shape, dict):
+                    return {'type': 'shapeBlock', 'attrs': normalize_shape_attrs(parsed_shape)}
+            except (TypeError, ValueError):
+                pass
+
     blip = drawing_el.find(f'.//{{{A_NS}}}blip')
     r_id = None
     if blip is not None:
@@ -832,7 +1120,7 @@ def _extract_drawing_node(
         if imagedata is not None:
             r_id = imagedata.get(f'{{{R_NS}}}id')
     if not r_id:
-        return None
+        return _extract_native_word_shape(drawing_el, para_align)
 
     data_uri = _resolve_zip_image_data_uri(zf, names, rels, r_id)
     if not data_uri:
@@ -1011,6 +1299,18 @@ def _parse_paragraph_segments(
                 img_node = _extract_drawing_node(child, zf, names, rels, para_align)
                 if img_node is not None:
                     _emit_inline(img_node)
+            elif tag == f'{{{MC_NS}}}AlternateContent':
+                choice_el = child.find(f'{{{MC_NS}}}Choice')
+                fallback_el = child.find(f'{{{MC_NS}}}Fallback')
+                branch = choice_el if choice_el is not None else fallback_el
+                if branch is not None:
+                    inner_draw = branch.find(_wtag('drawing'))
+                    if inner_draw is None:
+                        inner_draw = branch.find(_wtag('pict'))
+                    if inner_draw is not None:
+                        img_node = _extract_drawing_node(inner_draw, zf, names, rels, para_align)
+                        if img_node is not None:
+                            _emit_inline(img_node)
 
     def _walk_container(container: etree._Element, extra_marks: List[dict]):
         for child in container:
@@ -1207,6 +1507,15 @@ def _extract_para_format_hints(p_el: etree._Element) -> Dict[str, Any]:
             if bval and bval not in ('none', 'nil'):
                 hints['left_border'] = True
                 hints['left_border_color'] = (left_b.get(_wtag('color')) or '').strip().lower()
+        bot_b = pbdr.find(_wtag('bottom'))
+        if bot_b is not None:
+            bval = (bot_b.get(_wtag('val')) or '').strip().lower()
+            if bval and bval not in ('none', 'nil', ''):
+                hints['bottom_border'] = {
+                    'val': bval,
+                    'sz': _safe_int(bot_b.get(_wtag('sz')), 4) or 4,
+                    'color': (bot_b.get(_wtag('color')) or '').strip().lower(),
+                }
 
     prpr = ppr.find(_wtag('rPr'))
     if prpr is not None:
@@ -1324,8 +1633,11 @@ def _make_paragraph_or_image_blocks(
     style_name: str,
     para_hints: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, dict]:
-    """Return ('heading'|'blockquote'|'codeBlock'|'image'|'paragraph', block_dict)."""
-    # Check if paragraph contains only image node(s)
+    """Return ('heading'|'blockquote'|'codeBlock'|'image'|'shapeBlock'|'paragraph', block_dict)."""
+    # Check if paragraph contains only image node(s) or a single shapeBlock node
+    if inline_nodes and all(n.get('type') == 'shapeBlock' for n in inline_nodes):
+        if len(inline_nodes) == 1:
+            return 'shapeBlock', inline_nodes[0]
     if inline_nodes and all(n.get('type') == 'image' for n in inline_nodes):
         if len(inline_nodes) == 1:
             return 'image', inline_nodes[0]
@@ -1416,6 +1728,40 @@ def _make_paragraph_or_image_blocks(
             if inline_nodes:
                 p_blk['content'] = inline_nodes
             return 'blockquote', p_blk
+
+    bot_bdr = hints.get('bottom_border')
+    if bot_bdr and not inline_nodes and isinstance(bot_bdr, dict):
+        bval = bot_bdr.get('val', 'single')
+        bsz = int(bot_bdr.get('sz') or 4)
+        bcol = bot_bdr.get('color', '')
+        is_styled_rule = (
+            bval in ('double', 'dashed', 'dotted', 'dashsmallgap', 'dotdash', 'thick')
+            or bsz >= 12
+            or (bcol and bcol not in ('auto', 'cccccc', 'd1d5db', 'e5e7eb'))
+        )
+        if is_styled_rule:
+            sstyle = 'solid'
+            if bval == 'double':
+                sstyle = 'double'
+            elif 'dot' in bval and 'dash' not in bval:
+                sstyle = 'dotted'
+            elif 'dash' in bval:
+                sstyle = 'dashed'
+            sw = max(1, min(6, round(bsz / 6.0)))
+            scol = _normalize_hex(bcol) or 'currentColor'
+            return 'shapeBlock', {
+                'type': 'shapeBlock',
+                'attrs': normalize_shape_attrs({
+                    'shapeType': 'hline',
+                    'width': 520,
+                    'height': 18,
+                    'strokeColor': scol,
+                    'strokeWidth': sw,
+                    'strokeStyle': sstyle,
+                    'align': para_attrs.get('textAlign') or 'center',
+                    'wrap': 'block',
+                }),
+            }
 
     p_blk = {'type': 'paragraph'}
     if para_attrs:
@@ -2748,6 +3094,164 @@ def _render_image_block_paragraph(p, attrs: dict, max_width_in: float):
     _add_image_to_paragraph(p, attrs, max_width_in)
 
 
+def _render_shape_to_png_bytes(attrs: dict) -> Optional[bytes]:
+    """Render a ShapeBlock AST node to a 2x supersampled RGBA PNG for crisp DOCX display."""
+    try:
+        from PIL import Image as _PilImage, ImageDraw as _PilImageDraw, ImageFont as _PilImageFont
+    except ImportError:
+        return None
+
+    a = normalize_shape_attrs(attrs)
+    scale = 2
+    w_px = a['width']
+    h_px = a['height']
+    sw = a['strokeWidth'] * scale
+    label = a['label']
+    is_closed = a['shapeType'] in ('rect', 'roundRect', 'ellipse')
+    extra_cap_h = 20 if (label and not is_closed) else 0
+
+    cw = max(32, w_px * scale)
+    ch = max(24, (h_px + extra_cap_h) * scale)
+    img = _PilImage.new('RGBA', (cw, ch), (0, 0, 0, 0))
+    draw = _PilImageDraw.Draw(img)
+
+    def _hex_to_rgba(hex_str: str, fallback=(30, 41, 59, 255)):
+        nh = _normalize_hex(hex_str)
+        if not nh or len(nh) != 7:
+            return fallback
+        return (int(nh[1:3], 16), int(nh[3:5], 16), int(nh[5:7], 16), 255)
+
+    stroke_rgba = (30, 41, 59, 255) if a['strokeColor'] == 'currentColor' else _hex_to_rgba(a['strokeColor'])
+    fill_rgba = None if a['fillColor'] == 'none' else _hex_to_rgba(a['fillColor'])
+
+    def _draw_styled_line(x1: float, y1: float, x2: float, y2: float) -> None:
+        if a['strokeStyle'] == 'solid':
+            draw.line((x1, y1, x2, y2), fill=stroke_rgba, width=sw)
+            return
+        if a['strokeStyle'] == 'double':
+            dx, dy = x2 - x1, y2 - y1
+            length = max(1.0, (dx * dx + dy * dy) ** 0.5)
+            nx, ny = -dy / length, dx / length
+            offset = max(3.0, sw * 0.9)
+            w_sub = max(1, round(sw * 0.65))
+            draw.line((x1 + nx * offset, y1 + ny * offset, x2 + nx * offset, y2 + ny * offset), fill=stroke_rgba, width=w_sub)
+            draw.line((x1 - nx * offset, y1 - ny * offset, x2 - nx * offset, y2 - ny * offset), fill=stroke_rgba, width=w_sub)
+            return
+        dash_len = float(max(6, sw * 4) if a['strokeStyle'] == 'dashed' else max(2, sw))
+        gap_len = float(max(4, sw * 2.5) if a['strokeStyle'] == 'dashed' else max(4, sw * 2.2))
+        dx, dy = x2 - x1, y2 - y1
+        total = max(1.0, (dx * dx + dy * dy) ** 0.5)
+        ux, uy = dx / total, dy / total
+        pos = 0.0
+        while pos < total:
+            seg_end = min(total, pos + dash_len)
+            draw.line(
+                (x1 + ux * pos, y1 + uy * pos, x1 + ux * seg_end, y1 + uy * seg_end),
+                fill=stroke_rgba,
+                width=sw,
+            )
+            pos = seg_end + gap_len
+
+    box_h = h_px * scale
+    if a['shapeType'] == 'hline':
+        mid_y = box_h / 2.0
+        _draw_styled_line(0.0, mid_y, float(cw), mid_y)
+    elif a['shapeType'] == 'vline':
+        mid_x = cw / 2.0
+        _draw_styled_line(mid_x, 0.0, mid_x, float(box_h))
+    elif a['shapeType'] == 'arrow':
+        mid_y = box_h / 2.0
+        head_len = min(cw * 0.35, max(16.0, sw * 4.5))
+        head_half_h = min(box_h * 0.42, max(8.0, sw * 2.5))
+        x_end = max(6.0, cw - head_len)
+        _draw_styled_line(0.0, mid_y, x_end, mid_y)
+        draw.polygon(
+            [(cw - 1, mid_y), (x_end, mid_y - head_half_h), (x_end, mid_y + head_half_h)],
+            fill=stroke_rgba,
+        )
+    else:
+        pad = max(2, sw // 2 + 2)
+        rect_box = [pad, pad, cw - pad - 1, box_h - pad - 1]
+        bwidth = max(1, round(sw * 0.75)) if a['strokeStyle'] == 'double' else sw
+        if a['shapeType'] == 'rect':
+            draw.rectangle(rect_box, fill=fill_rgba, outline=stroke_rgba, width=bwidth)
+            if a['strokeStyle'] == 'double' and cw > 24 and box_h > 24:
+                gap = max(6, sw + 4)
+                draw.rectangle([pad + gap, pad + gap, cw - pad - 1 - gap, box_h - pad - 1 - gap], outline=stroke_rgba, width=bwidth)
+        elif a['shapeType'] == 'roundRect':
+            radius = max(4, round(min(24, min(cw, box_h) * 0.22)))
+            draw.rounded_rectangle(rect_box, radius=radius, fill=fill_rgba, outline=stroke_rgba, width=bwidth)
+            if a['strokeStyle'] == 'double' and cw > 24 and box_h > 24:
+                gap = max(6, sw + 4)
+                draw.rounded_rectangle(
+                    [pad + gap, pad + gap, cw - pad - 1 - gap, box_h - pad - 1 - gap],
+                    radius=max(2, radius - gap // 2),
+                    outline=stroke_rgba,
+                    width=bwidth,
+                )
+        elif a['shapeType'] == 'ellipse':
+            draw.ellipse(rect_box, fill=fill_rgba, outline=stroke_rgba, width=bwidth)
+            if a['strokeStyle'] == 'double' and cw > 24 and box_h > 24:
+                gap = max(6, sw + 4)
+                draw.ellipse([pad + gap, pad + gap, cw - pad - 1 - gap, box_h - pad - 1 - gap], outline=stroke_rgba, width=bwidth)
+
+    if label:
+        try:
+            font = _PilImageFont.load_default(size=18)
+        except TypeError:
+            font = _PilImageFont.load_default()
+        tx_color = (30, 41, 59, 255) if is_closed else (85, 95, 110, 255)
+        try:
+            if is_closed:
+                draw.text((cw / 2.0, box_h / 2.0), label, fill=tx_color, font=font, anchor='mm')
+            else:
+                draw.text((cw / 2.0, box_h + (extra_cap_h * scale) / 2.0), label, fill=tx_color, font=font, anchor='mm')
+        except Exception:
+            draw.text((8, max(2, box_h // 2 - 8)), label, fill=tx_color, font=font)
+
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def _render_shape_block_paragraph(p, raw_attrs: dict, max_width_in: float):
+    """Render a ShapeBlock node into paragraph ``p`` with embedded PNG and lossless metadata."""
+    a = normalize_shape_attrs(raw_attrs)
+    align = a['align']
+    if align == 'left':
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    elif align == 'right':
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    else:
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    png_bytes = _render_shape_to_png_bytes(a)
+    if not png_bytes:
+        lbl = f" [{a['label']}]" if a['label'] else ''
+        p.add_run(f"[Shape: {a['shapeType']}{lbl}]")
+        return
+
+    extra_cap_h = 20 if (a['label'] and a['shapeType'] not in ('rect', 'roundRect', 'ellipse')) else 0
+    w_in = max(0.18, float(a['width']) / 96.0)
+    h_in = max(0.15, float(a['height'] + extra_cap_h) / 96.0)
+    scale = min(1.0, max_width_in / w_in, 9.5 / h_in)
+
+    run = p.add_run()
+    run.add_picture(
+        io.BytesIO(png_bytes),
+        width=Inches(max(0.18, w_in * scale)),
+        height=Inches(max(0.15, h_in * scale)),
+    )
+    shape_meta_json = json.dumps(a, separators=(',', ':'), sort_keys=True)
+    drawing = run._r.find(_wtag('drawing'))
+    if drawing is not None:
+        doc_pr = drawing.find(f'.//{{{WP_NS}}}docPr')
+        if doc_pr is not None:
+            doc_pr.set('title', f'shape:{shape_meta_json}')
+    if a['wrap'] in ('left', 'right'):
+        _set_drawing_docpr_and_wrap(run, {'wrap': a['wrap'], 'align': a['align']})
+
+
 def _render_math_block_paragraph(p, node: dict):
     """Render a display mathBlock node into paragraph ``p``."""
     attrs = node.get('attrs') or {}
@@ -2960,6 +3464,9 @@ def _populate_table(
             elif btype == 'image':
                 p = _next_cell_paragraph()
                 _render_image_block_paragraph(p, blk.get('attrs') or {}, cell_width)
+            elif btype == 'shapeBlock':
+                p = _next_cell_paragraph()
+                _render_shape_block_paragraph(p, blk.get('attrs') or {}, cell_width)
             elif btype in ('bulletList', 'orderedList', 'taskList'):
                 before_cnt = len(docx_cell.paragraphs)
                 _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, cell_width)
@@ -3163,6 +3670,10 @@ def _populate_blocks(
                 cap_run.italic = True
                 cap_run.font.size = Pt(9)
                 cap_run.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+
+        elif ntype == 'shapeBlock':
+            p = doc.add_paragraph()
+            _render_shape_block_paragraph(p, attrs, cur_width)
 
         elif ntype == 'mathBlock':
             p = doc.add_paragraph()

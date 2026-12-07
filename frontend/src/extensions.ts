@@ -59,7 +59,26 @@ declare module '@tiptap/core' {
       setComment: (commentId: string) => ReturnType;
       unsetComment: (commentId: string) => ReturnType;
     };
+    shapeBlock: {
+      insertShape: (attrs?: Partial<ShapeAttrs>) => ReturnType;
+    };
   }
+}
+
+export type ShapeKind = 'hline' | 'vline' | 'arrow' | 'rect' | 'roundRect' | 'ellipse';
+export type ShapeStrokeStyle = 'solid' | 'dashed' | 'dotted' | 'double';
+
+export interface ShapeAttrs {
+  shapeType: ShapeKind;
+  width: number;
+  height: number;
+  strokeColor: string;
+  strokeWidth: number;
+  strokeStyle: ShapeStrokeStyle;
+  fillColor: string;
+  align: 'left' | 'center' | 'right';
+  wrap: 'block' | 'left' | 'right';
+  label: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1775,5 +1794,595 @@ export const CaptionNumberingExtension = Extension.create({
         },
       }),
     ];
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 9. ShapeBlock (Lightweight SVG Lines, Arrows, & Geometric Boxes)
+// ---------------------------------------------------------------------------
+
+const SHAPE_DEFAULT_SIZES: Record<ShapeKind, { width: number; height: number }> = {
+  hline: { width: 480, height: 18 },
+  vline: { width: 20, height: 140 },
+  arrow: { width: 240, height: 24 },
+  rect: { width: 260, height: 90 },
+  roundRect: { width: 260, height: 90 },
+  ellipse: { width: 140, height: 100 },
+};
+
+const VALID_SHAPE_TYPES = new Set<ShapeKind>(['hline', 'vline', 'arrow', 'rect', 'roundRect', 'ellipse']);
+const VALID_STROKE_STYLES = new Set<ShapeStrokeStyle>(['solid', 'dashed', 'dotted', 'double']);
+
+export function normalizeShapeAttrs(raw: Record<string, unknown> | undefined): ShapeAttrs {
+  const src = raw || {};
+  const rawType = String(src.shapeType || 'hline') as ShapeKind;
+  const shapeType: ShapeKind = VALID_SHAPE_TYPES.has(rawType) ? rawType : 'hline';
+  const defSize = SHAPE_DEFAULT_SIZES[shapeType];
+
+  const rawW = Number(src.width);
+  const rawH = Number(src.height);
+  const width = Number.isFinite(rawW) && rawW > 0 ? Math.max(16, Math.min(1200, Math.round(rawW))) : defSize.width;
+  const height = Number.isFinite(rawH) && rawH > 0 ? Math.max(12, Math.min(900, Math.round(rawH))) : defSize.height;
+
+  const rawSw = Number(src.strokeWidth);
+  const strokeWidth = Number.isFinite(rawSw) ? Math.max(1, Math.min(12, Math.round(rawSw))) : 2;
+
+  const rawStyle = String(src.strokeStyle || 'solid') as ShapeStrokeStyle;
+  const strokeStyle: ShapeStrokeStyle = VALID_STROKE_STYLES.has(rawStyle) ? rawStyle : 'solid';
+
+  const strokeColor = typeof src.strokeColor === 'string' && src.strokeColor.trim() ? src.strokeColor.trim() : 'currentColor';
+  const fillColor = typeof src.fillColor === 'string' && src.fillColor.trim() ? src.fillColor.trim() : 'none';
+
+  const rawAlign = String(src.align || 'center');
+  const align: 'left' | 'center' | 'right' =
+    rawAlign === 'left' || rawAlign === 'right' ? rawAlign : 'center';
+
+  const rawWrap = String(src.wrap || 'block');
+  const wrap: 'block' | 'left' | 'right' =
+    rawWrap === 'left' || rawWrap === 'right' ? rawWrap : 'block';
+
+  const label = typeof src.label === 'string' ? src.label : '';
+
+  return {
+    shapeType,
+    width,
+    height,
+    strokeColor,
+    strokeWidth,
+    strokeStyle,
+    fillColor,
+    align,
+    wrap,
+    label,
+  };
+}
+
+type ShapeResizeHandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e';
+
+const SHAPE_RESIZE_HANDLES: ReadonlyArray<{ kind: ShapeResizeHandleKind; title: string }> = [
+  { kind: 'nw', title: 'Drag corner to resize (Shift for 1:1 ratio)' },
+  { kind: 'ne', title: 'Drag corner to resize (Shift for 1:1 ratio)' },
+  { kind: 'sw', title: 'Drag corner to resize (Shift for 1:1 ratio)' },
+  { kind: 'se', title: 'Drag corner to resize (Shift for 1:1 ratio)' },
+  { kind: 'n', title: 'Drag top edge to resize' },
+  { kind: 's', title: 'Drag bottom edge to resize' },
+  { kind: 'w', title: 'Drag left edge to resize' },
+  { kind: 'e', title: 'Drag right edge to resize' },
+];
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
+  const w = a.width;
+  const h = a.height;
+  const sw = a.strokeWidth;
+  const stroke = a.strokeColor || 'currentColor';
+  const fill = a.fillColor && a.fillColor !== 'none' ? a.fillColor : 'none';
+
+  svgEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  svgEl.setAttribute('width', String(w));
+  svgEl.setAttribute('height', String(h));
+  svgEl.setAttribute('overflow', 'visible');
+  while (svgEl.firstChild) svgEl.removeChild(svgEl.firstChild);
+
+  let dash = '';
+  if (a.strokeStyle === 'dashed') {
+    dash = `${Math.max(4, sw * 4)} ${Math.max(3, sw * 2.4)}`;
+  } else if (a.strokeStyle === 'dotted') {
+    dash = `${Math.max(1.5, sw)} ${Math.max(3, sw * 2.2)}`;
+  }
+
+  const mk = (tag: string, attrs: Record<string, string | number>) => {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    return el;
+  };
+
+  const lineCommon = (extra: Record<string, string | number> = {}) => {
+    const out: Record<string, string | number> = {
+      stroke,
+      'stroke-width': sw,
+      'stroke-linecap': a.strokeStyle === 'dotted' ? 'round' : 'butt',
+      ...extra,
+    };
+    if (dash) out['stroke-dasharray'] = dash;
+    return out;
+  };
+
+  if (a.shapeType === 'hline') {
+    const midY = h / 2;
+    if (a.strokeStyle === 'double') {
+      const sep = Math.max(2, sw + 1.5);
+      svgEl.appendChild(mk('line', { x1: 0, y1: midY - sep / 2, x2: w, y2: midY - sep / 2, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+      svgEl.appendChild(mk('line', { x1: 0, y1: midY + sep / 2, x2: w, y2: midY + sep / 2, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+    } else {
+      svgEl.appendChild(mk('line', lineCommon({ x1: 0, y1: midY, x2: w, y2: midY })));
+    }
+    return;
+  }
+
+  if (a.shapeType === 'vline') {
+    const midX = w / 2;
+    if (a.strokeStyle === 'double') {
+      const sep = Math.max(2, sw + 1.5);
+      svgEl.appendChild(mk('line', { x1: midX - sep / 2, y1: 0, x2: midX - sep / 2, y2: h, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+      svgEl.appendChild(mk('line', { x1: midX + sep / 2, y1: 0, x2: midX + sep / 2, y2: h, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+    } else {
+      svgEl.appendChild(mk('line', lineCommon({ x1: midX, y1: 0, x2: midX, y2: h })));
+    }
+    return;
+  }
+
+  if (a.shapeType === 'arrow') {
+    const midY = h / 2;
+    const headLen = Math.min(w * 0.4, Math.max(9, sw * 4.5));
+    const headHalfH = Math.min(h * 0.45, Math.max(5, sw * 2.5));
+    const xEnd = Math.max(4, w - headLen);
+    svgEl.appendChild(mk('line', lineCommon({ x1: 0, y1: midY, x2: xEnd, y2: midY })));
+    svgEl.appendChild(
+      mk('polygon', {
+        points: `${w},${midY} ${xEnd},${midY - headHalfH} ${xEnd},${midY + headHalfH}`,
+        fill: stroke,
+      })
+    );
+    return;
+  }
+
+  const pad = Math.max(1, sw / 2 + 1);
+  const innerW = Math.max(4, w - pad * 2);
+  const innerH = Math.max(4, h - pad * 2);
+
+  if (a.shapeType === 'rect' || a.shapeType === 'roundRect') {
+    const rx = a.shapeType === 'roundRect' ? Math.round(Math.min(14, Math.min(innerW, innerH) * 0.22)) : 0;
+    const rectAttrs: Record<string, string | number> = {
+      x: pad,
+      y: pad,
+      width: innerW,
+      height: innerH,
+      fill,
+      stroke,
+      'stroke-width': a.strokeStyle === 'double' ? Math.max(1, sw * 0.75) : sw,
+    };
+    if (rx > 0) {
+      rectAttrs.rx = rx;
+      rectAttrs.ry = rx;
+    }
+    if (dash) rectAttrs['stroke-dasharray'] = dash;
+    svgEl.appendChild(mk('rect', rectAttrs));
+    if (a.strokeStyle === 'double' && innerW > 12 && innerH > 12) {
+      const gap = Math.max(3, sw + 2);
+      const innerRect: Record<string, string | number> = {
+        x: pad + gap,
+        y: pad + gap,
+        width: innerW - gap * 2,
+        height: innerH - gap * 2,
+        fill: 'none',
+        stroke,
+        'stroke-width': Math.max(1, sw * 0.75),
+      };
+      if (rx > 0) {
+        const innerRx = Math.max(0, rx - gap / 2);
+        innerRect.rx = innerRx;
+        innerRect.ry = innerRx;
+      }
+      svgEl.appendChild(mk('rect', innerRect));
+    }
+    return;
+  }
+
+  // ellipse
+  const ellAttrs: Record<string, string | number> = {
+    cx: w / 2,
+    cy: h / 2,
+    rx: innerW / 2,
+    ry: innerH / 2,
+    fill,
+    stroke,
+    'stroke-width': a.strokeStyle === 'double' ? Math.max(1, sw * 0.75) : sw,
+  };
+  if (dash) ellAttrs['stroke-dasharray'] = dash;
+  svgEl.appendChild(mk('ellipse', ellAttrs));
+  if (a.strokeStyle === 'double' && innerW > 14 && innerH > 14) {
+    const gap = Math.max(3, sw + 2);
+    svgEl.appendChild(
+      mk('ellipse', {
+        cx: w / 2,
+        cy: h / 2,
+        rx: Math.max(2, innerW / 2 - gap),
+        ry: Math.max(2, innerH / 2 - gap),
+        fill: 'none',
+        stroke,
+        'stroke-width': Math.max(1, sw * 0.75),
+      })
+    );
+  }
+}
+
+export const ShapeBlock = Node.create({
+  name: 'shapeBlock',
+  group: 'block',
+  atom: true,
+  draggable: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      shapeType: { default: 'hline' },
+      width: { default: 480 },
+      height: { default: 18 },
+      strokeColor: { default: 'currentColor' },
+      strokeWidth: { default: 2 },
+      strokeStyle: { default: 'solid' },
+      fillColor: { default: 'none' },
+      align: { default: 'center' },
+      wrap: { default: 'block' },
+      label: { default: '' },
+    };
+  },
+
+  parseHTML() {
+    return [
+      {
+        tag: 'figure[data-shape-type]',
+        getAttrs: (el) => {
+          const h = el as HTMLElement;
+          return {
+            shapeType: h.getAttribute('data-shape-type') || 'hline',
+            width: Number(h.getAttribute('data-width')) || 480,
+            height: Number(h.getAttribute('data-height')) || 18,
+            strokeColor: h.getAttribute('data-stroke-color') || 'currentColor',
+            strokeWidth: Number(h.getAttribute('data-stroke-width')) || 2,
+            strokeStyle: h.getAttribute('data-stroke-style') || 'solid',
+            fillColor: h.getAttribute('data-fill-color') || 'none',
+            align: h.getAttribute('data-align') || 'center',
+            wrap: h.getAttribute('data-wrap') || 'block',
+            label: h.getAttribute('data-label') || '',
+          };
+        },
+      },
+    ];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    const a = normalizeShapeAttrs(HTMLAttributes);
+    return [
+      'figure',
+      mergeAttributes({
+        class: 'shape-block-wrapper',
+        'data-shape-type': a.shapeType,
+        'data-width': String(a.width),
+        'data-height': String(a.height),
+        'data-stroke-color': a.strokeColor,
+        'data-stroke-width': String(a.strokeWidth),
+        'data-stroke-style': a.strokeStyle,
+        'data-fill-color': a.fillColor,
+        'data-align': a.align,
+        'data-wrap': a.wrap,
+        'data-label': a.label,
+      }),
+    ];
+  },
+
+  addCommands() {
+    return {
+      insertShape:
+        (rawAttrs?: Partial<ShapeAttrs>) =>
+        ({ state, commands }) => {
+          const attrs = normalizeShapeAttrs(rawAttrs as Record<string, unknown>);
+          const sel = state.selection;
+          if (sel instanceof NodeSelection) {
+            return commands.insertContentAt(sel.to, { type: this.name, attrs });
+          }
+          return commands.insertContent({ type: this.name, attrs });
+        },
+    };
+  },
+
+  addNodeView() {
+    return ({ node, editor, getPos }) => {
+      let currentNode = node;
+
+      const wrapper = document.createElement('figure');
+      wrapper.className = 'shape-block-wrapper';
+      wrapper.draggable = true;
+
+      const box = document.createElement('div');
+      box.className = 'shape-block-box';
+
+      const svgEl = document.createElementNS(SVG_NS, 'svg');
+      svgEl.classList.add('shape-block-svg');
+
+      const innerLabelEl = document.createElement('div');
+      innerLabelEl.className = 'shape-inner-label';
+
+      const dragGrip = document.createElement('span');
+      dragGrip.className = 'image-drag-grip';
+      dragGrip.textContent = '⋮⋮ Move';
+      dragGrip.title = 'Drag shape or line to move';
+
+      const sizeBadge = document.createElement('span');
+      sizeBadge.className = 'image-size-badge';
+      sizeBadge.hidden = true;
+
+      box.appendChild(svgEl);
+      box.appendChild(innerLabelEl);
+      box.appendChild(dragGrip);
+      box.appendChild(sizeBadge);
+
+      const handleEls: HTMLDivElement[] = [];
+      for (const spec of SHAPE_RESIZE_HANDLES) {
+        const handle = document.createElement('div');
+        handle.className = 'resize-handle';
+        handle.setAttribute('data-handle', spec.kind);
+        handle.title = spec.title;
+        handle.draggable = false;
+        box.appendChild(handle);
+        handleEls.push(handle);
+      }
+
+      const captionLabelEl = document.createElement('figcaption');
+      captionLabelEl.className = 'shape-caption-label';
+      captionLabelEl.title = 'Double-click to edit label';
+
+      wrapper.appendChild(box);
+      wrapper.appendChild(captionLabelEl);
+
+      const syncAttrs = (n: typeof node) => {
+        const a = normalizeShapeAttrs(n.attrs as Record<string, unknown>);
+        wrapper.setAttribute('data-shape-type', a.shapeType);
+        wrapper.setAttribute('data-align', a.align);
+        wrapper.setAttribute('data-wrap', a.wrap);
+        box.style.width = `${a.width}px`;
+        box.style.height = `${a.height}px`;
+        renderShapeSvg(svgEl, a);
+
+        const isClosed = a.shapeType === 'rect' || a.shapeType === 'roundRect' || a.shapeType === 'ellipse';
+        if (a.label && isClosed) {
+          innerLabelEl.textContent = a.label;
+          innerLabelEl.style.display = 'flex';
+          captionLabelEl.textContent = '';
+          captionLabelEl.style.display = 'none';
+        } else if (a.label) {
+          innerLabelEl.textContent = '';
+          innerLabelEl.style.display = 'none';
+          captionLabelEl.textContent = a.label;
+          captionLabelEl.style.display = '';
+        } else {
+          innerLabelEl.textContent = '';
+          innerLabelEl.style.display = 'none';
+          captionLabelEl.textContent = '';
+          captionLabelEl.style.display = 'none';
+        }
+      };
+
+      syncAttrs(currentNode);
+
+      wrapper.addEventListener('mousedown', (ev: MouseEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.('.resize-handle')) return;
+        if (typeof getPos !== 'function') return;
+        const pos = getPos();
+        if (typeof pos !== 'number') return;
+        const { selection, doc } = editor.view.state;
+        if (!(selection instanceof NodeSelection && selection.from === pos)) {
+          editor.view.dispatch(
+            editor.view.state.tr.setSelection(NodeSelection.create(doc, pos))
+          );
+        }
+      });
+
+      wrapper.addEventListener('dragstart', (ev: DragEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.('.resize-handle')) {
+          ev.preventDefault();
+          return;
+        }
+        if (typeof getPos === 'function') {
+          const pos = getPos();
+          if (typeof pos === 'number') {
+            const { selection, doc } = editor.view.state;
+            if (!(selection instanceof NodeSelection && selection.from === pos)) {
+              editor.view.dispatch(
+                editor.view.state.tr.setSelection(NodeSelection.create(doc, pos))
+              );
+            }
+          }
+        }
+      });
+
+      const triggerLabelEdit = (ev: MouseEvent) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.dispatchEvent(new CustomEvent('editor:shape-edit-label'));
+      };
+      box.addEventListener('dblclick', triggerLabelEdit);
+      captionLabelEl.addEventListener('dblclick', triggerLabelEdit);
+
+      let dragging = false;
+      let activeHandleKind: ShapeResizeHandleKind = 'se';
+      let activeHandleEl: HTMLElement | null = null;
+      let activePointerId: number | null = null;
+      let startX = 0;
+      let startY = 0;
+      let startW = 0;
+      let startH = 0;
+      let scaleFactor = 1;
+      let maxContentW = 900;
+      let latestW = 0;
+      let latestH = 0;
+
+      const clamp = (val: number, minV: number, maxV: number) =>
+        Math.max(minV, Math.min(maxV, val));
+
+      const cleanupPointerListeners = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerEnd);
+        window.removeEventListener('pointercancel', onPointerEnd);
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        if (!dragging) return;
+        const a = normalizeShapeAttrs(currentNode.attrs as Record<string, unknown>);
+        const dx = (ev.clientX - startX) / (scaleFactor || 1);
+        const dy = (ev.clientY - startY) / (scaleFactor || 1);
+        const signX = activeHandleKind.includes('w') ? -1 : 1;
+        const signY = activeHandleKind.includes('n') ? -1 : 1;
+        const isHorizOnly = activeHandleKind === 'w' || activeHandleKind === 'e';
+        const isVertOnly = activeHandleKind === 'n' || activeHandleKind === 's';
+
+        if (a.shapeType === 'hline' || a.shapeType === 'arrow') {
+          latestW = clamp(Math.round(startW + signX * dx), 24, maxContentW);
+          latestH = startH;
+        } else if (a.shapeType === 'vline') {
+          latestW = startW;
+          latestH = clamp(Math.round(startH + signY * dy), 24, 900);
+        } else if (isHorizOnly) {
+          latestW = clamp(Math.round(startW + signX * dx), 24, maxContentW);
+          latestH = startH;
+        } else if (isVertOnly) {
+          latestW = startW;
+          latestH = clamp(Math.round(startH + signY * dy), 20, 900);
+        } else if (ev.shiftKey) {
+          const delta = Math.abs(dx) >= Math.abs(dy) ? signX * dx : signY * dy;
+          const side = clamp(Math.round(startW + delta), 24, maxContentW);
+          latestW = side;
+          latestH = side;
+        } else {
+          latestW = clamp(Math.round(startW + signX * dx), 24, maxContentW);
+          latestH = clamp(Math.round(startH + signY * dy), 20, 900);
+        }
+
+        box.style.width = `${latestW}px`;
+        box.style.height = `${latestH}px`;
+        renderShapeSvg(svgEl, { ...a, width: latestW, height: latestH });
+        sizeBadge.textContent = `${latestW} × ${latestH} px`;
+      };
+
+      const onPointerEnd = () => {
+        if (!dragging) return;
+        dragging = false;
+        wrapper.classList.remove('resizing');
+        sizeBadge.hidden = true;
+        if (activeHandleEl && activePointerId !== null) {
+          try {
+            activeHandleEl.releasePointerCapture(activePointerId);
+          } catch {
+            // Ignore if already released.
+          }
+        }
+        activeHandleEl = null;
+        activePointerId = null;
+        cleanupPointerListeners();
+
+        if (typeof getPos === 'function') {
+          const pos = getPos();
+          if (typeof pos === 'number') {
+            let tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
+              ...currentNode.attrs,
+              width: latestW,
+              height: latestH,
+            });
+            try {
+              tr = tr.setSelection(NodeSelection.create(tr.doc, pos));
+            } catch {
+              // Keep selection as-is.
+            }
+            editor.view.dispatch(tr);
+          }
+        }
+      };
+
+      for (const hEl of handleEls) {
+        hEl.addEventListener('pointerdown', (ev: PointerEvent) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+
+          const rect = box.getBoundingClientRect();
+          const layoutW = box.offsetWidth || rect.width || 200;
+          scaleFactor = layoutW > 0 && rect.width > 0 ? rect.width / layoutW : 1;
+
+          const editorStyle = window.getComputedStyle(editor.view.dom);
+          const padL = parseFloat(editorStyle.paddingLeft || '0') || 0;
+          const padR = parseFloat(editorStyle.paddingRight || '0') || 0;
+          const domInnerW = Math.round(editor.view.dom.clientWidth - padL - padR);
+          maxContentW = Math.max(200, domInnerW > 120 ? domInnerW : 900);
+
+          const a = normalizeShapeAttrs(currentNode.attrs as Record<string, unknown>);
+          startW = a.width;
+          startH = a.height;
+          latestW = startW;
+          latestH = startH;
+
+          activeHandleKind = (hEl.getAttribute('data-handle') as ShapeResizeHandleKind) || 'se';
+          activeHandleEl = hEl;
+          activePointerId = ev.pointerId;
+          try {
+            hEl.setPointerCapture(ev.pointerId);
+          } catch {
+            // Optional in synthetic pointer events.
+          }
+
+          startX = ev.clientX;
+          startY = ev.clientY;
+          dragging = true;
+          wrapper.classList.add('resizing');
+          sizeBadge.textContent = `${latestW} × ${latestH} px`;
+          sizeBadge.hidden = false;
+
+          window.addEventListener('pointermove', onPointerMove);
+          window.addEventListener('pointerup', onPointerEnd);
+          window.addEventListener('pointercancel', onPointerEnd);
+        });
+      }
+
+      return {
+        dom: wrapper,
+        update(updatedNode) {
+          if (updatedNode.type !== currentNode.type) return false;
+          currentNode = updatedNode;
+          syncAttrs(currentNode);
+          return true;
+        },
+        selectNode() {
+          wrapper.classList.add('ProseMirror-selectednode');
+        },
+        deselectNode() {
+          wrapper.classList.remove('ProseMirror-selectednode');
+        },
+        ignoreMutation() {
+          return true;
+        },
+        stopEvent(ev: Event) {
+          const target = ev.target as HTMLElement | null;
+          if (target?.closest?.('.resize-handle')) return true;
+          return false;
+        },
+        destroy() {
+          cleanupPointerListeners();
+        },
+      };
+    };
   },
 });

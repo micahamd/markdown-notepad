@@ -1143,6 +1143,19 @@ def _draw_ai_populate(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QCo
     p.drawPolygon(star)
 
 
+def _draw_shapes(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, _d: QColor) -> None:
+    p.setPen(_pen(fg, 1.7))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    # Horizontal line across top
+    p.drawLine(QPointF(3.5, 5.2), QPointF(20.5, 5.2))
+    # Rounded rectangle bottom-left
+    p.drawRoundedRect(QRectF(3.5, 10.5, 9.2, 8.8), 1.6, 1.6)
+    # Accent circle bottom-right
+    p.setPen(_pen(acc, 1.7))
+    p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 64))
+    p.drawEllipse(QRectF(12.2, 9.8, 8.5, 8.5))
+
+
 _DRAWERS: Dict[str, _DrawerFn] = {
     "new_doc": _draw_new_doc,
     "new_sheet": _draw_new_sheet,
@@ -1169,6 +1182,7 @@ _DRAWERS: Dict[str, _DrawerFn] = {
     "table_tools": _draw_table_tools,
     "table_style": _draw_table_style,
     "picture": _draw_picture,
+    "shapes": _draw_shapes,
     "page_break": _draw_page_break,
     "section_break": _draw_section_break,
     "horizontal_rule": _draw_horizontal_rule,

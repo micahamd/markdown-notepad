@@ -2152,6 +2152,8 @@ class NoteProcessorWindow(QMainWindow):
                     doc.insert_table(r, c)
         elif action == "insert_image":
             self._insert_image_dialog(doc)
+        elif action == "insert_shape":
+            doc.insert_shape(payload if isinstance(payload, dict) else {})
         elif action == "insert_page_break":
             doc.insert_page_break(None)
         elif action == "insert_section_break":
@@ -2508,6 +2510,12 @@ class NoteProcessorWindow(QMainWindow):
                 # Insert
                 CommandEntry("insert.table", "Insert Table...", "Insert", "", lambda: self._handle_action("insert_table", None), "grid"),
                 CommandEntry("insert.image", "Insert Picture...", "Insert", "", lambda: self._handle_action("insert_image", None), "image photo"),
+                CommandEntry("insert.shape_hline", "Insert Horizontal Line", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "hline", "width": 480, "height": 18}), "shape line divider rule"),
+                CommandEntry("insert.shape_vline", "Insert Vertical Line", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "vline", "width": 20, "height": 140, "wrap": "left", "align": "left"}), "shape vertical line divider"),
+                CommandEntry("insert.shape_sig", "Insert Signature Line", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "hline", "width": 260, "height": 18, "align": "left", "label": "Signature"}), "shape line contract signature form"),
+                CommandEntry("insert.shape_arrow", "Insert Arrow", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "arrow", "width": 240, "height": 24}), "shape line arrow"),
+                CommandEntry("insert.shape_rect", "Insert Rectangle Box", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "rect", "width": 260, "height": 90}), "shape box rectangle form"),
+                CommandEntry("insert.shape_ellipse", "Insert Circle / Oval", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "ellipse", "width": 140, "height": 100}), "shape circle oval"),
                 CommandEntry("insert.math_inline", "Insert Inline Equation ($...$)...", "Insert", "", lambda: self._handle_action("insert_math", {"block": False}), "latex math"),
                 CommandEntry("insert.math_block", "Insert Display Equation ($$...$$)...", "Insert", "", lambda: self._handle_action("insert_math", {"block": True}), "latex math"),
                 CommandEntry("insert.page_break", "Insert Page Break", "Insert", "", lambda: self._handle_action("insert_page_break", None), "new page"),
@@ -2610,6 +2618,19 @@ class NoteProcessorWindow(QMainWindow):
                         CommandEntry("image.size_reset", "Reset Image to Original Size", "Image", "", lambda d=doc: d.exec_cmd("resetImageSize"), "picture size reset"),
                         CommandEntry("image.move_up", "Move Image Up", "Image", "Alt+Up", lambda d=doc: d.exec_cmd("moveImageUp"), "picture reorder"),
                         CommandEntry("image.move_down", "Move Image Down", "Image", "Alt+Down", lambda d=doc: d.exec_cmd("moveImageDown"), "picture reorder"),
+                    ]
+                )
+            if isinstance(snap_for_palette, dict) and snap_for_palette.get("inShape"):
+                entries.extend(
+                    [
+                        CommandEntry("shape.align_left", "Align Shape Left", "Shape", "", lambda d=doc: d.exec_cmd("setShapeAlign", {"align": "left"}), "shape line position"),
+                        CommandEntry("shape.align_center", "Align Shape Center", "Shape", "", lambda d=doc: d.exec_cmd("setShapeAlign", {"align": "center"}), "shape line position"),
+                        CommandEntry("shape.align_right", "Align Shape Right", "Shape", "", lambda d=doc: d.exec_cmd("setShapeAlign", {"align": "right"}), "shape line position"),
+                        CommandEntry("shape.wrap_block", "Shape Wrap: Block", "Shape", "", lambda d=doc: d.exec_cmd("setShapeWrap", {"wrap": "block"}), "shape wrap"),
+                        CommandEntry("shape.wrap_left", "Shape Wrap: Float Left", "Shape", "", lambda d=doc: d.exec_cmd("setShapeWrap", {"wrap": "left"}), "shape float wrap"),
+                        CommandEntry("shape.wrap_right", "Shape Wrap: Float Right", "Shape", "", lambda d=doc: d.exec_cmd("setShapeWrap", {"wrap": "right"}), "shape float wrap"),
+                        CommandEntry("shape.move_up", "Move Shape Up", "Shape", "Alt+Up", lambda d=doc: d.exec_cmd("moveShapeUp"), "shape reorder"),
+                        CommandEntry("shape.move_down", "Move Shape Down", "Shape", "Alt+Down", lambda d=doc: d.exec_cmd("moveShapeDown"), "shape reorder"),
                     ]
                 )
 
@@ -2730,6 +2751,18 @@ class NoteProcessorWindow(QMainWindow):
             self.statusBar().showMessage(f"Saved image to {os.path.basename(out_path)}", 3000)
         except Exception as exc:
             QMessageBox.critical(self, "Save Image Failed", str(exc))
+
+    def _edit_selected_shape_label(self, doc: WordDocumentTab, shape_attrs: Optional[dict] = None) -> None:
+        current = str((shape_attrs or {}).get("label") or "")
+        text, ok = QInputDialog.getText(
+            self,
+            "Edit Shape Label",
+            "Label or signature caption (leave blank to clear):",
+            QLineEdit.EchoMode.Normal,
+            current,
+        )
+        if ok:
+            doc.exec_cmd("updateShapeAttrs", {"label": text.strip()})
 
     def _resolve_active_change_id(self, doc: WordDocumentTab) -> Optional[str]:
         if doc.is_ready:
@@ -2945,6 +2978,8 @@ class NoteProcessorWindow(QMainWindow):
         s_to = snap.get("spellTo")
         in_image = bool(snap.get("inImage"))
         img_attrs = snap.get("imageAttrs") if isinstance(snap.get("imageAttrs"), dict) else {}
+        in_shape = bool(snap.get("inShape"))
+        shape_attrs = snap.get("shapeAttrs") if isinstance(snap.get("shapeAttrs"), dict) else {}
 
         menu = QMenu(self)
 
@@ -3032,6 +3067,90 @@ class NoteProcessorWindow(QMainWindow):
                 lambda _chk=False, ia=dict(img_attrs): self._save_selected_image_as(ia),
             )
             menu.addAction("Delete Image", lambda: doc.exec_cmd("deleteSelectedImage"))
+            menu.addSeparator()
+
+        # Shape / Line context actions (when a shape or line is selected)
+        if in_shape:
+            cur_stype = str(shape_attrs.get("shapeType") or "hline")
+            cur_sstyle = str(shape_attrs.get("strokeStyle") or "solid")
+            cur_sw = int(shape_attrs.get("strokeWidth") or 2)
+            cur_salign = str(shape_attrs.get("align") or "center")
+            cur_swrap = str(shape_attrs.get("wrap") or "block")
+
+            stype_menu = menu.addMenu("Shape Type")
+            stype_group = QActionGroup(stype_menu)
+            stype_group.setExclusive(True)
+            for lbl, key in (
+                ("Horizontal Line", "hline"),
+                ("Vertical Line", "vline"),
+                ("Arrow", "arrow"),
+                ("Rectangle Box", "rect"),
+                ("Rounded Box", "roundRect"),
+                ("Circle / Oval", "ellipse"),
+            ):
+                act = QAction(lbl, stype_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_stype == key)
+                act.triggered.connect(lambda _chk=False, k=key: doc.exec_cmd("updateShapeAttrs", {"shapeType": k}))
+                stype_group.addAction(act)
+                stype_menu.addAction(act)
+
+            sstyle_menu = menu.addMenu("Line Style")
+            sstyle_group = QActionGroup(sstyle_menu)
+            sstyle_group.setExclusive(True)
+            for lbl, key in (("Solid", "solid"), ("Dashed", "dashed"), ("Dotted", "dotted"), ("Double", "double")):
+                act = QAction(lbl, sstyle_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_sstyle == key)
+                act.triggered.connect(lambda _chk=False, k=key: doc.exec_cmd("updateShapeAttrs", {"strokeStyle": k}))
+                sstyle_group.addAction(act)
+                sstyle_menu.addAction(act)
+
+            sw_menu = menu.addMenu("Line Thickness")
+            sw_group = QActionGroup(sw_menu)
+            sw_group.setExclusive(True)
+            for px_val in (1, 2, 3, 5):
+                act = QAction(f"{px_val} px", sw_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_sw == px_val)
+                act.triggered.connect(lambda _chk=False, wv=px_val: doc.exec_cmd("updateShapeAttrs", {"strokeWidth": wv}))
+                sw_group.addAction(act)
+                sw_menu.addAction(act)
+
+            salign_menu = menu.addMenu("Align Shape")
+            salign_group = QActionGroup(salign_menu)
+            salign_group.setExclusive(True)
+            for lbl, key in (("Left", "left"), ("Center", "center"), ("Right", "right")):
+                act = QAction(lbl, salign_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_salign == key)
+                act.triggered.connect(lambda _chk=False, k=key: doc.exec_cmd("setShapeAlign", {"align": k}))
+                salign_group.addAction(act)
+                salign_menu.addAction(act)
+
+            swrap_menu = menu.addMenu("Text Wrapping")
+            swrap_group = QActionGroup(swrap_menu)
+            swrap_group.setExclusive(True)
+            for lbl, key in (
+                ("Block (Top && Bottom)", "block"),
+                ("Float Left (Text Wraps Right)", "left"),
+                ("Float Right (Text Wraps Left)", "right"),
+            ):
+                act = QAction(lbl, swrap_menu)
+                act.setCheckable(True)
+                act.setChecked(cur_swrap == key)
+                act.triggered.connect(lambda _chk=False, k=key: doc.exec_cmd("setShapeWrap", {"wrap": k}))
+                swrap_group.addAction(act)
+                swrap_menu.addAction(act)
+
+            menu.addAction("Move Shape Up", lambda: doc.exec_cmd("moveShapeUp"))
+            menu.addAction("Move Shape Down", lambda: doc.exec_cmd("moveShapeDown"))
+            menu.addSeparator()
+            menu.addAction(
+                "Edit Shape Label...",
+                lambda _chk=False, sa=dict(shape_attrs): self._edit_selected_shape_label(doc, sa),
+            )
+            menu.addAction("Delete Shape", lambda: doc.exec_cmd("deleteSelectedShape"))
             menu.addSeparator()
 
         # Clipboard actions
