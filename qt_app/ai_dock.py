@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import inspect
+import math
 import os
 from pathlib import Path
 import sys
@@ -18,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QSize, QThread, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QTextCursor
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -45,6 +46,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QTabWidget,
+    QTextBrowser,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -1116,6 +1119,84 @@ class _ViewportWidthFilter(QObject):
 # =============================================================================
 
 
+class _MessageBodyView(QTextBrowser):
+    """Auto-height Markdown/PlainText message body with zero excess blank space and zero clipping."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setOpenExternalLinks(True)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.viewport().setAutoFillBackground(False)
+        self.document().setDocumentMargin(0)
+        self._text_format = Qt.TextFormat.PlainText
+        self._raw_text = ""
+        self._last_doc_width = -1
+        self.setFixedHeight(self.fontMetrics().lineSpacing() + 4)
+
+    def textFormat(self) -> Qt.TextFormat:
+        return self._text_format
+
+    def setTextFormat(self, fmt: Qt.TextFormat) -> None:
+        self._text_format = fmt
+
+    def text(self) -> str:
+        return self._raw_text
+
+    def setText(self, text: str) -> None:
+        self._raw_text = text or ""
+        display_text = self._raw_text.rstrip()
+        if self._text_format == Qt.TextFormat.MarkdownText:
+            self.document().setMarkdown(display_text)
+        else:
+            self.document().setPlainText(display_text)
+        self._last_doc_width = -1
+        self.sync_height()
+
+    def sync_height(self, width: int = -1) -> None:
+        w = width if width > 20 else self.viewport().width()
+        if w <= 20:
+            w = self.width()
+        if w <= 20:
+            return
+        doc = self.document()
+        doc.setTextWidth(float(w))
+        h = max(self.fontMetrics().lineSpacing() + 2, int(math.ceil(doc.size().height())) + 2)
+        if h != self.minimumHeight() or h != self.maximumHeight():
+            self.setFixedHeight(h)
+            self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        w = self.viewport().width()
+        if w > 20 and w != self._last_doc_width:
+            self._last_doc_width = w
+            self.sync_height(w)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._last_doc_width <= 0:
+            self.sync_height()
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, max(1, self.minimumHeight()))
+
+    def sizeHint(self) -> QSize:
+        return QSize(max(120, self.width()), max(1, self.minimumHeight()))
+
+
 class _MessageCard(QFrame):
     """Styled message card inside the AIChatDock scroll feed."""
 
@@ -1153,7 +1234,7 @@ class _MessageCard(QFrame):
         self._accent = str(accent or "#5b21b6").strip() or "#5b21b6"
 
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         if self._dark:
             if self._role == "user":
@@ -1174,6 +1255,7 @@ class _MessageCard(QFrame):
             meta_color = "#94a3b8"
             branch_color = "#cbd5e1"
             body_color = "#e2e8f0"
+            link_color = "#60a5fa"
         else:
             if self._role == "user":
                 bg = _blend_hex("#ffffff", self._accent, 0.08)
@@ -1193,6 +1275,7 @@ class _MessageCard(QFrame):
             meta_color = "#64748b"
             branch_color = "#334155"
             body_color = "#0f172a"
+            link_color = "#2563eb"
 
         self.setStyleSheet(
             f"_MessageCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 6px; }}"
@@ -1248,16 +1331,14 @@ class _MessageCard(QFrame):
 
         root.addLayout(hdr)
 
-        # Body label
-        self.body_label = QLabel(self)
-        self.body_label.setWordWrap(True)
-        self.body_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        # Body view
+        self.body_label = _MessageBodyView(self)
+        self.body_label.setStyleSheet(
+            f"QTextBrowser {{ color: {body_color}; border: none; background: transparent; padding: 0px; margin: 0px; }}"
         )
-        self.body_label.setOpenExternalLinks(True)
-        self.body_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        self.body_label.setMinimumWidth(1)
-        self.body_label.setStyleSheet(f"color: {body_color}; border: none; background: transparent;")
+        self.body_label.document().setDefaultStyleSheet(
+            f"a {{ color: {link_color}; }} code, pre {{ font-family: Consolas, 'Cascadia Mono', monospace; }}"
+        )
         self.set_content(self._raw_content, streaming=streaming)
         root.addWidget(self.body_label)
 
@@ -2474,6 +2555,7 @@ class AIChatDock(QDockWidget):
                 self._stream_card = card
             self.feed_layout.insertWidget(self.feed_layout.count() - 1, card)
 
+        self._sync_feed_width()
         QTimer.singleShot(0, self._scroll_to_bottom)
 
     def _create_card(
@@ -2506,7 +2588,19 @@ class AIChatDock(QDockWidget):
         card.deleteRequested.connect(self._delete_message)
         return card
 
+    def _sync_feed_width(self) -> None:
+        vp_w = self.scroll_area.viewport().width()
+        if vp_w > 0:
+            self.feed_widget.setMaximumWidth(max(120, vp_w - 4))
+
     def _scroll_to_bottom(self) -> None:
+        self._sync_feed_width()
+        for i in range(self.feed_layout.count()):
+            item = self.feed_layout.itemAt(i)
+            w = item.widget() if item is not None else None
+            if isinstance(w, _MessageCard):
+                w.body_label.sync_height()
+        self.feed_layout.activate()
         bar = self.scroll_area.verticalScrollBar()
         if bar is not None:
             bar.setValue(bar.maximum())
