@@ -4,6 +4,7 @@
 .markitdown_chat_history/
 .markitdown_notepad_settings.json
 .markitdown_recent_files.json
+.markitdown_*.json
 .markitdown_tts/
 .markitdown_assets/
 *_assets/
@@ -34,6 +35,11 @@ wheels/
 .env
 .env.*
 *.env
+*.pem
+*.key
+*.p12
+secrets.json
+credentials.json
 .venv
 env/
 venv/

@@ -1,5 +1,8 @@
 # MarkItDown Notepad Dependencies
 
+# Core Desktop UI
+PySide6>=6.6.0
+
 # Core - Microsoft's MarkItDown package with all converters
 markitdown[all]
 
