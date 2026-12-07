@@ -78,6 +78,7 @@ export interface ShapeAttrs {
   fillColor: string;
   align: 'left' | 'center' | 'right';
   wrap: 'block' | 'left' | 'right';
+  rotation: number;
   label: string;
 }
 
@@ -602,6 +603,17 @@ export const ResizableImage = Image.extend({
         parseHTML: (el) => el.getAttribute('data-caption') || null,
         renderHTML: (attrs) => (attrs.caption ? { 'data-caption': attrs.caption } : {}),
       },
+      rotation: {
+        default: 0,
+        parseHTML: (el) => {
+          const n = parseInt(el.getAttribute('data-rotation') || '0', 10);
+          return Number.isFinite(n) ? ((n % 360) + 360) % 360 : 0;
+        },
+        renderHTML: (attrs) => {
+          const r = ((Math.round(Number(attrs.rotation) || 0) % 360) + 360) % 360;
+          return r ? { 'data-rotation': String(r) } : {};
+        },
+      },
     };
   },
 
@@ -702,6 +714,31 @@ export const ResizableImage = Image.extend({
       wrapper.appendChild(box);
       wrapper.appendChild(captionEl);
 
+      const applyImageBoxRotation = (w: number, h: number, rotDeg: number) => {
+        const rot = ((Math.round(rotDeg) % 360) + 360) % 360;
+        wrapper.setAttribute('data-rotation', String(rot));
+        if (rot === 0) {
+          box.style.width = '';
+          box.style.height = '';
+          img.style.position = '';
+          img.style.left = '';
+          img.style.top = '';
+          img.style.transform = '';
+          return;
+        }
+        const rad = (rot * Math.PI) / 180;
+        const rotW = Math.max(32, Math.ceil(Math.abs(w * Math.cos(rad)) + Math.abs(h * Math.sin(rad))));
+        const rotH = Math.max(24, Math.ceil(Math.abs(w * Math.sin(rad)) + Math.abs(h * Math.cos(rad))));
+        box.style.width = `${rotW}px`;
+        box.style.height = `${rotH}px`;
+        img.style.position = 'absolute';
+        img.style.left = '50%';
+        img.style.top = '50%';
+        img.style.width = `${w}px`;
+        img.style.height = `${h}px`;
+        img.style.transform = `translate(-50%, -50%) rotate(${rot}deg)`;
+      };
+
       const syncAttrs = (n: typeof node) => {
         const a = n.attrs;
         img.src = a.src || '';
@@ -709,18 +746,33 @@ export const ResizableImage = Image.extend({
         if (a.title) img.title = a.title;
         else img.removeAttribute('title');
 
-        if (a.width && a.height) {
-          img.style.width = `${a.width}px`;
-          img.style.height = `${a.height}px`;
-        } else if (a.width) {
-          img.style.width = `${a.width}px`;
-          img.style.height = 'auto';
-        } else if (a.height) {
-          img.style.width = 'auto';
-          img.style.height = `${a.height}px`;
+        const rot = ((Math.round(Number(a.rotation) || 0) % 360) + 360) % 360;
+        if (rot !== 0) {
+          const effW = Math.max(
+            32,
+            Number(a.width) || (img.naturalWidth > 0 ? Math.min(640, img.naturalWidth) : 240)
+          );
+          const effH = Math.max(
+            24,
+            Number(a.height) ||
+              (img.naturalWidth > 0 ? Math.round((effW * img.naturalHeight) / img.naturalWidth) : 160)
+          );
+          applyImageBoxRotation(effW, effH, rot);
         } else {
-          img.style.width = '';
-          img.style.height = '';
+          applyImageBoxRotation(0, 0, 0);
+          if (a.width && a.height) {
+            img.style.width = `${a.width}px`;
+            img.style.height = `${a.height}px`;
+          } else if (a.width) {
+            img.style.width = `${a.width}px`;
+            img.style.height = 'auto';
+          } else if (a.height) {
+            img.style.width = 'auto';
+            img.style.height = `${a.height}px`;
+          } else {
+            img.style.width = '';
+            img.style.height = '';
+          }
         }
 
         const align = a.align || 'center';
@@ -736,6 +788,13 @@ export const ResizableImage = Image.extend({
           captionEl.style.display = 'none';
         }
       };
+
+      img.addEventListener('load', () => {
+        const rot = ((Math.round(Number(currentNode.attrs.rotation) || 0) % 360) + 360) % 360;
+        if (rot !== 0 && (!currentNode.attrs.width || !currentNode.attrs.height)) {
+          syncAttrs(currentNode);
+        }
+      });
 
       syncAttrs(currentNode);
 
@@ -1841,6 +1900,9 @@ export function normalizeShapeAttrs(raw: Record<string, unknown> | undefined): S
   const wrap: 'block' | 'left' | 'right' =
     rawWrap === 'left' || rawWrap === 'right' ? rawWrap : 'block';
 
+  const rawRot = Number(src.rotation);
+  const rotation = Number.isFinite(rawRot) ? ((Math.round(rawRot) % 360) + 360) % 360 : 0;
+
   const label = typeof src.label === 'string' ? src.label : '';
 
   return {
@@ -1853,7 +1915,18 @@ export function normalizeShapeAttrs(raw: Record<string, unknown> | undefined): S
     fillColor,
     align,
     wrap,
+    rotation,
     label,
+  };
+}
+
+function rotatedBoxDims(w: number, h: number, rotDeg: number): { rotW: number; rotH: number } {
+  const rot = ((Math.round(rotDeg) % 360) + 360) % 360;
+  if (rot === 0) return { rotW: w, rotH: h };
+  const rad = (rot * Math.PI) / 180;
+  return {
+    rotW: Math.max(16, Math.ceil(Math.abs(w * Math.cos(rad)) + Math.abs(h * Math.sin(rad)))),
+    rotH: Math.max(12, Math.ceil(Math.abs(w * Math.sin(rad)) + Math.abs(h * Math.cos(rad)))),
   };
 }
 
@@ -1878,12 +1951,23 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
   const sw = a.strokeWidth;
   const stroke = a.strokeColor || 'currentColor';
   const fill = a.fillColor && a.fillColor !== 'none' ? a.fillColor : 'none';
+  const rot = ((Math.round(a.rotation || 0) % 360) + 360) % 360;
+  const { rotW, rotH } = rotatedBoxDims(w, h, rot);
 
-  svgEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
-  svgEl.setAttribute('width', String(w));
-  svgEl.setAttribute('height', String(h));
+  svgEl.setAttribute('viewBox', `0 0 ${rotW} ${rotH}`);
+  svgEl.setAttribute('width', String(rotW));
+  svgEl.setAttribute('height', String(rotH));
   svgEl.setAttribute('overflow', 'visible');
   while (svgEl.firstChild) svgEl.removeChild(svgEl.firstChild);
+
+  const layer = document.createElementNS(SVG_NS, 'g');
+  if (rot !== 0) {
+    layer.setAttribute(
+      'transform',
+      `translate(${rotW / 2}, ${rotH / 2}) rotate(${rot}) translate(${-w / 2}, ${-h / 2})`
+    );
+  }
+  svgEl.appendChild(layer);
 
   let dash = '';
   if (a.strokeStyle === 'dashed') {
@@ -1915,10 +1999,10 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
     const midY = h / 2;
     if (a.strokeStyle === 'double') {
       const sep = Math.max(2, sw + 1.5);
-      svgEl.appendChild(mk('line', { x1: 0, y1: midY - sep / 2, x2: w, y2: midY - sep / 2, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
-      svgEl.appendChild(mk('line', { x1: 0, y1: midY + sep / 2, x2: w, y2: midY + sep / 2, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+      layer.appendChild(mk('line', { x1: 0, y1: midY - sep / 2, x2: w, y2: midY - sep / 2, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+      layer.appendChild(mk('line', { x1: 0, y1: midY + sep / 2, x2: w, y2: midY + sep / 2, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
     } else {
-      svgEl.appendChild(mk('line', lineCommon({ x1: 0, y1: midY, x2: w, y2: midY })));
+      layer.appendChild(mk('line', lineCommon({ x1: 0, y1: midY, x2: w, y2: midY })));
     }
     return;
   }
@@ -1927,10 +2011,10 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
     const midX = w / 2;
     if (a.strokeStyle === 'double') {
       const sep = Math.max(2, sw + 1.5);
-      svgEl.appendChild(mk('line', { x1: midX - sep / 2, y1: 0, x2: midX - sep / 2, y2: h, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
-      svgEl.appendChild(mk('line', { x1: midX + sep / 2, y1: 0, x2: midX + sep / 2, y2: h, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+      layer.appendChild(mk('line', { x1: midX - sep / 2, y1: 0, x2: midX - sep / 2, y2: h, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
+      layer.appendChild(mk('line', { x1: midX + sep / 2, y1: 0, x2: midX + sep / 2, y2: h, stroke, 'stroke-width': Math.max(1, sw * 0.75) }));
     } else {
-      svgEl.appendChild(mk('line', lineCommon({ x1: midX, y1: 0, x2: midX, y2: h })));
+      layer.appendChild(mk('line', lineCommon({ x1: midX, y1: 0, x2: midX, y2: h })));
     }
     return;
   }
@@ -1940,8 +2024,8 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
     const headLen = Math.min(w * 0.4, Math.max(9, sw * 4.5));
     const headHalfH = Math.min(h * 0.45, Math.max(5, sw * 2.5));
     const xEnd = Math.max(4, w - headLen);
-    svgEl.appendChild(mk('line', lineCommon({ x1: 0, y1: midY, x2: xEnd, y2: midY })));
-    svgEl.appendChild(
+    layer.appendChild(mk('line', lineCommon({ x1: 0, y1: midY, x2: xEnd, y2: midY })));
+    layer.appendChild(
       mk('polygon', {
         points: `${w},${midY} ${xEnd},${midY - headHalfH} ${xEnd},${midY + headHalfH}`,
         fill: stroke,
@@ -1970,7 +2054,7 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
       rectAttrs.ry = rx;
     }
     if (dash) rectAttrs['stroke-dasharray'] = dash;
-    svgEl.appendChild(mk('rect', rectAttrs));
+    layer.appendChild(mk('rect', rectAttrs));
     if (a.strokeStyle === 'double' && innerW > 12 && innerH > 12) {
       const gap = Math.max(3, sw + 2);
       const innerRect: Record<string, string | number> = {
@@ -1987,7 +2071,7 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
         innerRect.rx = innerRx;
         innerRect.ry = innerRx;
       }
-      svgEl.appendChild(mk('rect', innerRect));
+      layer.appendChild(mk('rect', innerRect));
     }
     return;
   }
@@ -2003,10 +2087,10 @@ function renderShapeSvg(svgEl: SVGSVGElement, a: ShapeAttrs): void {
     'stroke-width': a.strokeStyle === 'double' ? Math.max(1, sw * 0.75) : sw,
   };
   if (dash) ellAttrs['stroke-dasharray'] = dash;
-  svgEl.appendChild(mk('ellipse', ellAttrs));
+  layer.appendChild(mk('ellipse', ellAttrs));
   if (a.strokeStyle === 'double' && innerW > 14 && innerH > 14) {
     const gap = Math.max(3, sw + 2);
-    svgEl.appendChild(
+    layer.appendChild(
       mk('ellipse', {
         cx: w / 2,
         cy: h / 2,
@@ -2038,6 +2122,7 @@ export const ShapeBlock = Node.create({
       fillColor: { default: 'none' },
       align: { default: 'center' },
       wrap: { default: 'block' },
+      rotation: { default: 0 },
       label: { default: '' },
     };
   },
@@ -2058,6 +2143,7 @@ export const ShapeBlock = Node.create({
             fillColor: h.getAttribute('data-fill-color') || 'none',
             align: h.getAttribute('data-align') || 'center',
             wrap: h.getAttribute('data-wrap') || 'block',
+            rotation: Number(h.getAttribute('data-rotation')) || 0,
             label: h.getAttribute('data-label') || '',
           };
         },
@@ -2080,6 +2166,7 @@ export const ShapeBlock = Node.create({
         'data-fill-color': a.fillColor,
         'data-align': a.align,
         'data-wrap': a.wrap,
+        'data-rotation': String(a.rotation),
         'data-label': a.label,
       }),
     ];
@@ -2151,11 +2238,13 @@ export const ShapeBlock = Node.create({
 
       const syncAttrs = (n: typeof node) => {
         const a = normalizeShapeAttrs(n.attrs as Record<string, unknown>);
+        const { rotW, rotH } = rotatedBoxDims(a.width, a.height, a.rotation);
         wrapper.setAttribute('data-shape-type', a.shapeType);
         wrapper.setAttribute('data-align', a.align);
         wrapper.setAttribute('data-wrap', a.wrap);
-        box.style.width = `${a.width}px`;
-        box.style.height = `${a.height}px`;
+        wrapper.setAttribute('data-rotation', String(a.rotation));
+        box.style.width = `${rotW}px`;
+        box.style.height = `${rotH}px`;
         renderShapeSvg(svgEl, a);
 
         const isClosed = a.shapeType === 'rect' || a.shapeType === 'roundRect' || a.shapeType === 'ellipse';

@@ -40,6 +40,8 @@ let activeOptions: SpellcheckOptions = {};
 let debounceTimer: number | null = null;
 let popoverEl: HTMLDivElement | null = null;
 let popoverOutsideBound = false;
+const knownWordsCache = new Map<string, string[] | null>();
+let lastSentDeltaBatch = new Set<string>();
 
 function lookupMisspelled(map: Record<string, string[]>, word: string): string[] | undefined {
   if (Object.prototype.hasOwnProperty.call(map, word)) {
@@ -140,16 +142,21 @@ function scheduleSpellcheckRequest(view: EditorView): void {
     if (!curState || !curState.enabled) return;
 
     const seen = new Set<string>();
-    const uniqueWords: string[] = [];
+    const uncheckedWords: string[] = [];
     for (const occ of extractDocumentWords(view.state.doc)) {
       if (isWordIgnored(curState.ignoredWords, occ.word)) continue;
-      if (!seen.has(occ.word)) {
-        seen.add(occ.word);
-        uniqueWords.push(occ.word);
+      if (seen.has(occ.word)) continue;
+      seen.add(occ.word);
+      if (!knownWordsCache.has(occ.word)) {
+        uncheckedWords.push(occ.word);
       }
     }
-    activeOptions.onRequestSpellcheck?.(uniqueWords);
-  }, 300);
+    if (uncheckedWords.length === 0) {
+      return;
+    }
+    lastSentDeltaBatch = new Set(uncheckedWords);
+    activeOptions.onRequestSpellcheck?.(uncheckedWords);
+  }, 450);
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +337,8 @@ export function setSpellcheckEnabled(view: EditorView, enabled: boolean): boolea
   view.dispatch(tr);
 
   if (flag) {
+    knownWordsCache.clear();
+    lastSentDeltaBatch.clear();
     scheduleSpellcheckRequest(view);
   } else {
     closeSpellcheckPopover();
@@ -344,20 +353,45 @@ export function applySpellcheckResults(
   const prev = spellcheckPluginKey.getState(view.state);
   if (!prev) return;
 
-  const normalized: Record<string, string[]> = {};
+  const incoming: Record<string, string[]> = {};
   if (misspelledDict && typeof misspelledDict === 'object') {
     for (const [k, v] of Object.entries(misspelledDict)) {
       if (k) {
-        normalized[k] = Array.isArray(v) ? v.map((s) => String(s)) : [];
+        incoming[k] = Array.isArray(v) ? v.map((s) => String(s)) : [];
       }
     }
   }
 
-  const decorations = buildDecorations(view.state.doc, prev.enabled, normalized, prev.ignoredWords);
+  let nextMap: Record<string, string[]>;
+  if (lastSentDeltaBatch.size > 0) {
+    nextMap = { ...prev.misspelledMap };
+    for (const sentWord of lastSentDeltaBatch) {
+      if (Object.prototype.hasOwnProperty.call(incoming, sentWord)) {
+        knownWordsCache.set(sentWord, incoming[sentWord]);
+        nextMap[sentWord] = incoming[sentWord];
+      } else {
+        knownWordsCache.set(sentWord, null);
+        delete nextMap[sentWord];
+      }
+    }
+    for (const [k, v] of Object.entries(incoming)) {
+      knownWordsCache.set(k, v);
+      nextMap[k] = v;
+    }
+    lastSentDeltaBatch.clear();
+  } else {
+    nextMap = incoming;
+    knownWordsCache.clear();
+    for (const [k, v] of Object.entries(incoming)) {
+      knownWordsCache.set(k, v);
+    }
+  }
+
+  const decorations = buildDecorations(view.state.doc, prev.enabled, nextMap, prev.ignoredWords);
   const tr = view.state.tr
     .setMeta(spellcheckPluginKey, {
       ...prev,
-      misspelledMap: normalized,
+      misspelledMap: nextMap,
       decorations,
     })
     .setMeta('addToHistory', false);

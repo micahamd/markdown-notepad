@@ -2618,6 +2618,8 @@ class NoteProcessorWindow(QMainWindow):
                         CommandEntry("image.size_reset", "Reset Image to Original Size", "Image", "", lambda d=doc: d.exec_cmd("resetImageSize"), "picture size reset"),
                         CommandEntry("image.move_up", "Move Image Up", "Image", "Alt+Up", lambda d=doc: d.exec_cmd("moveImageUp"), "picture reorder"),
                         CommandEntry("image.move_down", "Move Image Down", "Image", "Alt+Down", lambda d=doc: d.exec_cmd("moveImageDown"), "picture reorder"),
+                        CommandEntry("image.rotate_right", "Rotate Image Right 90°", "Image", "", lambda d=doc: d.exec_cmd("rotateImage", {"delta": 90}), "picture rotate orientation"),
+                        CommandEntry("image.rotate_left", "Rotate Image Left 90°", "Image", "", lambda d=doc: d.exec_cmd("rotateImage", {"delta": -90}), "picture rotate orientation"),
                     ]
                 )
             if isinstance(snap_for_palette, dict) and snap_for_palette.get("inShape"):
@@ -2631,6 +2633,8 @@ class NoteProcessorWindow(QMainWindow):
                         CommandEntry("shape.wrap_right", "Shape Wrap: Float Right", "Shape", "", lambda d=doc: d.exec_cmd("setShapeWrap", {"wrap": "right"}), "shape float wrap"),
                         CommandEntry("shape.move_up", "Move Shape Up", "Shape", "Alt+Up", lambda d=doc: d.exec_cmd("moveShapeUp"), "shape reorder"),
                         CommandEntry("shape.move_down", "Move Shape Down", "Shape", "Alt+Down", lambda d=doc: d.exec_cmd("moveShapeDown"), "shape reorder"),
+                        CommandEntry("shape.rotate_right", "Rotate Shape Right 90°", "Shape", "", lambda d=doc: d.exec_cmd("rotateShape", {"delta": 90}), "shape arrow rotate"),
+                        CommandEntry("shape.rotate_left", "Rotate Shape Left 90°", "Shape", "", lambda d=doc: d.exec_cmd("rotateShape", {"delta": -90}), "shape arrow rotate"),
                     ]
                 )
 
@@ -3056,6 +3060,12 @@ class NoteProcessorWindow(QMainWindow):
 
             menu.addAction("Move Image Up", lambda: doc.exec_cmd("moveImageUp"))
             menu.addAction("Move Image Down", lambda: doc.exec_cmd("moveImageDown"))
+            irot_menu = menu.addMenu("Rotate Image")
+            irot_menu.addAction("Rotate Right 90°", lambda: doc.exec_cmd("rotateImage", {"delta": 90}))
+            irot_menu.addAction("Rotate Left 90°", lambda: doc.exec_cmd("rotateImage", {"delta": -90}))
+            irot_menu.addAction("Rotate 180°", lambda: doc.exec_cmd("rotateImage", {"delta": 180}))
+            irot_menu.addSeparator()
+            irot_menu.addAction("Reset Rotation (0°)", lambda: doc.exec_cmd("setImageRotation", {"rotation": 0}))
             menu.addSeparator()
             menu.addAction(
                 "Edit Caption && Alt Text...",
@@ -3145,6 +3155,13 @@ class NoteProcessorWindow(QMainWindow):
 
             menu.addAction("Move Shape Up", lambda: doc.exec_cmd("moveShapeUp"))
             menu.addAction("Move Shape Down", lambda: doc.exec_cmd("moveShapeDown"))
+            srot_menu = menu.addMenu("Rotate Shape")
+            srot_menu.addAction("Rotate Right 90°", lambda: doc.exec_cmd("rotateShape", {"delta": 90}))
+            srot_menu.addAction("Rotate Left 90°", lambda: doc.exec_cmd("rotateShape", {"delta": -90}))
+            srot_menu.addAction("Rotate +45°", lambda: doc.exec_cmd("rotateShape", {"delta": 45}))
+            srot_menu.addSeparator()
+            for lbl, deg in (("0° (Right)", 0), ("90° (Down)", 90), ("180° (Left)", 180), ("270° (Up)", 270)):
+                srot_menu.addAction(lbl, lambda _chk=False, d_val=deg: doc.exec_cmd("setShapeRotation", {"rotation": d_val}))
             menu.addSeparator()
             menu.addAction(
                 "Edit Shape Label...",
@@ -4077,6 +4094,7 @@ class NoteProcessorWindow(QMainWindow):
 
 def main(argv: Optional[List[str]] = None) -> int:
     """Application entrypoint; registers ``app://`` scheme before QApplication creation."""
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-rasterization")
     register_app_scheme()
 
     args = list(sys.argv if argv is None else argv)

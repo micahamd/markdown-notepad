@@ -197,6 +197,8 @@ def normalize_shape_attrs(raw: Optional[dict]) -> Dict[str, Any]:
     if wrap not in ('block', 'left', 'right'):
         wrap = 'block'
 
+    rotation = (_safe_int(src.get('rotation'), 0) or 0) % 360
+
     label = str(src.get('label') or '').strip()
 
     return {
@@ -209,6 +211,7 @@ def normalize_shape_attrs(raw: Optional[dict]) -> Dict[str, Any]:
         'fillColor': fcolor,
         'align': align,
         'wrap': wrap,
+        'rotation': rotation,
         'label': label,
     }
 
@@ -991,6 +994,9 @@ def _extract_native_word_shape(
         ]
         label = ' '.join(''.join(tx_parts).split())
         wrap, align = _extract_anchor_wrap_align(drawing_el, para_align)
+        xfrm_el = sp_pr.find(f'{{{A_NS}}}xfrm')
+        raw_rot = _safe_int(xfrm_el.get('rot')) if xfrm_el is not None else None
+        rot_deg = (round(raw_rot / 60000.0) % 360) if raw_rot else 0
 
         return {
             'type': 'shapeBlock',
@@ -1004,6 +1010,7 @@ def _extract_native_word_shape(
                 'fillColor': fcolor,
                 'align': align,
                 'wrap': wrap,
+                'rotation': rot_deg,
                 'label': label,
             }),
         }
@@ -1169,6 +1176,14 @@ def _extract_drawing_node(
 
     if 'align' not in attrs and para_align in ('left', 'center', 'right'):
         attrs['align'] = para_align
+
+    xfrm = drawing_el.find(f'.//{{{A_NS}}}xfrm')
+    if xfrm is not None:
+        raw_rot = _safe_int(xfrm.get('rot'))
+        if raw_rot:
+            rot_deg = round(raw_rot / 60000.0) % 360
+            if rot_deg:
+                attrs['rotation'] = rot_deg
 
     return {'type': 'image', 'attrs': attrs}
 
@@ -2717,6 +2732,14 @@ def _set_drawing_docpr_and_wrap(run, attrs: dict):
         if caption:
             doc_pr.set('title', f'caption:{caption}')
 
+    raw_rot = attrs.get('rotation')
+    if raw_rot:
+        rot_deg = int(round(float(raw_rot))) % 360
+        if rot_deg:
+            xfrm = drawing.find(f'.//{{{A_NS}}}xfrm')
+            if xfrm is not None:
+                xfrm.set('rot', str(rot_deg * 60000))
+
     if wrap not in ('left', 'right'):
         return
 
@@ -3195,19 +3218,31 @@ def _render_shape_to_png_bytes(attrs: dict) -> Optional[bytes]:
                 gap = max(6, sw + 4)
                 draw.ellipse([pad + gap, pad + gap, cw - pad - 1 - gap, box_h - pad - 1 - gap], outline=stroke_rgba, width=bwidth)
 
-    if label:
+    if label and not is_closed:
         try:
             font = _PilImageFont.load_default(size=18)
         except TypeError:
             font = _PilImageFont.load_default()
-        tx_color = (30, 41, 59, 255) if is_closed else (85, 95, 110, 255)
+        tx_color = (85, 95, 110, 255)
         try:
-            if is_closed:
-                draw.text((cw / 2.0, box_h / 2.0), label, fill=tx_color, font=font, anchor='mm')
-            else:
-                draw.text((cw / 2.0, box_h + (extra_cap_h * scale) / 2.0), label, fill=tx_color, font=font, anchor='mm')
+            draw.text((cw / 2.0, box_h + (extra_cap_h * scale) / 2.0), label, fill=tx_color, font=font, anchor='mm')
+        except Exception:
+            draw.text((8, max(2, box_h)), label, fill=tx_color, font=font)
+    elif label and is_closed:
+        try:
+            font = _PilImageFont.load_default(size=18)
+        except TypeError:
+            font = _PilImageFont.load_default()
+        tx_color = (30, 41, 59, 255)
+        try:
+            draw.text((cw / 2.0, box_h / 2.0), label, fill=tx_color, font=font, anchor='mm')
         except Exception:
             draw.text((8, max(2, box_h // 2 - 8)), label, fill=tx_color, font=font)
+
+    rot_deg = int(a.get('rotation') or 0) % 360
+    if rot_deg:
+        resample = getattr(getattr(_PilImage, 'Resampling', _PilImage), 'BICUBIC', _PilImage.BICUBIC)
+        img = img.rotate(-rot_deg, expand=True, resample=resample)
 
     buf = io.BytesIO()
     img.save(buf, format='PNG')
@@ -3232,8 +3267,18 @@ def _render_shape_block_paragraph(p, raw_attrs: dict, max_width_in: float):
         return
 
     extra_cap_h = 20 if (a['label'] and a['shapeType'] not in ('rect', 'roundRect', 'ellipse')) else 0
-    w_in = max(0.18, float(a['width']) / 96.0)
-    h_in = max(0.15, float(a['height'] + extra_cap_h) / 96.0)
+    base_w = float(a['width'])
+    base_h = float(a['height'] + extra_cap_h)
+    rot_deg = int(a.get('rotation') or 0) % 360
+    if rot_deg:
+        import math as _math
+        rad = _math.radians(rot_deg)
+        eff_w = abs(base_w * _math.cos(rad)) + abs(base_h * _math.sin(rad))
+        eff_h = abs(base_w * _math.sin(rad)) + abs(base_h * _math.cos(rad))
+    else:
+        eff_w, eff_h = base_w, base_h
+    w_in = max(0.18, eff_w / 96.0)
+    h_in = max(0.15, eff_h / 96.0)
     scale = min(1.0, max_width_in / w_in, 9.5 / h_in)
 
     run = p.add_run()

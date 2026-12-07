@@ -80,6 +80,8 @@ let currentPageRanges: PageRange[] = [{ page: 1, from: 0, to: 0 }];
 let activeEditorView: EditorView | null = null;
 let activeOptions: PaginationOptions | null = null;
 let pendingRafId: number | null = null;
+let resizeDebounceId: number | null = null;
+let isDispatchingPagination = false;
 let lastSignature = '';
 
 export function setViewMode(mode: 'print' | 'continuous'): void {
@@ -226,14 +228,49 @@ function measureAndUpdate(view: EditorView): void {
   let currentPageStart = 0;
   const { doc } = view.state;
 
+  // Phase 1 (DOM reads only): gather top-level block nodes, DOM heights, and break offsets.
+  interface MeasuredBlock {
+    node: any;
+    offset: number;
+    domNode: Node | null;
+    blockH: number;
+  }
+  const measuredBlocks: MeasuredBlock[] = [];
   doc.forEach((node, offset) => {
+    const typeName = node.type.name;
+    const domNode = view.nodeDOM(offset);
+    let blockH = 0;
+    if (typeName !== 'pageBreak' && typeName !== 'sectionBreak' && domNode instanceof HTMLElement) {
+      const style = domNode.style;
+      const mt = style.marginTop ? parseFloat(style.marginTop) || 0 : parseFloat(window.getComputedStyle(domNode).marginTop || '0') || 0;
+      const mb = style.marginBottom ? parseFloat(style.marginBottom) || 0 : parseFloat(window.getComputedStyle(domNode).marginBottom || '0') || 0;
+      blockH = domNode.offsetHeight + mt + mb;
+    }
+    measuredBlocks.push({ node, offset, domNode, blockH });
+  });
+
+  const explicitUpdates: Array<{
+    domNode: Node | null;
+    headerText: string;
+    effectiveFooter: string;
+    pageNum: number;
+    showBreakPageNum: boolean;
+  }> = [];
+
+  for (const item of measuredBlocks) {
+    const { node, offset, domNode, blockH } = item;
     const typeName = node.type.name;
 
     if (typeName === 'pageBreak' || typeName === 'sectionBreak') {
-      const domNode = view.nodeDOM(offset);
       const effectiveFooter = diffFirstPage && pageNum === 1 ? '' : footerText;
       const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
-      updateExplicitBreakDOM(domNode, headerText, effectiveFooter, pageNum, showBreakPageNum);
+      explicitUpdates.push({
+        domNode,
+        headerText,
+        effectiveFooter,
+        pageNum,
+        showBreakPageNum,
+      });
 
       const nodeOri = node.attrs?.orientation;
       if (nodeOri === 'portrait' || nodeOri === 'landscape') {
@@ -253,7 +290,7 @@ function measureAndUpdate(view: EditorView): void {
       pageNum += 1;
       currentPageStart = nextPos;
       acc = 0;
-      return;
+      continue;
     }
 
     if (activeColumns > 1 || activeOrientation !== baseOrientation || baseColumns > 1) {
@@ -263,15 +300,6 @@ function measureAndUpdate(view: EditorView): void {
         cols: activeColumns,
         orient: activeOrientation,
       });
-    }
-
-    let blockH = 0;
-    const domNode = view.nodeDOM(offset);
-    if (domNode instanceof HTMLElement) {
-      const cs = window.getComputedStyle(domNode);
-      const mt = parseFloat(cs.marginTop || '0') || 0;
-      const mb = parseFloat(cs.marginBottom || '0') || 0;
-      blockH = domNode.offsetHeight + mt + mb;
     }
 
     if (currentViewMode === 'print') {
@@ -304,7 +332,18 @@ function measureAndUpdate(view: EditorView): void {
         }
       }
     }
-  });
+  }
+
+  // Phase 2 (DOM writes after all reads): update explicit break labels.
+  for (const upd of explicitUpdates) {
+    updateExplicitBreakDOM(
+      upd.domNode,
+      upd.headerText,
+      upd.effectiveFooter,
+      upd.pageNum,
+      upd.showBreakPageNum
+    );
+  }
 
   pageRanges.push({ page: pageNum, from: currentPageStart, to: doc.content.size });
   const pageCount = Math.max(1, pageNum);
@@ -361,7 +400,12 @@ function measureAndUpdate(view: EditorView): void {
       pageCount,
     })
     .setMeta('addToHistory', false);
-  view.dispatch(tr);
+  isDispatchingPagination = true;
+  try {
+    view.dispatch(tr);
+  } finally {
+    isDispatchingPagination = false;
+  }
 
   opts.onPaginationChanged?.({
     pageCount,
@@ -443,12 +487,19 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
           let resizeObserver: ResizeObserver | null = null;
           if (typeof ResizeObserver !== 'undefined') {
             resizeObserver = new ResizeObserver((entries) => {
+              if (isDispatchingPagination) return;
               for (const entry of entries) {
                 const target = entry.target as HTMLElement | null;
                 if (target && target.closest?.('[data-pagination-widget="true"]')) {
                   continue;
                 }
-                scheduleMeasure(editorView);
+                if (resizeDebounceId !== null) {
+                  window.clearTimeout(resizeDebounceId);
+                }
+                resizeDebounceId = window.setTimeout(() => {
+                  resizeDebounceId = null;
+                  scheduleMeasure(editorView);
+                }, 100);
                 break;
               }
             });
@@ -467,6 +518,10 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
               if (pendingRafId !== null) {
                 window.cancelAnimationFrame(pendingRafId);
                 pendingRafId = null;
+              }
+              if (resizeDebounceId !== null) {
+                window.clearTimeout(resizeDebounceId);
+                resizeDebounceId = null;
               }
               resizeObserver?.disconnect();
               if (activeEditorView === editorView) {

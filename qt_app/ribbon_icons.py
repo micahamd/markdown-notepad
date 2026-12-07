@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Callable, Dict, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
     QIcon,
+    QIconEngine,
     QPainter,
     QPainterPath,
     QPen,
@@ -17,6 +19,7 @@ from PySide6.QtGui import (
 )
 
 _ICON_CACHE: Dict[Tuple[str, int, str, str, bool], QIcon] = {}
+_COLOR_ICON_CACHE: Dict[Tuple[str, str, str, int], QIcon] = {}
 
 _DrawerFn = Callable[[QPainter, QColor, QColor, QColor, QColor, QColor], None]
 
@@ -26,7 +29,69 @@ def _pen(color: QColor, width: float = 1.75) -> QPen:
     return pen
 
 
-def _render_icon_pixmap(
+class _BaseVectorIconEngine(QIconEngine):
+    """QIconEngine rendering vector draw commands at exact physical screen DPR without bitmap blur."""
+
+    def __init__(
+        self,
+        draw_fn: Callable[[QPainter], None],
+        clone_fn: Callable[[], "_BaseVectorIconEngine"],
+        base_size: int = 16,
+    ) -> None:
+        super().__init__()
+        self._draw_fn = draw_fn
+        self._clone_fn = clone_fn
+        self._base_size = max(12, int(base_size))
+
+    def clone(self) -> QIconEngine:
+        return self._clone_fn()
+
+    def actualSize(self, size: QSize, mode: QIcon.Mode, state: QIcon.State) -> QSize:
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            return QSize(size)
+        return QSize(self._base_size, self._base_size)
+
+    def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
+        w = max(1.0, float(rect.width()))
+        h = max(1.0, float(rect.height()))
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            f = painter.font()
+            f.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+            painter.setFont(f)
+            if mode == QIcon.Mode.Disabled:
+                painter.setOpacity(painter.opacity() * 0.40)
+            painter.translate(rect.topLeft())
+            painter.scale(w / 24.0, h / 24.0)
+            self._draw_fn(painter)
+        finally:
+            painter.restore()
+
+    def scaledPixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State, scale: float) -> QPixmap:
+        dpr = max(1.0, float(scale or 1.0))
+        lw = max(1, int(size.width()) if size.width() > 0 else self._base_size)
+        lh = max(1, int(size.height()) if size.height() > 0 else self._base_size)
+        pw = max(1, int(round(lw * dpr)))
+        ph = max(1, int(round(lh * dpr)))
+        pix = QPixmap(pw, ph)
+        pix.fill(Qt.GlobalColor.transparent)
+        pix.setDevicePixelRatio(dpr)
+        painter = QPainter(pix)
+        self.paint(painter, QRect(0, 0, lw, lh), mode, state)
+        painter.end()
+        return pix
+
+    def pixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State) -> QPixmap:
+        app = QGuiApplication.instance()
+        scr = app.primaryScreen() if app is not None else None
+        dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
+        return self.scaledPixmap(size, mode, state, dpr)
+
+
+def _make_vector_icon_engine(
     name: str,
     size: int,
     fg_col: QColor,
@@ -34,23 +99,13 @@ def _render_icon_pixmap(
     muted_col: QColor,
     ok_col: QColor,
     danger_col: QColor,
-    opacity: float = 1.0,
-) -> QPixmap:
-    scale_px = max(16, int(size)) * 2
-    pix = QPixmap(scale_px, scale_px)
-    pix.fill(Qt.GlobalColor.transparent)
-    pix.setDevicePixelRatio(2.0)
-
-    painter = QPainter(pix)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    painter.setOpacity(opacity)
-    painter.scale(float(size) / 24.0, float(size) / 24.0)
-
+) -> _BaseVectorIconEngine:
     drawer = _DRAWERS.get(name, _draw_fallback)
-    drawer(painter, fg_col, acc_col, muted_col, ok_col, danger_col)
-    painter.end()
-    return pix
+    return _BaseVectorIconEngine(
+        draw_fn=lambda p: drawer(p, fg_col, acc_col, muted_col, ok_col, danger_col),
+        clone_fn=lambda: _make_vector_icon_engine(name, size, fg_col, acc_col, muted_col, ok_col, danger_col),
+        base_size=size,
+    )
 
 
 def get_ribbon_icon(
@@ -76,13 +131,8 @@ def get_ribbon_icon(
     ok_col = QColor("#4ade80" if is_dark else "#16a34a")
     danger_col = QColor("#f87171" if is_dark else "#dc2626")
 
-    normal_pix = _render_icon_pixmap(name, size, fg_col, acc_col, muted_col, ok_col, danger_col, opacity=1.0)
-    disabled_pix = _render_icon_pixmap(name, size, fg_col, acc_col, muted_col, ok_col, danger_col, opacity=0.40)
-
-    icon = QIcon()
-    icon.addPixmap(normal_pix, QIcon.Mode.Normal, QIcon.State.Off)
-    icon.addPixmap(normal_pix, QIcon.Mode.Active, QIcon.State.Off)
-    icon.addPixmap(disabled_pix, QIcon.Mode.Disabled, QIcon.State.Off)
+    engine = _make_vector_icon_engine(str(name), int(size), fg_col, acc_col, muted_col, ok_col, danger_col)
+    icon = QIcon(engine)
     _ICON_CACHE[key] = icon
     return icon
 
@@ -94,14 +144,10 @@ def make_color_bar_icon(
     mode: str = "swatch",
 ) -> QIcon:
     """Render a crisp font-color, highlight, or square swatch QIcon."""
-    scale_px = max(14, int(size)) * 2
-    pix = QPixmap(scale_px, scale_px)
-    pix.fill(Qt.GlobalColor.transparent)
-    pix.setDevicePixelRatio(2.0)
-
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.scale(float(size) / 24.0, float(size) / 24.0)
+    key = (str(bar_color).lower(), str(fg).lower(), str(mode), int(size))
+    cached = _COLOR_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
 
     bar_col = QColor(bar_color)
     if not bar_col.isValid():
@@ -110,37 +156,40 @@ def make_color_bar_icon(
     if not fg_col.isValid():
         fg_col = QColor("#1e293b")
 
-    if mode == "font_color":
-        # Crisp bar beneath an A-indicator (paired beside text or icon)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bar_col)
-        p.drawRoundedRect(QRectF(3.0, 16.5, 18.0, 4.5), 1.2, 1.2)
-        p.setPen(_pen(fg_col, 1.6))
-        p.drawLine(QPointF(7.0, 13.5), QPointF(12.0, 3.5))
-        p.drawLine(QPointF(12.0, 3.5), QPointF(17.0, 13.5))
-        p.drawLine(QPointF(8.6, 10.2), QPointF(15.4, 10.2))
-    elif mode == "highlight":
-        # Angled highlighter marker body + active highlight bar at bottom
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bar_col)
-        p.drawRoundedRect(QRectF(3.0, 17.0, 18.0, 4.5), 1.2, 1.2)
-        p.setPen(_pen(fg_col, 1.5))
-        p.setBrush(QColor(bar_col.red(), bar_col.green(), bar_col.blue(), 110))
-        marker = QPolygonF([
-            QPointF(7.5, 13.5),
-            QPointF(15.0, 4.0),
-            QPointF(19.0, 7.2),
-            QPointF(11.2, 15.0),
-        ])
-        p.drawPolygon(marker)
-        p.drawLine(QPointF(6.5, 15.2), QPointF(9.5, 15.2))
-    else:
-        p.setPen(QPen(QColor("#64748b"), 1.5))
-        p.setBrush(bar_col)
-        p.drawRoundedRect(QRectF(3.0, 3.0, 18.0, 18.0), 3.0, 3.0)
+    def _draw_color(p: QPainter) -> None:
+        if mode == "font_color":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bar_col)
+            p.drawRoundedRect(QRectF(3.0, 16.5, 18.0, 4.5), 1.2, 1.2)
+            p.setPen(_pen(fg_col, 1.6))
+            p.drawLine(QPointF(7.0, 13.5), QPointF(12.0, 3.5))
+            p.drawLine(QPointF(12.0, 3.5), QPointF(17.0, 13.5))
+            p.drawLine(QPointF(8.6, 10.2), QPointF(15.4, 10.2))
+        elif mode == "highlight":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bar_col)
+            p.drawRoundedRect(QRectF(3.0, 17.0, 18.0, 4.5), 1.2, 1.2)
+            p.setPen(_pen(fg_col, 1.5))
+            p.setBrush(QColor(bar_col.red(), bar_col.green(), bar_col.blue(), 110))
+            marker = QPolygonF([
+                QPointF(7.5, 13.5),
+                QPointF(15.0, 4.0),
+                QPointF(19.0, 7.2),
+                QPointF(11.2, 15.0),
+            ])
+            p.drawPolygon(marker)
+            p.drawLine(QPointF(6.5, 15.2), QPointF(9.5, 15.2))
+        else:
+            p.setPen(QPen(QColor("#64748b"), 1.5))
+            p.setBrush(bar_col)
+            p.drawRoundedRect(QRectF(3.0, 3.0, 18.0, 18.0), 3.0, 3.0)
 
-    p.end()
-    return QIcon(pix)
+    def _mk_engine() -> _BaseVectorIconEngine:
+        return _BaseVectorIconEngine(draw_fn=_draw_color, clone_fn=_mk_engine, base_size=size)
+
+    icon = QIcon(_mk_engine())
+    _COLOR_ICON_CACHE[key] = icon
+    return icon
 
 
 # ---------------------------------------------------------------------- Drawers (24x24 grid)

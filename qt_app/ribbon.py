@@ -1064,11 +1064,33 @@ class WordRibbon(QWidget):
                 {"shapeType": "vline", "width": 20, "height": 140, "wrap": "left", "align": "left"},
             ),
         )
-        shapes_menu.addAction(
-            "Arrow",
+        arrows_sub = shapes_menu.addMenu("Arrows")
+        arrows_sub.addAction(
+            "Right Arrow (0°)",
             lambda: self.actionTriggered.emit(
                 "insert_shape",
-                {"shapeType": "arrow", "width": 240, "height": 24},
+                {"shapeType": "arrow", "width": 240, "height": 24, "rotation": 0},
+            ),
+        )
+        arrows_sub.addAction(
+            "Down Arrow (90°)",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "arrow", "width": 240, "height": 24, "rotation": 90},
+            ),
+        )
+        arrows_sub.addAction(
+            "Left Arrow (180°)",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "arrow", "width": 240, "height": 24, "rotation": 180},
+            ),
+        )
+        arrows_sub.addAction(
+            "Up Arrow (270°)",
+            lambda: self.actionTriggered.emit(
+                "insert_shape",
+                {"shapeType": "arrow", "width": 240, "height": 24, "rotation": 270},
             ),
         )
         shapes_menu.addSeparator()
@@ -2216,70 +2238,83 @@ class WordRibbon(QWidget):
             (self._home_tc_btn, bool(state.get("trackChangesEnabled", False))),
         )
         for btn, checked in toggle_map:
-            btn.blockSignals(True)
-            try:
-                btn.setChecked(checked)
-            finally:
-                btn.blockSignals(False)
+            if btn.isChecked() != checked:
+                btn.blockSignals(True)
+                try:
+                    btn.setChecked(checked)
+                finally:
+                    btn.blockSignals(False)
 
         align = str(state.get("textAlign") or "left").lower()
         for key, abtn in self._align_buttons.items():
-            abtn.blockSignals(True)
-            try:
-                abtn.setChecked(key == align)
-            finally:
-                abtn.blockSignals(False)
+            want_chk = key == align
+            if abtn.isChecked() != want_chk:
+                abtn.blockSignals(True)
+                try:
+                    abtn.setChecked(want_chk)
+                finally:
+                    abtn.blockSignals(False)
 
         heading_lvl = int(state.get("headingLevel") or 0)
         style_label = f"Heading {heading_lvl}" if 1 <= heading_lvl <= 4 else "Normal"
-        self._style_cb.blockSignals(True)
-        try:
-            idx = self._style_cb.findText(style_label)
-            if idx >= 0:
-                self._style_cb.setCurrentIndex(idx)
-        finally:
-            self._style_cb.blockSignals(False)
+        if self._style_cb.currentText() != style_label:
+            self._style_cb.blockSignals(True)
+            try:
+                idx = self._style_cb.findText(style_label)
+                if idx >= 0 and self._style_cb.currentIndex() != idx:
+                    self._style_cb.setCurrentIndex(idx)
+            finally:
+                self._style_cb.blockSignals(False)
 
         raw_family = str(state.get("fontFamily") or "").strip().strip("'\"")
         primary_family = raw_family.split(",")[0].strip().strip("'\"") if raw_family else "Calibri"
-        self._font_family_cb.blockSignals(True)
-        try:
-            self._font_family_cb.setCurrentText(primary_family or "Calibri")
-            if self._font_family_cb.lineEdit() is not None:
-                self._font_family_cb.lineEdit().setCursorPosition(0)
-        finally:
-            self._font_family_cb.blockSignals(False)
+        target_fam = primary_family or "Calibri"
+        if self._font_family_cb.currentText() != target_fam:
+            self._font_family_cb.blockSignals(True)
+            try:
+                self._font_family_cb.setCurrentText(target_fam)
+                if self._font_family_cb.lineEdit() is not None:
+                    self._font_family_cb.lineEdit().setCursorPosition(0)
+            finally:
+                self._font_family_cb.blockSignals(False)
 
         raw_size = str(state.get("fontSize") or "").strip().lower()
         num_str = raw_size.replace("pt", "").replace("px", "").strip() if raw_size else ""
-        self._font_size_cb.blockSignals(True)
-        try:
-            self._font_size_cb.setCurrentText(num_str or "11")
-            if self._font_size_cb.lineEdit() is not None:
-                self._font_size_cb.lineEdit().setCursorPosition(0)
-        finally:
-            self._font_size_cb.blockSignals(False)
+        target_size = num_str or "11"
+        if self._font_size_cb.currentText() != target_size:
+            self._font_size_cb.blockSignals(True)
+            try:
+                self._font_size_cb.setCurrentText(target_size)
+                if self._font_size_cb.lineEdit() is not None:
+                    self._font_size_cb.lineEdit().setCursorPosition(0)
+            finally:
+                self._font_size_cb.blockSignals(False)
 
         raw_lh = state.get("lineHeight")
         lh_str = str(raw_lh).strip() if raw_lh is not None else ""
         if not lh_str:
             lh_str = "1.15"
-        self._line_spacing_cb.blockSignals(True)
-        try:
-            idx = self._line_spacing_cb.findText(lh_str)
-            if idx >= 0:
-                self._line_spacing_cb.setCurrentIndex(idx)
-        finally:
-            self._line_spacing_cb.blockSignals(False)
+        if self._line_spacing_cb.currentText() != lh_str:
+            self._line_spacing_cb.blockSignals(True)
+            try:
+                idx = self._line_spacing_cb.findText(lh_str)
+                if idx >= 0 and self._line_spacing_cb.currentIndex() != idx:
+                    self._line_spacing_cb.setCurrentIndex(idx)
+            finally:
+                self._line_spacing_cb.blockSignals(False)
 
         if "canUndo" in state:
             can_undo = bool(state.get("canUndo"))
-            self._qa_undo_btn.setEnabled(can_undo)
-            self._home_undo_btn.setEnabled(can_undo)
+            if self._qa_undo_btn.isEnabled() != can_undo:
+                self._qa_undo_btn.setEnabled(can_undo)
+            if self._home_undo_btn.isEnabled() != can_undo:
+                self._home_undo_btn.setEnabled(can_undo)
         if "canRedo" in state:
             can_redo = bool(state.get("canRedo"))
-            self._qa_redo_btn.setEnabled(can_redo)
-            self._home_redo_btn.setEnabled(can_redo)
+            if self._qa_redo_btn.isEnabled() != can_redo:
+                self._qa_redo_btn.setEnabled(can_redo)
+            if self._home_redo_btn.isEnabled() != can_redo:
+                self._home_redo_btn.setEnabled(can_redo)
 
         if "tableStyle" in state:
             tstyle = str(state.get("tableStyle") or "").strip()

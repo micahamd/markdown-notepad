@@ -1,5 +1,6 @@
 """PySide6 QWebEngineView word-processor document tab, custom scheme handler, and WebChannel bridge."""
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
@@ -274,6 +275,12 @@ class _WordWebEngineView(QWebEngineView):
 
     contextMenuRequested = Signal(QPoint)
     fileUrlsDropped = Signal(list)
+    _spellcheckBatchReady = Signal(int, dict)
+
+    _SPELLCHECK_EXECUTOR = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="np_spellcheck",
+    )
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         pos = QPoint(event.globalPos())
@@ -324,6 +331,12 @@ class WordDocumentTab(QWidget):
     dictionaryUpdated = Signal()
     contextMenuRequested = Signal(QPoint)
     fileUrlsDropped = Signal(list)
+    _spellcheckBatchReady = Signal(int, dict)
+
+    _SPELLCHECK_EXECUTOR = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="np_spellcheck",
+    )
 
     def __init__(
         self,
@@ -358,6 +371,7 @@ class WordDocumentTab(QWidget):
         self._view_mode: str = "print"
         self._ruler_visible: bool = False
         self._spellcheck_enabled: bool = True
+        self._spellcheck_gen: int = 0
         self._last_selection_state: Optional[Dict[str, Any]] = None
         self._export_helper_tabs: List["WordDocumentTab"] = []
         self._last_context_snapshot: Dict[str, Any] = {
@@ -513,6 +527,7 @@ class WordDocumentTab(QWidget):
         self.bridge.spellcheckRequested.connect(self._on_bridge_spellcheck_requested)
         self.bridge.addDictionaryWordRequested.connect(self._on_bridge_add_dictionary_word)
         self.bridge.rulerMarginsChanged.connect(self._on_bridge_ruler_margins_changed)
+        self._spellcheckBatchReady.connect(self._on_spellcheck_batch_ready)
         self.web_view.loadFinished.connect(self._apply_native_zoom)
 
         self.web_view.setUrl(QUrl("app://editor/index.html"))
@@ -627,10 +642,32 @@ class WordDocumentTab(QWidget):
         if not isinstance(words, list):
             return
         cleaned_words = [str(w) for w in words if isinstance(w, str) and w]
-        results = get_spell_checker().check_words(cleaned_words)
+        self._spellcheck_gen += 1
+        req_gen = self._spellcheck_gen
+        if not cleaned_words:
+            self._on_spellcheck_batch_ready(req_gen, {})
+            return
+
+        def _bg_check() -> None:
+            try:
+                results = get_spell_checker().check_words(cleaned_words)
+            except Exception:
+                results = {}
+            try:
+                if not self._is_closed:
+                    self._spellcheckBatchReady.emit(req_gen, results)
+            except RuntimeError:
+                pass
+
+        self._SPELLCHECK_EXECUTOR.submit(_bg_check)
+
+    @Slot(int, dict)
+    def _on_spellcheck_batch_ready(self, req_gen: int, results: dict) -> None:
+        if self._is_closed or not self._spellcheck_enabled or req_gen != self._spellcheck_gen:
+            return
         self._run_js(
             "window.editorAPI && window.editorAPI.applySpellcheckResults("
-            f"{json.dumps(results)});"
+            f"{json.dumps(results if isinstance(results, dict) else {})});"
         )
 
     def _on_bridge_add_dictionary_word(self, word: str) -> None:

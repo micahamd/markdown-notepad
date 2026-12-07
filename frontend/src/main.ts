@@ -116,6 +116,10 @@ let currentComments: Array<Record<string, unknown>> = [];
 let currentZoom = 1;
 let isDirty = false;
 let suppressDirty = false;
+let lastCanUndo = false;
+let lastCanRedo = false;
+let derivedScanTimer: number | null = null;
+let scrollRafPending = false;
 
 const VALID_PAGE_SIZES = new Set(['Letter', 'A4', 'Legal', 'Executive', 'Narrow', 'Wide']);
 const VALID_MARGINS = new Set(['Normal', 'Narrow', 'Wide']);
@@ -326,12 +330,14 @@ const editor = new Editor({
     content: [{ type: 'paragraph' }],
   },
   onUpdate: () => {
+    lastCanUndo = editor.can().undo();
+    lastCanRedo = editor.can().redo();
     syncResolvedCommentDOM();
     if (!suppressDirty) {
       isDirty = true;
       notifyContentChanged();
     }
-    emitDocumentDerivedUpdates();
+    emitDocumentDerivedUpdates(false);
     syncRulerFromEditor();
   },
   onSelectionUpdate: () => {
@@ -778,8 +784,8 @@ function emitSelectionState(): void {
     highlight: editor.getAttributes('highlight')?.color || null,
     lineHeight: paraAttrs?.lineHeight ?? null,
     trackChangesEnabled: Boolean(editor.storage.trackChanges?.enabled),
-    canUndo: editor.can().undo(),
-    canRedo: editor.can().redo(),
+    canUndo: lastCanUndo,
+    canRedo: lastCanRedo,
     hasSelection: from !== to,
     selectedText,
     activeChangeId: marksInfo.changeId,
@@ -790,15 +796,38 @@ function emitSelectionState(): void {
   });
 }
 
-function emitDocumentDerivedUpdates(): void {
-  updatePageCountEstimate();
+function flushHeavyDocumentScans(): void {
+  if (derivedScanTimer !== null) {
+    window.clearTimeout(derivedScanTimer);
+    derivedScanTimer = null;
+  }
   notifyOutline(extractOutline());
   notifyStats(extractStats());
   notifyTrackChanges(listTrackChanges(editor) as unknown as Array<Record<string, unknown>>);
+}
+
+function emitDocumentDerivedUpdates(immediate = true): void {
+  lastCanUndo = editor.can().undo();
+  lastCanRedo = editor.can().redo();
+  updatePageCountEstimate();
   emitSelectionState();
   updateFloatingReviewBar();
   updateFloatingImageBar();
   updateFloatingShapeBar();
+
+  if (immediate) {
+    flushHeavyDocumentScans();
+    return;
+  }
+  if (derivedScanTimer !== null) {
+    window.clearTimeout(derivedScanTimer);
+  }
+  derivedScanTimer = window.setTimeout(() => {
+    derivedScanTimer = null;
+    if (!editor.isDestroyed) {
+      flushHeavyDocumentScans();
+    }
+  }, 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -915,6 +944,19 @@ function moveSelectedBlockNode(
   return true;
 }
 
+function rotateSelectedImage(deltaDeg: number): boolean {
+  const info = getSelectedImageInfo();
+  if (!info) return false;
+  const cur = Number(info.attrs.rotation) || 0;
+  const next = ((Math.round(cur + deltaDeg) % 360) + 360) % 360;
+  return updateSelectedImageAttrs({ rotation: next });
+}
+
+function setSelectedImageRotation(deg: number): boolean {
+  const next = ((Math.round(Number(deg) || 0) % 360) + 360) % 360;
+  return updateSelectedImageAttrs({ rotation: next });
+}
+
 function moveSelectedImage(direction: 'up' | 'down'): boolean {
   return moveSelectedBlockNode(getSelectedImageInfo(), direction);
 }
@@ -1009,6 +1051,12 @@ imageBarEl?.addEventListener('click', (ev) => {
     editor.view.focus();
   } else if (actionVal === 'moveDown') {
     moveSelectedImage('down');
+    editor.view.focus();
+  } else if (actionVal === 'rotateLeft') {
+    rotateSelectedImage(-90);
+    editor.view.focus();
+  } else if (actionVal === 'rotateRight') {
+    rotateSelectedImage(90);
     editor.view.focus();
   } else if (actionVal === 'caption') {
     imageCaptionEditorOpen = !imageCaptionEditorOpen;
@@ -1116,6 +1164,19 @@ function updateSelectedShapeAttrs(patch: Record<string, unknown>): boolean {
   editor.view.dispatch(tr);
   emitDocumentDerivedUpdates();
   return true;
+}
+
+function rotateSelectedShape(deltaDeg: number): boolean {
+  const info = getSelectedShapeInfo();
+  if (!info) return false;
+  const cur = Number(info.attrs.rotation) || 0;
+  const next = ((Math.round(cur + deltaDeg) % 360) + 360) % 360;
+  return updateSelectedShapeAttrs({ rotation: next });
+}
+
+function setSelectedShapeRotation(deg: number): boolean {
+  const next = ((Math.round(Number(deg) || 0) % 360) + 360) % 360;
+  return updateSelectedShapeAttrs({ rotation: next });
 }
 
 function moveSelectedShape(direction: 'up' | 'down'): boolean {
@@ -1255,6 +1316,15 @@ shapeBarEl?.addEventListener('click', (ev) => {
   } else if (actionVal === 'moveDown') {
     moveSelectedShape('down');
     editor.view.focus();
+  } else if (actionVal === 'rotateLeft') {
+    rotateSelectedShape(-90);
+    editor.view.focus();
+  } else if (actionVal === 'rotateRight') {
+    rotateSelectedShape(90);
+    editor.view.focus();
+  } else if (actionVal === 'rotate45') {
+    rotateSelectedShape(45);
+    editor.view.focus();
   } else if (actionVal === 'label') {
     shapeLabelEditorOpen = !shapeLabelEditorOpen;
     updateFloatingShapeBar();
@@ -1314,15 +1384,18 @@ window.addEventListener('editor:shape-edit-label', () => {
   shapeLabelInputEl?.select();
 });
 
-document.getElementById('desk')?.addEventListener('scroll', () => {
-  if (getSelectedImageInfo()) updateFloatingImageBar();
-  if (getSelectedShapeInfo()) updateFloatingShapeBar();
-}, { passive: true });
+const scheduleFloatingBarsReposition = () => {
+  if (scrollRafPending) return;
+  scrollRafPending = true;
+  window.requestAnimationFrame(() => {
+    scrollRafPending = false;
+    if (getSelectedImageInfo()) updateFloatingImageBar();
+    if (getSelectedShapeInfo()) updateFloatingShapeBar();
+  });
+};
 
-window.addEventListener('resize', () => {
-  if (getSelectedImageInfo()) updateFloatingImageBar();
-  if (getSelectedShapeInfo()) updateFloatingShapeBar();
-});
+document.getElementById('desk')?.addEventListener('scroll', scheduleFloatingBarsReposition, { passive: true });
+window.addEventListener('resize', scheduleFloatingBarsReposition);
 
 const editorRootEl = document.getElementById('editor');
 editorRootEl?.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -1758,6 +1831,10 @@ function execCommand(cmd: string, args?: any): boolean {
       return moveSelectedShape('up');
     case 'moveShapeDown':
       return moveSelectedShape('down');
+    case 'rotateShape':
+      return rotateSelectedShape(Number(extractArg(args, 'delta') ?? extractArg(args, 'deg') ?? 90));
+    case 'setShapeRotation':
+      return setSelectedShapeRotation(Number(extractArg(args, 'rotation') ?? extractArg(args, 'deg') ?? 0));
     case 'deleteSelectedShape':
       return deleteSelectedShape();
     case 'updateImageAttrs': {
@@ -1791,6 +1868,10 @@ function execCommand(cmd: string, args?: any): boolean {
       return moveSelectedImage('up');
     case 'moveImageDown':
       return moveSelectedImage('down');
+    case 'rotateImage':
+      return rotateSelectedImage(Number(extractArg(args, 'delta') ?? extractArg(args, 'deg') ?? 90));
+    case 'setImageRotation':
+      return setSelectedImageRotation(Number(extractArg(args, 'rotation') ?? extractArg(args, 'deg') ?? 0));
     case 'deleteSelectedImage':
       return deleteSelectedImage();
     case 'setHeading': {
@@ -1973,6 +2054,7 @@ const editorAPI = {
         align: attrs.align ? String(attrs.align) : 'center',
         wrap: attrs.wrap ? String(attrs.wrap) : 'block',
         caption: attrs.caption ? String(attrs.caption) : null,
+        rotation: ((Math.round(Number(attrs.rotation) || 0) % 360) + 360) % 360,
       },
     };
     const sel = editor.state.selection;
@@ -2117,6 +2199,7 @@ const editorAPI = {
             align: imgInfo.attrs.align ?? 'center',
             wrap: imgInfo.attrs.wrap ?? 'block',
             caption: imgInfo.attrs.caption ?? null,
+            rotation: ((Math.round(Number(imgInfo.attrs.rotation) || 0) % 360) + 360) % 360,
           }
         : null,
       inShape: Boolean(shapeInfo),
